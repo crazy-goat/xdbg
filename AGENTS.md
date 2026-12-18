@@ -53,7 +53,13 @@ Example stack (needs Docker):
 
 ```bash
 cd example && docker compose up -d --build    # http://localhost:8888
+docker compose exec -T php composer install   # once: installs vendor/ (Slim); run it while Xdebug is off
+docker compose exec -T php xdebug-on          # turn Xdebug on (also: xdebug-off, xdebug-status)
 ```
+
+The demo app returns HTTP 500 until `composer install` has run. Xdebug in the demo
+always connects to port 9003 (`example/docker/php/xdebug.ini`), so start xdbg with
+`--dbg-port 9003`, as in `example/opencode.json`.
 
 The host port is `XDBG_EXAMPLE_PORT` (default `8888`). `bin/worktree.sh` writes a free
 port to `.env.worktree`; load it with `set -a && . ./.env.worktree && set +a`.
