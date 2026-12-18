@@ -84,7 +84,14 @@ For the full request round-trip with step-by-step sequence, see the
 >
 > Full guide: [install.md](install.md)
 
-### `go install` (recommended — one line, no clone)
+### Prebuilt binary (recommended)
+
+Download the binary for your OS and architecture from the
+[latest release](https://github.com/crazy-goat/xdbg/releases/latest) and put it
+on your `PATH`. For asset names, checksum verification and full steps, see
+[install.md](install.md#option-a--prebuilt-binary-recommended).
+
+### `go install` (one line, no clone)
 
 ```bash
 go install github.com/crazy-goat/xdbg@latest
