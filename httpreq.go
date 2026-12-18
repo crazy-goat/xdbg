@@ -44,7 +44,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
 	}()
 
-	if err := s.waitForSession(ready, acceptResult, reqErr, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (docker compose exec php set-xdebug-on)"); err != nil {
+	if err := s.waitForSession(ready, acceptResult, reqErr, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
 		return "", err
 	}
 	// A client error may have raced a handshake failure on the interrupt path.

@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The MCP config examples, the flags reference and the `--xdebug-*-cmd` flag help no longer repeat the `--container-exec` prefix, and the flags reference shows the real `--local-root` default (#61)
+
 ## [0.3.1] - 2026-12-18
 
 ### Added
