@@ -143,9 +143,9 @@ project's `opencode.json`):
         "--dbg-port", "9003",
         "--local-root",  "/Users/you/work/your-app",
         "--docker-root", "/var/www/your-app",
-        "--xdebug-enable-cmd",  "docker compose exec -T php set-xdebug-on",
-        "--xdebug-disable-cmd", "docker compose exec -T php set-xdebug-off",
-        "--xdebug-status-cmd",  "docker compose exec -T php get-xdebug-status",
+        "--xdebug-enable-cmd",  "xdebug-on",
+        "--xdebug-disable-cmd", "xdebug-off",
+        "--xdebug-status-cmd",  "xdebug-status",
         "--container-exec",      "docker compose exec -T php"
       ]
     }
@@ -169,9 +169,9 @@ Drop a `.mcp.json` in your project root (or `~/.claude.json` for global):
         "--dbg-port", "9003",
         "--local-root",  "/Users/you/work/your-app",
         "--docker-root", "/var/www/your-app",
-        "--xdebug-enable-cmd",  "docker compose exec -T php set-xdebug-on",
-        "--xdebug-disable-cmd", "docker compose exec -T php set-xdebug-off",
-        "--xdebug-status-cmd",  "docker compose exec -T php get-xdebug-status",
+        "--xdebug-enable-cmd",  "xdebug-on",
+        "--xdebug-disable-cmd", "xdebug-off",
+        "--xdebug-status-cmd",  "xdebug-status",
         "--container-exec",      "docker compose exec -T php"
       ]
     }
@@ -187,12 +187,12 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 |---|---|---|
 | `--dbg-port` | `9003` | Port Xdebug dials into (the listener binds `<listen-addr>:<port>`) |
 | `--listen-addr` | `0.0.0.0` | Address the DBGp listener binds to, as an IP literal (e.g. `127.0.0.1`, `172.17.0.1`, `::1`) |
-| `--local-root` | current directory | Host project root (for path translation); a relative value resolves against the current directory |
-| `--docker-root` | `""` (empty) | Container project root, as an absolute container path; empty disables path translation (host and container paths are the same) |
-| `--xdebug-enable-cmd` | — | Shell command to enable Xdebug in the container |
-| `--xdebug-disable-cmd` | — | Shell command to disable Xdebug in the container |
-| `--xdebug-status-cmd` | — | Shell command to check Xdebug status in the container |
-| `--container-exec` | `docker compose exec -T php` | Prefix for running CLI commands inside the container |
+| `--local-root` | current directory | Host project root (for path translation); a relative value resolves against the current directory. xdbg also runs the `--container-exec` commands in this directory, so `docker compose` must find your compose file from here |
+| `--docker-root` | `""` (empty) | Container project root (for path translation). Empty keeps host and container paths the same and resolves relative breakpoint paths under `--local-root` (see #23) |
+| `--xdebug-enable-cmd` | — | Command that enables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-on`) |
+| `--xdebug-disable-cmd` | — | Command that disables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-off`) |
+| `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
+| `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
 
 `--listen-addr 127.0.0.1` keeps the debug port off the network. It works with Colima on macOS, where
 the container reaches the host's loopback (Docker Desktop was not tested). It does **not** work with
@@ -235,6 +235,12 @@ agent gets three MCP tools — `xdbg_container_enable`, `xdbg_container_disable`
 and `xdbg_container_status` — and can turn Xdebug on only for the debug
 session, then off again when it's done. No shell access, no manual steps —
 the agent handles the full lifecycle itself.
+
+xdbg runs each of these commands after the `--container-exec` prefix, in the
+`--local-root` directory. With the default prefix, `--xdebug-enable-cmd xdebug-on`
+runs `docker compose exec -T php xdebug-on`. Pass only the part that runs inside
+the container. The demo image in `example/docker/php/` has `xdebug-on`,
+`xdebug-off` and `xdebug-status` scripts that you can copy into your own image.
 
 ## Tools (`xdbg_*`)
 
