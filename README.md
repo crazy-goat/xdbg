@@ -455,6 +455,23 @@ watches:
   [2] count($items) = 10
 ```
 
+### `xdbg_run_to_line(string file, int line)`
+Continues a paused session (`state=started` or `state=break`) until `line`
+of `file`, using a temporary breakpoint and `run`. `file` is a host path
+(absolute or project-relative), translated like `xdbg_set_breakpoint`. The
+temporary breakpoint is removed in every case, so it is never left behind and
+is not added to the queued breakpoints. Other breakpoints still stop first.
+The reply has the same `state` and `location` lines as `xdbg_run`. When
+another breakpoint stops before the line, it adds
+`note: stopped at another breakpoint before line <line>; the temporary breakpoint was removed`.
+When the script ends before the line, it adds
+`note: the script finished before line <line>`. Without a paused session it
+returns `run_to_line needs a paused session (state=<state>)`.
+```
+state=break reason=ok
+location=/home/me/app/src/Service/Importer.php:9
+```
+
 ### `xdbg_step_into(bool? locals)`
 Steps into the next line — if the next line is a function call, execution
 pauses at the first line inside the called function. Returns the new state

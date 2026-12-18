@@ -61,6 +61,7 @@ type bp struct {
 	condition string // PHP expression, raw (not base64); "" = none
 	hitValue  int    // 0 = no hit filter
 	hitCond   string // ">=", "==", "%"; set when hitValue > 0
+	temporary bool   // one-shot breakpoint (breakpoint_set -r 1)
 	id        string // assigned by the engine on apply
 	qid       string // stable local handle
 	err       string // why the last apply failed
@@ -77,6 +78,9 @@ func (b bp) setArgs() string {
 	parts = append(parts, "-f", quoteArg(fileURI(b.file)), "-n", strconv.Itoa(b.line))
 	if b.hitValue > 0 {
 		parts = append(parts, "-h", strconv.Itoa(b.hitValue), "-o", b.hitCond)
+	}
+	if b.temporary {
+		parts = append(parts, "-r", "1")
 	}
 	if b.condition != "" {
 		parts = append(parts, "--", base64.StdEncoding.EncodeToString([]byte(b.condition)))
@@ -1340,11 +1344,8 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 		return "", err
 	}
 	s.mu.Lock()
-	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, s.location())
+	out := s.stepOutputLocked(r)
 	s.mu.Unlock()
-	if r.Status == "stopping" {
-		out += "\n(script finished)"
-	}
 	if withLocals && r.Status == "break" {
 		out += "\n" + s.stepLocalsLocked()
 	}
@@ -1357,6 +1358,69 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 		if block := s.watchesLocked(ws); block != "" {
 			out += "\n" + block
 		}
+	}
+	return out, nil
+}
+
+// stepOutputLocked renders the state, reason, location and script-finished
+// marker of a step/run response. The caller holds s.mu.
+func (s *session) stepOutputLocked(r *xResp) string {
+	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, s.location())
+	if r.Status == "stopping" {
+		out += "\n(script finished)"
+	}
+	return out
+}
+
+// RunToLine continues a paused session until line in file or another
+// breakpoint, using a temporary DBGp breakpoint that is always removed.
+func (s *session) RunToLine(file string, line int) (string, error) {
+	if file == "" || line <= 0 {
+		return "", fmt.Errorf("file and line>0 required")
+	}
+	// Hold the write lock across breakpoint_set, run and breakpoint_remove so
+	// no other command runs between them. Pause (break) bypasses seqMu and can
+	// still interrupt the pending run.
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	s.mu.Lock()
+	if s.conn == nil || (s.state != "started" && s.state != "break") {
+		state := s.state
+		s.mu.Unlock()
+		return "", fmt.Errorf("run_to_line needs a paused session (state=%s)", state)
+	}
+	cpath := s.toContainer(file)
+	s.mu.Unlock()
+	b := bp{file: cpath, line: line, temporary: true}
+	r, _, err := s.cmdLocked("breakpoint_set", b.setArgs(), 0)
+	if err != nil {
+		return "", err
+	}
+	id := r.ID
+	r, _, err = s.cmdLocked("run", "", 0)
+	// Remove the temporary breakpoint whenever the session is still paused,
+	// also when run returned an error: Xdebug leaves it disabled after a hit
+	// and still armed when another breakpoint stopped first.
+	if id != "" {
+		s.mu.Lock()
+		paused := s.conn != nil && (s.state == "break" || s.state == "started")
+		s.mu.Unlock()
+		if paused {
+			_, _, _ = s.cmdLocked("breakpoint_remove", "-d "+id, 0)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	out := s.stepOutputLocked(r)
+	state, curFile, curLine := s.state, s.file, s.line
+	s.mu.Unlock()
+	if r.Status == "stopping" {
+		out += fmt.Sprintf("\nnote: the script finished before line %d", line)
+	}
+	if state == "break" && (curFile != s.toHost(b.file) || curLine != line) {
+		out += fmt.Sprintf("\nnote: stopped at another breakpoint before line %d; the temporary breakpoint was removed", line)
 	}
 	return out, nil
 }

@@ -70,6 +70,9 @@ User says: *"The `/api/orders` endpoint returns 500 when I send a JSON payload. 
 Use `step_over {locals: true}` or `step_into {locals: true}` while stepping
 through short functions. The reply shows the location and a short locals list
 in one call. Use `context` for full detail, nested values, or superglobals.
+To continue to a line in the same or a later call, prefer `run_to_line` over
+setting a permanent breakpoint and calling `run`. It removes the temporary
+breakpoint afterwards.
 11. `detach` or `stop` → end session
 12. `container_disable` → turn Xdebug off (optional, restores performance)
 
@@ -296,6 +299,7 @@ apart). Only expressions are allowed.
 | *"What headers/params arrived?"* | `context {context: 1}` or `property_get {name: "$_SERVER[\"HTTP_AUTHORIZATION\"]", context: 1}` |
 | *"Step into this function"* | `step_into` (add `{locals: true}` to also list top-level locals) |
 | *"Let it run to the next breakpoint"* | `run` (add `{locals: true}` to also list top-level locals) |
+| *"Continue until line N"* | `run_to_line` (`{file, line}`; temporary breakpoint, removed afterwards) |
 | *"Run until this function returns"* | `step_out` |
 | *"Set $limit to 5 and go on"* | `property_set('$limit', '5')` → `run` |
 | *"It is stuck in a loop, stop there"* | `pause` (it cannot interrupt a running `run` yet, see #25) |

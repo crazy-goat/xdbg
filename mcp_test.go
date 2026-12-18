@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +98,36 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 		return
 	}
 	t.Fatal("tools/list has no set_breakpoint tool")
+}
+
+func TestRunToLineSchemaRequiresFileAndLine(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res := resp.Result.(map[string]any)
+	tools := res["tools"].([]mcpTool)
+	for _, tool := range tools {
+		if tool.Name != "run_to_line" {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("run_to_line schema has no properties")
+		}
+		for _, name := range []string{"file", "line"} {
+			if _, ok := props[name]; !ok {
+				t.Errorf("run_to_line schema is missing %q", name)
+			}
+		}
+		required, ok := tool.InputSchema["required"].([]string)
+		if !ok || !slices.Equal(required, []string{"file", "line"}) {
+			t.Errorf("run_to_line required = %v; want [file line]", tool.InputSchema["required"])
+		}
+		return
+	}
+	t.Fatal("tools/list has no run_to_line tool")
 }
 
 func TestToolDescriptions_RequestMentionsBreakpoints(t *testing.T) {
