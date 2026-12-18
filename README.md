@@ -352,15 +352,18 @@ Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of
 
 ### `xdbg_listen(int? timeoutMs)`
 `timeoutMs` defaults to 30000. Arms the DBGp listener and blocks until the
-next engine connection is adopted, then returns. Use it for CLI / Symfony
-command debugging: call `xdbg_listen` first, then launch the command
-separately (e.g. `docker compose exec -T php php bin/console app:cmd`). Once
-the tool returns, the session is paused at the script start with breakpoints
-applied — drive it with `xdbg_run` / `xdbg_step_*` / etc. If no engine
-connects within the timeout, returns an error. Once Xdebug connects, the DBGp
-handshake has its own 10s deadline; if it does not finish, the connection is
-dropped and the session is left with no session, so a later `xdbg_listen`
-works instead of failing with "debug session already active".
+next engine connection is adopted or the timeout ends. Use it for CLI / Symfony
+command debugging: call `xdbg_listen` and, while it waits, launch the command
+separately (e.g. `docker compose exec -T php php bin/console app:cmd`) in
+another terminal or a separate shell call. With breakpoints set, the tool
+returns with `state=started`: the script is paused at its start with
+breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
+to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
+If no engine connects within the timeout, it returns the error `no engine
+connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
+own 10s deadline; if it does not finish, the connection is dropped and the
+session is left with no session, so a later `xdbg_listen` works instead of
+failing with "debug session already active".
 
 ### `xdbg_run_command(string command, int? timeoutMs)`
 `command` is required (e.g. `"bin/console app:my-command --option=value"`);
@@ -510,11 +513,12 @@ shell access.
 1. `xdbg_container_status` — check Xdebug is enabled in the container
 2. `xdbg_container_enable` — turn it on if it's off
 3. `xdbg_set_breakpoint` …
-4. `xdbg_listen` (arms; returns when the engine connects)
-5. launch separately: `docker compose exec -T php php bin/console app:cmd`
-6. drive with `_run` / `_step_*` / `_stack` / `_context` / `_eval`
-7. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
-8. `xdbg_container_disable` — turn Xdebug off (restore container performance)
+4. `xdbg_listen` — blocks until Xdebug connects (or the timeout ends)
+5. while `xdbg_listen` waits, launch the command in a separate terminal or shell call: `docker compose exec -T php php bin/console app:cmd`
+6. `xdbg_run` — continue from the script start to the first breakpoint
+7. drive with `_run` / `_step_*` / `_stack` / `_context` / `_eval`
+8. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
+9. `xdbg_container_disable` — turn Xdebug off (restore container performance)
 
 **CLI / Symfony command (agent-driven):**
 

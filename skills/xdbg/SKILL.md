@@ -155,21 +155,21 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    ```json
    {"timeoutMs": 60000}
    ```
-   The tool returns: `listener armed (fire-and-forget); check status to see if a session was adopted`.
-5. **Tell the user** to launch the command (or you launch it if you have access):
+   The tool returns when the engine connects, with `state=started` (the script is paused at its first line, breakpoints are set), or with the error `no engine connected within <timeout>`.
+5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call. The MCP server handles one call at a time, so other xdbg tools are not available while `listen` blocks:
    ```bash
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
    ```
-6. **`status`** — check if a session was adopted. Once the engine connects, `status` shows `break` at `ProcessOrderHandler.php:15`.
+6. **`run`** — the script runs to the breakpoint; the result shows `state=break` at `ProcessOrderHandler.php:15`.
 7. `stack`, `context`, `eval` — inspect and step as usual
 8. `detach` or `stop` — end the session
 9. `container_disable`
 
-### Critical: `listen` is fire-and-forget
+### `listen` blocks until the engine connects
 
-`listen` does **not** return when the engine connects. It returns immediately with `listener armed`. You must poll `status` to detect when the session is adopted.
+`listen` returns only when Xdebug connects or when `timeoutMs` ends.
 
-If `status` still shows `no session` after the user launched the command:
+If `listen` returns `no engine connected`, or `run` ends with `state=stopping` without a break:
 - The command ran to completion without hitting the breakpoint (wrong line, wrong file).
 - Xdebug is off in the worker container (check `container_status`).
 - The worker container can't reach `host.docker.internal:9003` (network/firewall issue).
@@ -243,7 +243,7 @@ hit, use `eval` during a break to test the expression.
 | Conditional breakpoint never hits | Invalid expression or undefined variable; Xdebug does not validate conditions | Check the expression with `eval` during a break, or check `breakpoint_list` to confirm the condition. |
 | `request` returns `(script finished)` immediately | Breakpoint not hit | Wrong line, wrong file, Xdebug off, or route mismatch. Check `breakpoint_list` and `container_status`. |
 | `run_command` returns `(script finished)` | Breakpoint not hit, or command has no Xdebug trigger | Same as above. Try `listen` + manual launch to verify the command actually runs the code. |
-| `status` shows `no session` after `listen` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |
+| `listen` returns `no engine connected` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |
 | `request` / `run_command` error: "debug session already active — call detach or stop first" | Stale session from previous run | `detach` or `stop` first. Always check `status` before starting a new session. |
 | `step_into` behaves like `step_over` | No function call on current line, or function is internal/native | Normal. Use `step_over` or `run` instead. |
 | Variables show `object {3 children}` | Nested values are collapsed | Call `property_get {name: "$variable"}`. Each child line shows its full name. Pass that full name back to `property_get` to drill in. For large arrays, pass `page`. |
@@ -259,7 +259,7 @@ hit, use `eval` during a break to test the expression.
 |---|---|
 | *"Debug this endpoint: POST /api/foo with body {...}"* | `container_status` → enable → `set_breakpoint` → `request` → inspect |
 | *"This command fails: bin/console app:bar"* | `container_status` → enable → `set_breakpoint` → `run_command` → inspect |
-| *"I need to debug the worker container"* | `container_status` → enable → `set_breakpoint` → `listen` → instruct user to launch command → `status` → inspect |
+| *"I need to debug the worker container"* | `container_status` → enable → `set_breakpoint` → `listen` (launch command while it waits) → `run` → inspect |
 | *"What's in $user here?"* | `context` or `property_get('$user')` or `eval('$user->getRoles()')` |
 | *"What headers/params arrived?"* | `context {context: 1}` or `property_get {name: "$_SERVER[\"HTTP_AUTHORIZATION\"]", context: 1}` |
 | *"Step into this function"* | `step_into` |
