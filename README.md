@@ -97,10 +97,10 @@ on your `PATH`. For asset names, checksum verification and full steps, see
 go install github.com/crazy-goat/xdbg@latest
 ```
 
-> **Note:** `proxy.golang.org` caches versions for a few minutes. If the
-> command fails with a module-path mismatch, install the latest commit directly:
+> **Note:** `@latest` installs the latest release tag. Fixes that are not
+> released yet (see `CHANGELOG.md`, `[Unreleased]`) are only on `main`:
 > ```bash
-> GOPROXY=direct go install github.com/crazy-goat/xdbg@main
+> go install github.com/crazy-goat/xdbg@main
 > ```
 
 This puts `xdbg` in `$(go env GOPATH)/bin` (default `~/go/bin`).
@@ -117,10 +117,10 @@ Verify: `xdbg --help`.
 ```bash
 git clone https://github.com/crazy-goat/xdbg.git
 cd xdbg
-make install          # builds and copies to ~/.local/bin/xdbg
+make install          # builds into ~/.local/bin/xdbg (same as make build)
 ```
 
-(`make build` produces `./xdbg` without installing.)
+To build `./xdbg` in the clone without installing, run `go build -o xdbg .`.
 
 ### Prerequisites
 

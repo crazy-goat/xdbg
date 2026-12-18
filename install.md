@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **Docker** (or compatible container runtime) running your PHP application
-- **Xdebug 3.x** installed inside the PHP container, configured with `xdebug.start_with_request=yes` and `xdebug.client_host=host.docker.internal`
+- **Xdebug 3.x** installed inside the PHP container, configured with `xdebug.start_with_request=yes` and `xdebug.client_host=host.docker.internal`. On Linux, also see "Linux: host.docker.internal" below.
 - **Go 1.26+** — only needed for the `go install` and build-from-source options below
 
 ## Install
@@ -46,10 +46,10 @@ release name first).
 go install github.com/crazy-goat/xdbg@latest
 ```
 
-> **Note:** `proxy.golang.org` caches versions for a few minutes. If the
-> command fails with a module-path mismatch, install the latest commit directly:
+> **Note:** `@latest` installs the latest release tag. Fixes that are not
+> released yet (see `CHANGELOG.md`, `[Unreleased]`) are only on `main`:
 > ```bash
-> GOPROXY=direct go install github.com/crazy-goat/xdbg@main
+> go install github.com/crazy-goat/xdbg@main
 > ```
 
 The binary is placed in `$(go env GOPATH)/bin` (default `~/go/bin`). Add it to your `PATH`:
@@ -78,12 +78,12 @@ cd xdbg
 make install
 ```
 
-This compiles the binary and copies it to `~/.local/bin/xdbg`. Ensure `~/.local/bin` is on your `PATH`.
+This builds the binary straight into `~/.local/bin/xdbg` (`make build` does the same). Ensure `~/.local/bin` is on your `PATH`.
 
 To build without installing:
 
 ```bash
-make build
+go build -o xdbg .
 ```
 
 This produces the `./xdbg` binary in the project root.
@@ -99,6 +99,16 @@ xdebug.mode=debug
 xdebug.start_with_request=yes
 xdebug.client_host=host.docker.internal
 xdebug.client_port=9003
+```
+
+**Linux: host.docker.internal.** On Linux, Docker does not define
+`host.docker.internal` by default. Add it to the PHP service in your compose file:
+
+```yaml
+services:
+  php:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 ```
 
 > **Note:** Xdebug should be disabled by default for performance. Use the
@@ -190,10 +200,10 @@ adapted to your client's MCP configuration format.
 
 ## Verify the setup
 
-1. Ensure Xdebug is enabled in the container:
+1. Enable Xdebug in the container (or let the agent call `container_enable` later), then check it:
    ```bash
    docker compose exec -T php php -i | grep xdebug.mode
-   # Should output: debug
+   # Should show: xdebug.mode => debug => debug
    ```
 
 2. Confirm the MCP server starts correctly:
@@ -201,7 +211,8 @@ adapted to your client's MCP configuration format.
    xdbg mcp --dbg-port 9003 \
              --local-root /path/to/project \
              --docker-root /var/www/project
-   # Should print: MCP stdio server ready (xdbg tools)
+   # Should print (on stderr): HH:MM:SS MCP stdio server ready (xdbg tools)
+   # Then it waits for JSON-RPC on stdin. Press Ctrl+C to stop it.
    ```
 
 3. In your AI agent, verify tools are available. The agent should have access
@@ -246,7 +257,7 @@ curl -o ~/.config/opencode/skills/xdbg/SKILL.md \
 | Problem | Solution |
 |---|---|
 | `xdbg: command not found` | Ensure `$(go env GOPATH)/bin` or `~/.local/bin` is on your `PATH` |
-| Port 9003 already in use | Another debugger or xdbg instance is holding it. Kill it or use `--dbg-port` with a different port |
+| Port 9003 already in use | Another debugger or xdbg instance is holding it. xdbg waits up to 10 s, then reports the holder (from lsof). Stop that debugger, or use another `--dbg-port` and set the same `xdebug.client_port` in the container |
 | `--listen-addr 127.0.0.1` and Xdebug never connects | Loopback only works where the container reaches the host's loopback (Colima on macOS). With native Docker on Linux the container connects from the bridge network (`172.17.0.x`), so use `0.0.0.0` or the bridge address (`172.17.0.1`) |
-| Xdebug doesn't connect | Verify `xdebug.client_host=host.docker.internal` in the container and that port 9003 is not blocked by a firewall |
+| Xdebug doesn't connect | Verify `xdebug.client_host=host.docker.internal` in the container and that port 9003 is not blocked by a firewall. On Linux, check the `extra_hosts` entry (see "Linux: host.docker.internal"). |
 | Tools don't appear in agent | Reconnect/restart the MCP client. Check that the `command` path resolves correctly |
