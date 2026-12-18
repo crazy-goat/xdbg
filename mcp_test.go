@@ -126,7 +126,7 @@ func TestToolDescriptions_ListenBlocks(t *testing.T) {
 			continue
 		}
 		desc := tool.Description
-		for _, want := range []string{"block until", "state=started", "paused at its start", "not the first breakpoint", "run/step"} {
+		for _, want := range []string{"block until", "state=started", "state=no session", "paused at its start", "not the first breakpoint", "run/step"} {
 			if !strings.Contains(desc, want) {
 				t.Errorf("listen description missing %q: %q", want, desc)
 			}

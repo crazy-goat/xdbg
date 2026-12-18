@@ -155,8 +155,8 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    ```json
    {"timeoutMs": 60000}
    ```
-   The tool returns when the engine connects, with `state=started` (the script is paused at its first line, breakpoints are set), or with the error `no engine connected within <timeout>`.
-5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call. The MCP server handles one call at a time, so other xdbg tools are not available while `listen` blocks:
+   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion), or the error `no engine connected within <timeout>`.
+5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call if your client supports concurrent calls. An MCP client may serialize calls, so do not rely on another xdbg tool answering while `listen` waits:
    ```bash
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
    ```
@@ -168,6 +168,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
 ### `listen` blocks until the engine connects
 
 `listen` returns only when Xdebug connects or when `timeoutMs` ends.
+If no breakpoints are queued, the script runs to completion and `listen` returns `state=no session`.
 
 If `listen` returns `no engine connected`, or `run` ends with `state=stopping` without a break:
 - The command ran to completion without hitting the breakpoint (wrong line, wrong file).

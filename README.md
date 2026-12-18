@@ -359,8 +359,9 @@ another terminal or a separate shell call. With breakpoints set, the tool
 returns with `state=started`: the script is paused at its start with
 breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
 to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
-If no engine connects within the timeout, it returns the error `no engine
-connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
+With no breakpoints set, the script runs to completion and the tool returns
+`state=no session`. If no engine connects within the timeout, it returns the
+error `no engine connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
 own 10s deadline; if it does not finish, the connection is dropped and the
 session is left with no session, so a later `xdbg_listen` works instead of
 failing with "debug session already active".
