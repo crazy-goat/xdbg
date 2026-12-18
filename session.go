@@ -1089,10 +1089,13 @@ func (s *session) BreakpointList() (string, error) {
 			fmt.Fprintf(&b, "id=%s %s %s:%d", e.ID, e.State, s.toHost(e.Filename), e.Lineno)
 			if e.Expression != "" {
 				expr := strings.TrimSpace(e.Expression)
-				if dec, err := base64.StdEncoding.DecodeString(expr); err == nil {
-					expr = string(dec)
+				dec, err := base64.StdEncoding.DecodeString(expr)
+				if err != nil {
+					log.Printf("breakpoint %s: condition is not valid base64: %v", e.ID, err)
+					fmt.Fprintf(&b, " if (raw: %s)", expr)
+				} else {
+					fmt.Fprintf(&b, " if %s", dec)
 				}
-				fmt.Fprintf(&b, " if %s", expr)
 			}
 			if e.HitValue > 0 {
 				fmt.Fprintf(&b, " hit%s%d", e.HitCond, e.HitValue)
