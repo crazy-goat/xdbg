@@ -68,6 +68,23 @@ type xProp struct {
 	Children    []xProp `xml:"property"`
 }
 
+// lenientInt is an integer XML attribute that never fails decoding: surrounding
+// spaces are trimmed, and a malformed, negative or out-of-range value becomes 0.
+// Real Xdebug always emits valid integers for size, page and pagesize, but other
+// engines occasionally do not (issue #134), and a bad value must not fail the
+// whole property_get response.
+type lenientInt int
+
+// UnmarshalXMLAttr implements xml.UnmarshalerAttr.
+func (n *lenientInt) UnmarshalXMLAttr(attr xml.Attr) error {
+	v, err := strconv.Atoi(strings.TrimSpace(attr.Value))
+	if err != nil || v < 0 {
+		v = 0
+	}
+	*n = lenientInt(v)
+	return nil
+}
+
 // UnmarshalXMLAttr decodes the numchildren attribute leniently: surrounding
 // spaces are trimmed as encoding/xml does for int fields, and a malformed,
 // negative or out-of-range value falls back to 0 instead of failing the whole
@@ -100,18 +117,18 @@ func (p *xProp) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		}
 	}
 	var field struct {
-		Name        string  `xml:"name,attr"`
-		Fullname    string  `xml:"fullname,attr"`
-		Type        string  `xml:"type,attr"`
-		Classname   string  `xml:"classname,attr"`
-		Facet       string  `xml:"facet,attr"`
-		Encoding    string  `xml:"encoding,attr"`
-		Size        int     `xml:"size,attr"`
-		Page        int     `xml:"page,attr"`
-		PageSize    int     `xml:"pagesize,attr"`
-		HasChildren string  `xml:"children,attr"`
-		Value       string  `xml:",chardata"`
-		Children    []xProp `xml:"property"`
+		Name        string     `xml:"name,attr"`
+		Fullname    string     `xml:"fullname,attr"`
+		Type        string     `xml:"type,attr"`
+		Classname   string     `xml:"classname,attr"`
+		Facet       string     `xml:"facet,attr"`
+		Encoding    string     `xml:"encoding,attr"`
+		Size        lenientInt `xml:"size,attr"`
+		Page        lenientInt `xml:"page,attr"`
+		PageSize    lenientInt `xml:"pagesize,attr"`
+		HasChildren string     `xml:"children,attr"`
+		Value       string     `xml:",chardata"`
+		Children    []xProp    `xml:"property"`
 	}
 	if err := d.DecodeElement(&field, &start); err != nil {
 		return err
@@ -122,9 +139,9 @@ func (p *xProp) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	p.Classname = field.Classname
 	p.Facet = field.Facet
 	p.Encoding = field.Encoding
-	p.Size = field.Size
-	p.Page = field.Page
-	p.PageSize = field.PageSize
+	p.Size = int(field.Size)
+	p.Page = int(field.Page)
+	p.PageSize = int(field.PageSize)
 	p.HasChildren = field.HasChildren
 	p.Value = field.Value
 	p.Children = field.Children

@@ -441,3 +441,35 @@ func TestUnmarshalMalformedNumChildrenNested(t *testing.T) {
 		t.Fatalf("inner summarize = %q, want %q", got, want)
 	}
 }
+
+// --- lenient size, page and pagesize attributes (issue #134) -----------------
+
+func TestUnmarshalMalformedSizePageAttrs(t *testing.T) {
+	for _, tc := range []struct {
+		name, attrs          string
+		size, page, pageSize int
+	}{
+		{"valid", `size="7" page="2" pagesize="32"`, 7, 2, 32},
+		{"space-padded", `size=" 7 " page=" 2 " pagesize=" 32 "`, 7, 2, 32},
+		{"malformed", `size="abc" page="x1" pagesize=""`, 0, 0, 0},
+		{"negative", `size="-3" page="-1" pagesize="-32"`, 0, 0, 0},
+		{"overflowing", `size="99999999999999999999999" page="99999999999999999999999" pagesize="99999999999999999999999"`, 0, 0, 0},
+		{"one bad value", `size="abc" page="2" pagesize="32"`, 0, 2, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r xResp
+			x := `<property name="$s" type="string" ` + tc.attrs + `><![CDATA[hi]]></property>`
+			if err := unmarshal(xmlProlog+`<response command="property_get" status="break">`+x+`</response>`, &r); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(r.Props) != 1 {
+				t.Fatalf("props = %+v, want exactly one", r.Props)
+			}
+			p := r.Props[0]
+			if p.Size != tc.size || p.Page != tc.page || p.PageSize != tc.pageSize || p.Value != "hi" {
+				t.Fatalf("size/page/pagesize/value = %d/%d/%d/%q, want %d/%d/%d/%q",
+					p.Size, p.Page, p.PageSize, p.Value, tc.size, tc.page, tc.pageSize, "hi")
+			}
+		})
+	}
+}
