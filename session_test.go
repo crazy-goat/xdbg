@@ -2025,6 +2025,153 @@ func TestStepBreakUpdatesLocation(t *testing.T) {
 	}
 }
 
+func TestBreakpointArgsTemporary(t *testing.T) {
+	got := bp{file: "/d/a.php", line: 9, temporary: true}.setArgs()
+	want := "-t line -f \"file:///d/a.php\" -n 9 -r 1"
+	if got != want {
+		t.Fatalf("setArgs() = %q; want %q", got, want)
+	}
+}
+
+func TestRunToLineNeedsPausedSession(t *testing.T) {
+	s := newSession("/l", "/d")
+	if _, err := s.RunToLine("/l/a.php", 9); err == nil || err.Error() != "run_to_line needs a paused session (state=no session)" {
+		t.Fatalf("RunToLine() error = %v; want no-session error", err)
+	}
+	s, _ = newActivePipe(t)
+	s.state = "stopping"
+	if _, err := s.RunToLine("/l/a.php", 9); err == nil || err.Error() != "run_to_line needs a paused session (state=stopping)" {
+		t.Fatalf("RunToLine() error = %v; want stopping error", err)
+	}
+}
+
+func TestRunToLineHit(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	s.pending = []bp{{file: "/d/b.php", line: 2, qid: "q1"}}
+	before := append([]bp(nil), s.pending...)
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case strings.HasPrefix(cmd, "breakpoint_set "):
+			return `<response command="breakpoint_set" id="10002"/>`
+		case cmd == "run":
+			return `<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="9"/></response>`
+		default:
+			return `<response command="breakpoint_remove" id="10002"/>`
+		}
+	}, 3)
+
+	out, err := s.RunToLine("/l/a.php", 9)
+	if err != nil {
+		t.Fatalf("RunToLine() error = %v", err)
+	}
+	got := collectStepCommands(t, cmds, 3)
+	want := []string{
+		`breakpoint_set -t line -f "file:///d/a.php" -n 9 -r 1`,
+		"run",
+		"breakpoint_remove -d 10002",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("engine commands = %q; want %q", got, want)
+	}
+	if !strings.Contains(out, "state=break reason=ok") || !strings.Contains(out, "location=/l/a.php:9") || strings.Contains(out, "note:") {
+		t.Fatalf("RunToLine() = %q; want location at line 9 without a note", out)
+	}
+	if !slices.Equal(s.pending, before) {
+		t.Fatalf("pending = %+v; want unchanged %+v", s.pending, before)
+	}
+}
+
+func TestRunToLineOtherBreakpointFirst(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case strings.HasPrefix(cmd, "breakpoint_set "):
+			return `<response command="breakpoint_set" id="10002"/>`
+		case cmd == "run":
+			return `<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="6"/></response>`
+		default:
+			return `<response command="breakpoint_remove" id="10002"/>`
+		}
+	}, 3)
+
+	out, err := s.RunToLine("/l/a.php", 9)
+	if err != nil {
+		t.Fatalf("RunToLine() error = %v", err)
+	}
+	got := collectStepCommands(t, cmds, 3)
+	want := []string{
+		`breakpoint_set -t line -f "file:///d/a.php" -n 9 -r 1`,
+		"run",
+		"breakpoint_remove -d 10002",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("engine commands = %q; want %q", got, want)
+	}
+	if !strings.Contains(out, "location=/l/a.php:6") ||
+		!strings.Contains(out, "note: stopped at another breakpoint before line 9; the temporary breakpoint was removed") {
+		t.Fatalf("RunToLine() = %q; want line 6 and the other-breakpoint note", out)
+	}
+}
+
+func TestRunToLineScriptFinished(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case strings.HasPrefix(cmd, "breakpoint_set "):
+			return `<response command="breakpoint_set" id="10002"/>`
+		default:
+			return `<response command="run" status="stopping" reason="ok"/>`
+		}
+	}, 2)
+
+	out, err := s.RunToLine("/l/a.php", 9)
+	if err != nil {
+		t.Fatalf("RunToLine() error = %v", err)
+	}
+	got := collectStepCommands(t, cmds, 2)
+	want := []string{
+		`breakpoint_set -t line -f "file:///d/a.php" -n 9 -r 1`,
+		"run",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("engine commands = %q; want %q", got, want)
+	}
+	if !strings.Contains(out, "state=stopping reason=ok") || !strings.Contains(out, "location=-") ||
+		!strings.Contains(out, "(script finished)") ||
+		!strings.Contains(out, "note: the script finished before line 9") {
+		t.Fatalf("RunToLine() = %q; want the script-finished output and note", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got breakpoint_remove after status=stopping")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestRunToLineSetError(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	cmds := answerSequence(eng, func(cmd string) string {
+		return `<response command="breakpoint_set"><error code="3"><message><![CDATA[breakpoint not set]]></message></error></response>`
+	}, 1)
+
+	_, err := s.RunToLine("/l/a.php", 9)
+	if err == nil || err.Error() != "breakpoint_set error 3: breakpoint not set" {
+		t.Fatalf("RunToLine() error = %v; want the breakpoint_set error", err)
+	}
+	collectStepCommands(t, cmds, 1)
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got run after breakpoint_set error")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
 func TestStopClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.file, s.line = "/l/t.php", 5

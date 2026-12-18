@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `run_to_line` continues a paused session to a host file and line with a temporary DBGp breakpoint (`breakpoint_set -r 1`) and `run`. It removes the temporary breakpoint in every case, never queues it, reports another breakpoint that stops first, and reports when the script ends before the line (#42)
 - Watch expressions: `watch_add`, `watch_remove`, `watch_list` and `watch_clear` manage up to 20 watch expressions that persist across sessions. Every `run` and `step_*` that stops with `status=break` evaluates the watches in frame 0 with DBGp `eval` and appends a `watches:` block after the location and locals. An error in one watch shows in its line and does not hide the others. Watches are not evaluated after `pause` or any status other than `break`. The tool descriptions and docs warn about side effects and frame 0 (#47)
 - `run`, `step_into`, `step_over` and `step_out` accept an optional `locals` parameter (default false). When it is true and the step pauses at a break, the reply also lists up to 30 top-level local variables of frame 0 with values cut at 120 bytes. The tool sets the session `max_depth` to 0 for the lookup and restores it afterwards. The step reply always includes the location (#43)
 

@@ -99,6 +99,10 @@ func newMCP(s *session) *mcpServer {
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
 		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
+		{"run_to_line", "Continue a paused session (state started or break) until the given host file and line. Uses a temporary breakpoint and removes it afterwards, so no permanent breakpoint is left behind. Another breakpoint can stop execution first; the reply then shows that location and a note. Returns the state and location (file:line).", obj(map[string]any{
+			"file": prop("string", "host path, e.g. src/Foo/Bar.php"),
+			"line": prop("integer", "1-based line"),
+		}, "file", "line")},
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
@@ -270,6 +274,8 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		return s.RunCommand(getStr(a, "command"), time.Duration(t)*time.Millisecond)
 	case "run":
 		return s.step("run", getBool(a, "locals"))
+	case "run_to_line":
+		return s.RunToLine(getStr(a, "file"), getInt(a, "line"))
 	case "step_into":
 		return s.step("step_into", getBool(a, "locals"))
 	case "step_over":
