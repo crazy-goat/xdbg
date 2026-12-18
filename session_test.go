@@ -333,7 +333,7 @@ func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
-		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream><message filename="file:///d/other.php" lineno="99"/>`)
+		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==<message filename="file:///d/other.php" lineno="99"/></stream>`)
 		eng.send(xmlProlog + `<response command="step_over" transaction_id="1" status="break" reason="ok"/>`)
 	}()
 
