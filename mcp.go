@@ -56,6 +56,11 @@ func obj(props map[string]any, required ...string) map[string]any {
 
 func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, "description": desc} }
 
+// stepLocalsSchema is the optional locals argument shared by run and step_*.
+func stepLocalsSchema() map[string]any {
+	return map[string]any{"locals": prop("boolean", "also list top-level local variables (max 30 lines) after the step; default false")}
+}
+
 func newMCP(s *session) *mcpServer {
 	strMap := map[string]any{"type": "object", "description": "HTTP headers", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
@@ -70,7 +75,11 @@ func newMCP(s *session) *mcpServer {
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
 		{"breakpoint_clear", "Clear ALL breakpoints (queued and applied). Safe with or without an active session.", obj(nil)},
-		{"request", "Fire an HTTP request at the app (any method, headers, body) and run to completion. Does NOT pause at breakpoints — use listen first, then trigger the request separately to debug interactively.", obj(map[string]any{
+		{"watch_add", "Add a watch expression. It is evaluated with eval in the current frame (frame 0 only) after every run/step. WARNING: expressions with side effects ($i++, method calls that change state) run on every step.", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
+		{"watch_remove", "Remove one watch expression.", obj(map[string]any{"id": prop("integer", "watch id from watch_list")}, "id")},
+		{"watch_list", "List watch expressions with their ids. Values are evaluated now in frame 0 only when a session is paused.", obj(nil)},
+		{"watch_clear", "Remove all watch expressions.", obj(nil)},
+		{"request", "Fire an HTTP request at the app (any method, headers, body) and wait for the Xdebug connection. When no breakpoints are set, the script runs to completion. When breakpoints are set, the session pauses at script start with breakpoints applied — call run/step to drive, and stop/detach when done so the HTTP request can finish.", obj(map[string]any{
 			"url":       prop("string", "full URL, e.g. http://127.0.0.1:8090/api/foo"),
 			"method":    prop("string", "HTTP method (default GET)"),
 			"headers":   strMap,
@@ -84,22 +93,22 @@ func newMCP(s *session) *mcpServer {
 			"body_file":    prop("string", "path to body file (raw bytes)"),
 			"timeoutMs":    prop("integer", "max wait for the Xdebug connection (default 15000)"),
 		}, "url")},
-		{"listen", "Arm the listener and wait for the NEXT engine connection — use for CLI/Symfony commands launched separately.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
+		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
 		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned. When breakpoints are set, the session pauses — call run/step to drive.", obj(map[string]any{
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
-		{"run", "Resume to the next breakpoint or end.", obj(nil)},
-		{"step_into", "Step into.", obj(nil)},
-		{"step_over", "Step over.", obj(nil)},
-		{"step_out", "Step out.", obj(nil)},
+		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
+		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
+		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
+		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"pause", "Break/pause execution.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
 			"stackDepth": prop("integer", "stack frame, default 0"),
 			"context":    prop("integer", "0 = locals (default), 1 = superglobals ($_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_ENV, $_REQUEST, $argv, $argc), 2 = user-defined constants"),
 		})},
-		{"eval", "Evaluate a PHP expression in the current scope.", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
+		{"eval", "Evaluate a PHP expression in the current scope. Runs in the current frame only (frame 0); has side effects ($i++, method calls that change state).", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
 		{"property_get", "Get one variable/property by name. Children are listed with their full names: pass a full name back to drill in. Large arrays are paged (100 per page). Use context=1 for superglobals ($_SERVER[...]) and context=2 for constants.", obj(map[string]any{
 			"name":       prop("string", "variable name or fullname as xdbg prints it, e.g. $order->items[0][\"sku\"]. xdbg quotes it."),
 			"stackDepth": prop("integer", "stack frame, default 0 (0 = current function)"),
@@ -235,6 +244,14 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		return s.BreakpointRemove(getStr(a, "id"))
 	case "breakpoint_clear":
 		return s.BreakpointClearAll()
+	case "watch_add":
+		return s.WatchAdd(getStr(a, "expression"))
+	case "watch_remove":
+		return s.WatchRemove(getInt(a, "id"))
+	case "watch_list":
+		return s.WatchList()
+	case "watch_clear":
+		return s.WatchClear()
 	case "request":
 		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), getStrMap(a, "headers"), getStr(a, "body"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
 	case "request_from_files":
@@ -252,15 +269,15 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		}
 		return s.RunCommand(getStr(a, "command"), time.Duration(t)*time.Millisecond)
 	case "run":
-		return s.step("run")
+		return s.step("run", getBool(a, "locals"))
 	case "step_into":
-		return s.step("step_into")
+		return s.step("step_into", getBool(a, "locals"))
 	case "step_over":
-		return s.step("step_over")
+		return s.step("step_over", getBool(a, "locals"))
 	case "step_out":
-		return s.step("step_out")
+		return s.step("step_out", getBool(a, "locals"))
 	case "pause":
-		return s.step("break")
+		return s.step("break", false)
 	case "stack":
 		return s.Stack()
 	case "context":
@@ -327,6 +344,16 @@ func getInt(m map[string]any, k string) int {
 		return n
 	}
 	return 0
+}
+
+func getBool(m map[string]any, k string) bool {
+	switch v := m[k].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true"
+	}
+	return false
 }
 
 func getStrMap(m map[string]any, k string) map[string]string {

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Watch expressions: `watch_add`, `watch_remove`, `watch_list` and `watch_clear` manage up to 20 watch expressions that persist across sessions. Every `run` and `step_*` that stops with `status=break` evaluates the watches in frame 0 with DBGp `eval` and appends a `watches:` block after the location and locals. An error in one watch shows in its line and does not hide the others. Watches are not evaluated after `pause` or any status other than `break`. The tool descriptions and docs warn about side effects and frame 0 (#47)
+- `run`, `step_into`, `step_over` and `step_out` accept an optional `locals` parameter (default false). When it is true and the step pauses at a break, the reply also lists up to 30 top-level local variables of frame 0 with values cut at 120 bytes. The tool sets the session `max_depth` to 0 for the lookup and restores it afterwards. The step reply always includes the location (#43)
+
+## [0.3.2] - 2026-12-18
+
+### Changed
+- The README now recommends the prebuilt release binary as the primary install method and links to `install.md` for the full steps and checksum verification. `go install` is no longer marked as recommended (#52)
+
+### Fixed
+- The MCP config examples, the flags reference and the `--xdebug-*-cmd` flag help no longer repeat the `--container-exec` prefix, and the flags reference shows the real `--local-root` default (#61)
+
+## [0.3.1] - 2026-12-18
+
+### Added
 - `context` and `property_get` accept a `context` parameter: 0 = locals (default), 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`, and others), 2 = user-defined constants. `property_get` uses the context for the DBGp `-c` flag, so superglobal entries and constants can be read by name. An invalid context id returns an error (#41)
 - `property_get` lists children with their full names, supports paging with `page`, child depth with `depth` (restoring the session `max_depth` afterwards), and string size limits with `maxData`. It shows object class names, page information, string size notes, and cuts output at 64 KB (#40)
 - `set_breakpoint` accepts optional `condition`, `hit_value` and `hit_condition` parameters for conditional and hit-count breakpoints. Live and queued breakpoints share one `bp.setArgs()` builder, `breakpoint_list` shows conditions, hit filters and hit counts, and the tool warns that Xdebug does not validate conditions (#38)
@@ -52,7 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Unit tests for DBGp packet framing and XML parsing (`dbgp.go`), property decoding/summarizing, and the `--local-root` / `--docker-root` path translation (`session.go`), including malformed and truncated input (#3)
 - `xdbg --version` prints the release version, and the MCP `serverInfo` reports the same value; `release.yaml` injects it from the tag with `-X main.version` (local builds report `dev`) (#4)
 - `install.md` documents installing from the prebuilt release binaries (linux/darwin, amd64/arm64) and verifying them with `checksums.txt` (#5)
-- `bin/lint.sh` runs gofmt, `go vet`, golangci-lint and shellcheck; `--fix` applies gofmt first. CI has a single `lint` job that runs it; `dbgp.go` is now gofmt-formatted (#11)
+- `bin/lint.sh` runs `go vet`, golangci-lint (with the gofmt check) and shellcheck; `--fix` runs `golangci-lint fmt` first. CI has a single `lint` job that runs it; `dbgp.go` is now gofmt-formatted (#11)
 - `docs/workflow.md` and `docs/release-workflow.md` follow the shared crazy-goat templates; project commands live in the new `AGENTS.md` (#1)
 - `bin/` has the shared issue and worktree helper scripts, plus `worktree-setup.sh` and `worktree-teardown.sh` (#1)
 - CI: `go vet`, `golangci-lint`, `go test -race` and `go build` with the aggregate `ci-ok` check; heavy jobs are skipped for documentation-only changes (#1)

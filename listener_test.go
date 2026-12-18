@@ -1,0 +1,185 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestIsAddrInUse(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"raw errno", syscall.EADDRINUSE, true},
+		{"wrapped OpError", &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", syscall.EADDRINUSE)}, true},
+		{"fmt wrapped", fmt.Errorf("x: %w", syscall.EADDRINUSE), true},
+		{"text only", errors.New("listen tcp :9003: bind: address already in use"), true},
+		{"other errno", syscall.ECONNREFUSED, false},
+		{"other text", errors.New("permission denied"), false},
+	} {
+		if got := isAddrInUse(c.err); got != c.want {
+			t.Errorf("%s: isAddrInUse = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestPortHolderBadAddr(t *testing.T) {
+	for _, addr := range []string{"", "nohostport", "127.0.0.1"} {
+		if got := portHolder(addr); got != "" {
+			t.Errorf("portHolder(%q) = %q, want empty", addr, got)
+		}
+	}
+}
+
+func TestPortHolderFindsListener(t *testing.T) {
+	if _, err := exec.LookPath("lsof"); err != nil {
+		t.Skip("lsof not installed")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := portHolder(ln.Addr().String())
+	if !strings.Contains(got, "pid="+strconv.Itoa(os.Getpid())) {
+		t.Fatalf("portHolder = %q, want our pid %d", got, os.Getpid())
+	}
+}
+
+func TestPortHolderFreePort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	if got := portHolder(addr); got != "" {
+		t.Fatalf("portHolder(free port) = %q, want empty", got)
+	}
+}
+
+func TestAcquireListenerSessionActive(t *testing.T) {
+	_, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	s.conn = conn
+	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAcquireListenerListenerActive(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	ln, err := s.acquireListener(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	s.ln = ln
+	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAcquireListenerBusyPort(t *testing.T) {
+	holder, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	s := newSession("/l", "/d")
+	s.dbgAddr = holder.Addr().String()
+	start := time.Now()
+	ln, err := s.acquireListener(500 * time.Millisecond)
+	if err == nil {
+		ln.Close()
+		t.Fatal("want a busy-port error")
+	}
+	if !strings.Contains(err.Error(), "is busy") || !strings.Contains(err.Error(), s.dbgAddr) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, lerr := exec.LookPath("lsof"); lerr == nil && !strings.Contains(err.Error(), "held by:") {
+		t.Errorf("lsof is installed, the error should name the holder: %v", err)
+	}
+	if d := time.Since(start); d < 400*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("waited %s, want about 500ms", d)
+	}
+}
+
+func TestAcquireListenerWaitsForFreePort(t *testing.T) {
+	holder, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSession("/l", "/d")
+	s.dbgAddr = holder.Addr().String()
+	time.AfterFunc(400*time.Millisecond, func() { holder.Close() })
+	ln, err := s.acquireListener(5 * time.Second)
+	if err != nil {
+		t.Fatalf("acquireListener: %v", err)
+	}
+	ln.Close()
+}
+
+func TestAcquireListenerBadAddress(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:notaport"
+	start := time.Now()
+	if _, err := s.acquireListener(5 * time.Second); err == nil || !strings.HasPrefix(err.Error(), "listen 127.0.0.1:notaport") {
+		t.Fatalf("err = %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("a non-busy error must fail at once, took %s", d)
+	}
+}
+
+func TestOpenOnceAcceptTimeoutClosesListener(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	if _, err := s.openOnce(200*time.Millisecond, 0); err != nil {
+		t.Fatal(err)
+	}
+	addr := listenerAddr(s)
+	if addr == "" {
+		t.Fatal("listener not open")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for listenerAddr(s) != "" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if listenerAddr(s) != "" {
+		t.Fatal("listener still open after the accept timeout")
+	}
+	if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
+		c.Close()
+		t.Fatal("dial succeeded after the listener was closed")
+	}
+}
+
+func TestCloseLn(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.closeLn() // no listener: must not panic
+	s.dbgAddr = "127.0.0.1:0"
+	if _, err := s.openOnce(time.Minute, 0); err != nil {
+		t.Fatal(err)
+	}
+	addr := listenerAddr(s)
+	s.closeLn()
+	if listenerAddr(s) != "" {
+		t.Fatal("s.ln must be nil after closeLn")
+	}
+	if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
+		c.Close()
+		t.Fatal("dial succeeded after closeLn")
+	}
+}
