@@ -114,11 +114,15 @@ func (p *xProp) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 }
 
 type xBkpt struct {
-	ID       string `xml:"id,attr"`
-	Type     string `xml:"type,attr"`
-	Filename string `xml:"filename,attr"`
-	Lineno   int    `xml:"lineno,attr"`
-	State    string `xml:"state,attr"`
+	ID         string `xml:"id,attr"`
+	Type       string `xml:"type,attr"`
+	Filename   string `xml:"filename,attr"`
+	Lineno     int    `xml:"lineno,attr"`
+	State      string `xml:"state,attr"`
+	HitCount   int    `xml:"hit_count,attr"`
+	HitValue   int    `xml:"hit_value,attr"`
+	HitCond    string `xml:"hit_condition,attr"`
+	Expression string `xml:"expression"`
 }
 
 type xErr struct {

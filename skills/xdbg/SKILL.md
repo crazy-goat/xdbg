@@ -194,10 +194,29 @@ Property names must not contain NUL bytes.
 
 ---
 
+## Loops and Hot Paths
+
+Do not call `run` many times to reach an interesting iteration. Add a filter
+to `set_breakpoint` instead:
+
+- `condition`: a PHP expression, for example `{file: "src/Loop.php", line: 12, condition: "$i == 5"}`.
+  The engine stops only when the expression is true.
+- `hit_value` and `hit_condition`: stop on the Nth hit (`==`), from the Nth
+  hit on (`>=`, the default), or every Nth hit (`%`), for example
+  `{file: "src/Loop.php", line: 12, hit_value: 3, hit_condition: "=="}`.
+- With a condition, only the hits where the condition is true count.
+
+Xdebug does not validate conditions: a syntax error or an undefined variable
+is accepted silently and the breakpoint never stops. If the breakpoint does not
+hit, use `eval` during a break to test the expression.
+
+---
+
 ## Common Failure Modes & Recovery
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| Conditional breakpoint never hits | Invalid expression or undefined variable; Xdebug does not validate conditions | Check the expression with `eval` during a break, or check `breakpoint_list` to confirm the condition. |
 | `request` returns `(script finished)` immediately | Breakpoint not hit | Wrong line, wrong file, Xdebug off, or route mismatch. Check `breakpoint_list` and `container_status`. |
 | `run_command` returns `(script finished)` | Breakpoint not hit, or command has no Xdebug trigger | Same as above. Try `listen` + manual launch to verify the command actually runs the code. |
 | `status` shows `no session` after `listen` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |

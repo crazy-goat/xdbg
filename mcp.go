@@ -60,7 +60,13 @@ func newMCP(s *session) *mcpServer {
 	strMap := map[string]any{"type": "object", "description": "HTTP headers", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
 		{"status", "Current debug session state and location.", obj(nil)},
-		{"set_breakpoint", "Set a line breakpoint. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet.", obj(map[string]any{"file": prop("string", "host path, e.g. src/Foo/Bar.php"), "line": prop("integer", "1-based line")}, "file", "line")},
+		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
+			"file":          prop("string", "host path, e.g. src/Foo/Bar.php"),
+			"line":          prop("integer", "1-based line"),
+			"condition":     prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
+			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
+		}, "file", "line")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
 		{"breakpoint_clear", "Clear ALL breakpoints (queued and applied). Safe with or without an active session.", obj(nil)},
@@ -211,7 +217,8 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "status":
 		return s.Status(), nil
 	case "set_breakpoint":
-		return s.SetBreakpoint(getStr(a, "file"), getInt(a, "line"))
+		b := bp{file: getStr(a, "file"), line: getInt(a, "line"), condition: getStr(a, "condition"), hitValue: getInt(a, "hit_value"), hitCond: getStr(a, "hit_condition")}
+		return s.SetBreakpoint(b)
 	case "breakpoint_list":
 		return s.BreakpointList()
 	case "breakpoint_remove":

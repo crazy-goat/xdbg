@@ -461,7 +461,7 @@ func TestSetBreakpointEncodesPath(t *testing.T) {
 				tx := 1
 				if queued {
 					tx = 5
-					if _, err := s.SetBreakpoint(tc.file, 3); err != nil {
+					if _, err := s.SetBreakpoint(bp{file: tc.file, line: 3}); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -484,7 +484,7 @@ func TestSetBreakpointEncodesPath(t *testing.T) {
 
 				if queued {
 					s.adopt(conn)
-				} else if _, err := s.SetBreakpoint(tc.file, 3); err != nil {
+				} else if _, err := s.SetBreakpoint(bp{file: tc.file, line: 3}); err != nil {
 					t.Fatal(err)
 				}
 				if len(s.pending) != 1 || s.pending[0].id != "7" || s.pending[0].file != "/d/"+tc.file {
@@ -499,7 +499,7 @@ func TestSetBreakpointEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`)
 
-	text, err := s.SetBreakpoint("a.php", 3)
+	text, err := s.SetBreakpoint(bp{file: "a.php", line: 3})
 	if err == nil || err.Error() != "breakpoint_set error 200: breakpoint could not be set" || text != "" {
 		t.Fatalf("SetBreakpoint = %q, %v; want the engine error", text, err)
 	}
@@ -511,7 +511,7 @@ func TestSetBreakpointEngineError(t *testing.T) {
 func TestBreakpointListNoSessionShowsQueued(t *testing.T) {
 	s := newSession("/home/dev/app", "/var/www/app")
 	for _, p := range []bp{{file: "src/Foo.php", line: 10}, {file: "src/Bar.php", line: 20}} {
-		if _, err := s.SetBreakpoint(p.file, p.line); err != nil {
+		if _, err := s.SetBreakpoint(bp{file: p.file, line: p.line}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -550,7 +550,7 @@ func TestBreakpointListNoSessionRetainsRejected(t *testing.T) {
 func TestBreakpointListWithSessionMergesQueued(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/home/dev/app", "/var/www/app")
-	if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -576,7 +576,7 @@ func TestBreakpointListWithSessionMergesQueued(t *testing.T) {
 	)
 
 	text, err := s.BreakpointList()
-	want := "id=1 enabled /home/dev/app/a.php:3\nqueued q2 /home/dev/app/b.php:5\n" +
+	want := "id=1 enabled /home/dev/app/a.php:3 hits=0\nqueued q2 /home/dev/app/b.php:5\n" +
 		"rejected q3 /home/dev/app/c.php:7: breakpoint_set error 200: breakpoint could not be set\n"
 	if err != nil || text != want {
 		t.Fatalf("BreakpointList = %q, %v; want %q without an error or duplicate", text, err, want)
@@ -609,11 +609,11 @@ func TestBreakpointListEngineError(t *testing.T) {
 
 func TestBreakpointRemoveQueuedNoSession(t *testing.T) {
 	s := newSession("/home/dev/app", "/var/www/app")
-	first, err := s.SetBreakpoint("src/Foo.php", 10)
+	first, err := s.SetBreakpoint(bp{file: "src/Foo.php", line: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.SetBreakpoint("src/Bar.php", 20)
+	second, err := s.SetBreakpoint(bp{file: "src/Bar.php", line: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +641,7 @@ func TestBreakpointRemoveEmptyIDNoStateChange(t *testing.T) {
 		t.Run(fmt.Sprintf("active=%v", active), func(t *testing.T) {
 			s := newSession("/l", "/d")
 			for _, file := range []string{"a.php", "b.php"} {
-				if _, err := s.SetBreakpoint(file, 3); err != nil {
+				if _, err := s.SetBreakpoint(bp{file: file, line: 3}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -721,7 +721,7 @@ func TestBreakpointRemoveEngineErrorKeepsState(t *testing.T) {
 			}
 			eng, conn := newPipe(t)
 			s := newSession("/l", "/d")
-			if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+			if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 				t.Fatal(err)
 			}
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -766,7 +766,7 @@ func TestBreakpointRemoveEngineErrorKeepsState(t *testing.T) {
 				t.Fatal("the engine did not receive breakpoint_remove")
 			}
 			text, err = s.BreakpointList()
-			if err != nil || text != "id=1001 enabled /l/a.php:3\n" {
+			if err != nil || text != "id=1001 enabled /l/a.php:3 hits=0\n" {
 				t.Fatalf("BreakpointList = %q, %v; want the retained engine breakpoint", text, err)
 			}
 		})
@@ -823,7 +823,7 @@ func TestBreakpointRemoveModes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSession("/l", "/d")
-			if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+			if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 				t.Fatal(err)
 			}
 			if tc.applied {
@@ -884,14 +884,14 @@ func TestBreakpointRemoveModes(t *testing.T) {
 func TestBreakpointHandlesNotReused(t *testing.T) {
 	s := newSession("/l", "/d")
 	for _, file := range []string{"a.php", "b.php"} {
-		if _, err := s.SetBreakpoint(file, 3); err != nil {
+		if _, err := s.SetBreakpoint(bp{file: file, line: 3}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := s.BreakpointRemove("q1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SetBreakpoint("c.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "c.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	text, err := s.BreakpointList()
@@ -901,7 +901,7 @@ func TestBreakpointHandlesNotReused(t *testing.T) {
 	if _, err := s.BreakpointClearAll(); err != nil {
 		t.Fatal(err)
 	}
-	text, err = s.SetBreakpoint("d.php", 3)
+	text, err = s.SetBreakpoint(bp{file: "d.php", line: 3})
 	if err != nil || text != "breakpoint queued q4 /d/d.php:3 (applied on next session)" {
 		t.Fatalf("SetBreakpoint = %q, %v; a cleared handle must not be reused", text, err)
 	}
@@ -909,7 +909,7 @@ func TestBreakpointHandlesNotReused(t *testing.T) {
 
 func TestBreakpointHandleAcrossSessions(t *testing.T) {
 	s := newSession("/l", "/d")
-	if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	for i, id := range []string{"1001", "2001"} {
@@ -1135,7 +1135,7 @@ func TestAdoptRejectedPendingBreakpoint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, conn := newPipe(t)
 			s := newSession("/l", "/d")
-			if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+			if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 				t.Fatal(err)
 			}
 			responses := []string{
@@ -1146,7 +1146,7 @@ func TestAdoptRejectedPendingBreakpoint(t *testing.T) {
 				`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`,
 			}
 			if tc.inner != "" {
-				if _, err := s.SetBreakpoint("b.php", 4); err != nil {
+				if _, err := s.SetBreakpoint(bp{file: "b.php", line: 4}); err != nil {
 					t.Fatal(err)
 				}
 				responses = append(responses, `<response command="breakpoint_set" id="7"/>`)
@@ -1471,7 +1471,7 @@ func assertNoOrphan(t *testing.T, s *session, err error) {
 func TestListenWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = freeAddr(t)
-	if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	// The engine connects at once but finishes the handshake after the caller's
@@ -1519,7 +1519,7 @@ func TestRunCommandSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = freeAddr(t)
 	s.containerExec = "true"
-	if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	go slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
@@ -1691,7 +1691,7 @@ func TestToHostDecodesURI(t *testing.T) {
 
 func TestBreakpointListPreservesPlainPercentEscapes(t *testing.T) {
 	s := newSession("/l", "/d")
-	if _, err := s.SetBreakpoint("literal%20.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "literal%20.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1725,7 +1725,7 @@ func TestLocationAndStackDecodeFileURI(t *testing.T) {
 func TestAdoptBreakpointWithEmptyDockerRoot(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/home/dev/app", "")
-	if _, err := s.SetBreakpoint("src/Foo.php", 10); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "src/Foo.php", line: 10}); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -2100,7 +2100,7 @@ func TestAdoptNegotiatesAsyncBreak(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, conn := newPipe(t)
 			s := newSession("/l", "/d")
-			if _, err := s.SetBreakpoint("a.php", 3); err != nil {
+			if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 				t.Fatal(err)
 			}
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -2199,6 +2199,112 @@ func TestLsofHost(t *testing.T) {
 		if got != tt.want || ok != tt.ok {
 			t.Errorf("lsofHost(%q) = %q, %v, want %q, %v", tt.name, got, ok, tt.want, tt.ok)
 		}
+	}
+}
+
+func TestBreakpointArgsLine(t *testing.T) {
+	got := bp{file: "/d/a.php", line: 3}.setArgs()
+	want := `-t line -f "file:///d/a.php" -n 3`
+	if got != want {
+		t.Fatalf("setArgs() = %q; want %q", got, want)
+	}
+}
+
+func TestBreakpointArgsConditional(t *testing.T) {
+	got := bp{file: "/d/a.php", line: 3, condition: "$i == 5"}.setArgs()
+	want := `-t conditional -f "file:///d/a.php" -n 3 -- JGkgPT0gNQ==`
+	if got != want {
+		t.Fatalf("setArgs() = %q; want %q", got, want)
+	}
+}
+
+func TestBreakpointArgsHitCount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		b    bp
+		want string
+	}{
+		{"hit only", bp{file: "/d/a.php", line: 3, hitValue: 3, hitCond: "=="}, `-t line -f "file:///d/a.php" -n 3 -h 3 -o ==`},
+		{"condition and hit", bp{file: "/d/a.php", line: 3, condition: "$i > 5", hitValue: 3, hitCond: "=="}, `-t conditional -f "file:///d/a.php" -n 3 -h 3 -o == -- JGkgPiA1`},
+	} {
+		if got := tc.b.setArgs(); got != tc.want {
+			t.Errorf("%s: setArgs() = %q; want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSetBreakpointConditionalLive(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	wantCmd := `breakpoint_set -t conditional -f "file:///d/a.php" -n 3 -- JGkgPT0gNQ==`
+	go func() {
+		cmd, tx := eng.readCmd()
+		if cmd != wantCmd {
+			t.Errorf("engine got %q; want %q", cmd, wantCmd)
+		}
+		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `" id="10001"/>`)
+	}()
+
+	out, err := s.SetBreakpoint(bp{file: "a.php", line: 3, condition: "$i == 5"})
+	if err != nil {
+		t.Fatalf("SetBreakpoint() error = %v", err)
+	}
+	if !strings.Contains(out, "id=10001") || !strings.Contains(out, "if $i == 5") ||
+		!strings.Contains(out, "note: Xdebug does not validate conditions") {
+		t.Fatalf("SetBreakpoint() = %q; want id, condition and warning", out)
+	}
+}
+
+func TestAdoptReplaysConditionalBreakpoint(t *testing.T) {
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	s.pending = []bp{{file: "/d/a.php", line: 3, condition: "$i > 5", hitValue: 2, hitCond: "==", qid: "q1"}}
+	wantCmd := `breakpoint_set -t conditional -f "file:///d/a.php" -n 3 -h 2 -o == -- JGkgPiA1`
+	go func() {
+		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
+		for i := 0; i < 5; i++ {
+			cmd, tx := eng.readCmd()
+			switch {
+			case strings.HasPrefix(cmd, "breakpoint_set"):
+				if cmd != wantCmd {
+					t.Errorf("replayed command = %q; want %q", cmd, wantCmd)
+				}
+				eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `" id="7"/>`)
+				return
+			case strings.HasPrefix(cmd, "feature_get"):
+				eng.send(xmlProlog + withTx(featureAsyncResponse, tx))
+			default:
+				eng.send(xmlProlog + withTx(`<response command="feature_set" success="1"/>`, tx))
+			}
+		}
+	}()
+
+	s.adopt(conn)
+	if len(s.pending) != 1 || s.pending[0].id != "7" {
+		t.Fatalf("pending = %+v; want replayed breakpoint applied with id 7", s.pending)
+	}
+}
+
+func TestBreakpointListShowsCondition(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	go func() {
+		cmd, tx := eng.readCmd()
+		if cmd != "breakpoint_list" {
+			t.Errorf("engine got %q; want breakpoint_list", cmd)
+		}
+		eng.send(xmlProlog + `<response command="breakpoint_list" transaction_id="` + tx + `">` +
+			`<breakpoint type="line" filename="file:///d/a.php" lineno="6" state="enabled" hit_count="4" hit_condition="&gt;=" hit_value="3" id="10001"></breakpoint>` +
+			`<breakpoint type="conditional" filename="file:///d/a.php" lineno="6" state="enabled" hit_count="0" hit_value="0" id="10002"><expression encoding="base64"><![CDATA[JGkgPT0gNQ==]]></expression></breakpoint>` +
+			`</response>`)
+	}()
+
+	text, err := s.BreakpointList()
+	if err != nil {
+		t.Fatalf("BreakpointList() error = %v", err)
+	}
+	if !strings.Contains(text, "id=10001 enabled /l/a.php:6 hit>=3 hits=4") ||
+		!strings.Contains(text, "id=10002 enabled /l/a.php:6 if $i == 5 hits=0") {
+		t.Fatalf("BreakpointList() = %q; want decoded condition and hit details", text)
 	}
 }
 

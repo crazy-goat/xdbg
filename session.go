@@ -48,11 +48,44 @@ type commandResult struct {
 }
 
 type bp struct {
-	file string // container path
-	line int
-	id   string // assigned by the engine on apply
-	qid  string // stable local handle
-	err  string // why the last apply failed
+	file      string // container path
+	line      int
+	condition string // PHP expression, raw (not base64); "" = none
+	hitValue  int    // 0 = no hit filter
+	hitCond   string // ">=", "==", "%"; set when hitValue > 0
+	id        string // assigned by the engine on apply
+	qid       string // stable local handle
+	err       string // why the last apply failed
+}
+
+// setArgs returns the breakpoint_set arguments (without -i) for b.
+func (b bp) setArgs() string {
+	parts := []string{"-t"}
+	if b.condition != "" {
+		parts = append(parts, "conditional")
+	} else {
+		parts = append(parts, "line")
+	}
+	parts = append(parts, "-f", quoteArg(fileURI(b.file)), "-n", strconv.Itoa(b.line))
+	if b.hitValue > 0 {
+		parts = append(parts, "-h", strconv.Itoa(b.hitValue), "-o", b.hitCond)
+	}
+	if b.condition != "" {
+		parts = append(parts, "--", base64.StdEncoding.EncodeToString([]byte(b.condition)))
+	}
+	return strings.Join(parts, " ")
+}
+
+// describe renders the breakpoint location and filters with host paths.
+func (b bp) describe(toHost func(string) string) string {
+	s := fmt.Sprintf("%s:%d", toHost(b.file), b.line)
+	if b.condition != "" {
+		s += " if " + b.condition
+	}
+	if b.hitValue > 0 {
+		s += fmt.Sprintf(" hit%s%d", b.hitCond, b.hitValue)
+	}
+	return s
 }
 
 // acceptAttempt identifies one listener goroutine so a late Accept cannot be
@@ -479,7 +512,7 @@ func (s *session) adoptLocked(conn net.Conn) {
 	for i := range s.pending {
 		p := &s.pending[i]
 		p.id, p.err = "", ""
-		r, _, err := s.rawLocked("breakpoint_set", breakpointSetArgs(p.file, p.line))
+		r, _, err := s.rawLocked("breakpoint_set", p.setArgs())
 		if err != nil {
 			p.err = err.Error()
 			log.Printf("breakpoint %s:%d rejected: %v", p.file, p.line, err)
@@ -953,10 +986,6 @@ func fileURI(containerPath string) string {
 	return (&url.URL{Scheme: "file", Path: containerPath}).String()
 }
 
-func breakpointSetArgs(containerPath string, line int) string {
-	return fmt.Sprintf("-t line -f %s -n %d", quoteArg(fileURI(containerPath)), line)
-}
-
 // --- public command methods (used by both MCP and HTTP front-ends) ----------
 
 func (s *session) clearLocationLocked() {
@@ -976,23 +1005,42 @@ func (s *session) Status() string {
 	return fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.state, s.location(), len(s.pending))
 }
 
-func (s *session) SetBreakpoint(file string, line int) (string, error) {
-	if file == "" || line <= 0 {
+func (s *session) SetBreakpoint(b bp) (string, error) {
+	if b.file == "" || b.line <= 0 {
 		return "", fmt.Errorf("file and line>0 required")
 	}
+	if b.hitValue < 0 {
+		return "", fmt.Errorf("hit_value must be >= 1")
+	}
+	if b.hitCond != "" && b.hitCond != ">=" && b.hitCond != "==" && b.hitCond != "%" {
+		return "", fmt.Errorf("hit_condition must be one of >=, ==, %%")
+	}
+	if b.hitCond != "" && b.hitValue == 0 {
+		return "", fmt.Errorf("hit_condition needs hit_value")
+	}
+	if b.hitValue > 0 && b.hitCond == "" {
+		b.hitCond = ">="
+	}
+	const condNote = "\nnote: Xdebug does not validate conditions; if it never stops, test the expression with eval during a break"
+	note := ""
+	if b.condition != "" {
+		note = condNote
+	}
 	s.mu.Lock()
-	cpath := s.toContainer(file)
+	cpath := s.toContainer(b.file)
 	s.nextQID++
-	b := bp{file: cpath, line: line, qid: "q" + strconv.Itoa(s.nextQID)}
+	b.file = cpath
+	b.qid = "q" + strconv.Itoa(s.nextQID)
 	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
+	identity := func(p string) string { return p }
 	if !live {
 		s.mu.Lock()
 		s.pending = append(s.pending, b)
 		s.mu.Unlock()
-		return fmt.Sprintf("breakpoint queued %s %s:%d (applied on next session)", b.qid, cpath, line), nil
+		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s", b.qid, b.describe(identity), note), nil
 	}
-	r, _, err := s.cmd("breakpoint_set", breakpointSetArgs(cpath, line))
+	r, _, err := s.cmd("breakpoint_set", b.setArgs())
 	if err != nil {
 		return "", err
 	}
@@ -1000,7 +1048,7 @@ func (s *session) SetBreakpoint(file string, line int) (string, error) {
 	s.mu.Lock()
 	s.pending = append(s.pending, b)
 	s.mu.Unlock()
-	return fmt.Sprintf("breakpoint set id=%s %s:%d", b.id, cpath, line), nil
+	return fmt.Sprintf("breakpoint set id=%s %s%s", b.id, b.describe(identity), note), nil
 }
 
 func (s *session) BreakpointList() (string, error) {
@@ -1015,7 +1063,18 @@ func (s *session) BreakpointList() (string, error) {
 		}
 		s.mu.Lock()
 		for _, e := range r.Breakpoints {
-			fmt.Fprintf(&b, "id=%s %s %s:%d\n", e.ID, e.State, s.toHost(e.Filename), e.Lineno)
+			fmt.Fprintf(&b, "id=%s %s %s:%d", e.ID, e.State, s.toHost(e.Filename), e.Lineno)
+			if e.Expression != "" {
+				expr := strings.TrimSpace(e.Expression)
+				if dec, err := base64.StdEncoding.DecodeString(expr); err == nil {
+					expr = string(dec)
+				}
+				fmt.Fprintf(&b, " if %s", expr)
+			}
+			if e.HitValue > 0 {
+				fmt.Fprintf(&b, " hit%s%d", e.HitCond, e.HitValue)
+			}
+			fmt.Fprintf(&b, " hits=%d\n", e.HitCount)
 		}
 		s.mu.Unlock()
 	}
@@ -1023,9 +1082,9 @@ func (s *session) BreakpointList() (string, error) {
 	defer s.mu.Unlock()
 	for _, p := range s.pending {
 		if p.err != "" {
-			fmt.Fprintf(&b, "rejected %s %s:%d: %s\n", p.qid, s.toHost(p.file), p.line, p.err)
+			fmt.Fprintf(&b, "rejected %s %s: %s\n", p.qid, p.describe(s.toHost), p.err)
 		} else if s.conn == nil || p.id == "" {
-			fmt.Fprintf(&b, "queued %s %s:%d\n", p.qid, s.toHost(p.file), p.line)
+			fmt.Fprintf(&b, "queued %s %s\n", p.qid, p.describe(s.toHost))
 		}
 	}
 	if b.Len() == 0 {

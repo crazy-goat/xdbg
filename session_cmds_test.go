@@ -155,8 +155,20 @@ func TestSetBreakpointValidation(t *testing.T) {
 		file string
 		line int
 	}{{"", 3}, {"a.php", 0}, {"a.php", -1}} {
-		if _, err := s.SetBreakpoint(input.file, input.line); err == nil || !strings.Contains(err.Error(), "file and line>0 required") {
-			t.Errorf("SetBreakpoint(%q, %d) error = %v", input.file, input.line, err)
+		if _, err := s.SetBreakpoint(bp{file: input.file, line: input.line}); err == nil || !strings.Contains(err.Error(), "file and line>0 required") {
+			t.Errorf("SetBreakpoint(bp{file: %q, line: %d}) error = %v", input.file, input.line, err)
+		}
+	}
+	for _, tc := range []struct {
+		b   bp
+		err string
+	}{
+		{bp{file: "a.php", line: 3, hitValue: 3, hitCond: "<"}, "hit_condition must be one of >=, ==, %"},
+		{bp{file: "a.php", line: 3, hitCond: "=="}, "hit_condition needs hit_value"},
+		{bp{file: "a.php", line: 3, hitValue: -1}, "hit_value must be >= 1"},
+	} {
+		if _, err := s.SetBreakpoint(tc.b); err == nil || err.Error() != tc.err {
+			t.Errorf("SetBreakpoint(%+v) error = %v; want %q", tc.b, err, tc.err)
 		}
 	}
 	if len(s.pending) != 0 {
@@ -164,9 +176,24 @@ func TestSetBreakpointValidation(t *testing.T) {
 	}
 }
 
+func TestSetBreakpointQueuedHitConditionDefaults(t *testing.T) {
+	s := newSession("/l", "/d")
+	out, err := s.SetBreakpoint(bp{file: "a.php", line: 4, hitValue: 3})
+	if err != nil || out != "breakpoint queued q1 /d/a.php:4 hit>=3 (applied on next session)" {
+		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
+	}
+	if len(s.pending) != 1 || s.pending[0].hitCond != ">=" || s.pending[0].hitValue != 3 {
+		t.Fatalf("pending = %+v; want default hitCond >= and hitValue 3", s.pending)
+	}
+	list, err := s.BreakpointList()
+	if err != nil || list != "queued q1 /l/a.php:4 hit>=3\n" {
+		t.Fatalf("BreakpointList = %q, %v; want the hit count", list, err)
+	}
+}
+
 func TestSetBreakpointQueuedWithoutSession(t *testing.T) {
 	s := newSession("/l", "/d")
-	out, err := s.SetBreakpoint("/l/src/A.php", 5)
+	out, err := s.SetBreakpoint(bp{file: "/l/src/A.php", line: 5})
 	if err != nil || out != "breakpoint queued q1 /d/src/A.php:5 (applied on next session)" {
 		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
 	}
@@ -179,7 +206,7 @@ func TestSetBreakpointAppliedInSession(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	response := eng.answer(xmlProlog + `<response command="breakpoint_set" transaction_id="1" state="enabled" id="12"/>`)
 
-	out, err := s.SetBreakpoint("src/A.php", 5)
+	out, err := s.SetBreakpoint(bp{file: "src/A.php", line: 5})
 	if command := <-response; command != `breakpoint_set -i 1 -t line -f "file:///d/src/A.php" -n 5` {
 		t.Fatalf("engine got %q", command)
 	}
