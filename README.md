@@ -341,7 +341,7 @@ returns `on must be call or return`. A live breakpoint returns
 An engine `<error>` reply returns an error and does not store the breakpoint.
 The class and function are quoted in DBGp, so namespaced classes work.
 Example: `{function:"bar", class:"Foo"}` or
-`{function:"App\\\\Service\\\\Importer::import", on:"return"}`.
+`{function:"App\\Service\\Importer::import", on:"return"}`.
 
 ### `xdbg_breakpoint_list()`
 Lists all breakpoints known to the engine, with their ids, state
