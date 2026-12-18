@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func dbgpPacket(xml string) string { return fmt.Sprintf("%d\x00%s\x00", len(xml), xml) }
@@ -327,18 +328,22 @@ func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
-		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
+		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==<message filename="file:///d/other.php" lineno="99"/></stream>`)
 		eng.send(xmlProlog + `<response command="step_over" transaction_id="1" status="break" reason="ok"/>`)
 	}()
 
 	r, _, err := s.cmd("step_over", "")
 	if err != nil || r == nil || r.Status != "break" || s.state != "break" {
 		t.Fatalf("got %+v, %v, state %q", r, err, s.state)
+	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; a skipped stream packet must not change it", s.file, s.line)
 	}
 }
 
@@ -348,17 +353,21 @@ func TestRawLockedSkipsNotify(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
-		eng.send(xmlProlog + `<notify name="breakpoint_resolved"/>`)
+		eng.send(xmlProlog + `<notify name="breakpoint_resolved"><message filename="file:///d/other.php" lineno="99"/></notify>`)
 		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="1" id="70001"/>`)
 	}()
 
 	r, _, err := s.cmd("breakpoint_set", "-t line -f file:///d/a.php -n 3")
 	if err != nil || r == nil || r.ID != "70001" {
 		t.Fatalf("got %+v, %v", r, err)
+	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; a skipped notify must not change it", s.file, s.line)
 	}
 }
 
@@ -368,13 +377,14 @@ func TestRawLockedSkipsUnsolicitedResponse(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<response command="frobnicate" transaction_id="1"><error code="4"><message>unimplemented command</message></error></response>`)
 		eng.readCmd()
-		eng.send(xmlProlog + `<response status="stopping" reason="ok"/>`)
+		eng.send(xmlProlog + `<response status="stopping" reason="ok"><message filename="file:///d/other.php" lineno="99"/></response>`)
 		eng.send(xmlProlog + `<response command="stack_get" transaction_id="2"><stack where="{main}" level="0" filename="file:///d/a.php" lineno="3"/></response>`)
 	}()
 
@@ -388,6 +398,9 @@ func TestRawLockedSkipsUnsolicitedResponse(t *testing.T) {
 	if s.state == "stopping" {
 		t.Fatalf("state = %q; an unsolicited response must not be adopted", s.state)
 	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; an unsolicited response must not change it", s.file, s.line)
+	}
 }
 
 func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
@@ -396,11 +409,12 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
-		eng.send(xmlProlog + `<response command="status" transaction_id="99" status="stopping"/>`)
+		eng.send(xmlProlog + `<response command="status" transaction_id="99" status="stopping"><message filename="file:///d/other.php" lineno="99"/></response>`)
 		eng.send(xmlProlog + `<response command="run" transaction_id="1" status="break"/>`)
 	}()
 
@@ -410,6 +424,9 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	}
 	if s.state == "stopping" {
 		t.Fatalf("state = %q; a wrong transaction_id must not be adopted", s.state)
+	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; a wrong transaction_id must not change it", s.file, s.line)
 	}
 }
 
@@ -1918,7 +1935,7 @@ func TestLocationAndStackDecodeFileURI(t *testing.T) {
 		`<response command="stack_get"><stack level="0" where="main" filename="file:///d/my%20dir/a%20b.php" lineno="3"/></response>`,
 	)
 
-	text, err := s.step("run")
+	text, err := s.step("run", false)
 	if err != nil || text != "state=break reason=ok\nlocation=/l/my dir/a b.php:3" {
 		t.Fatalf("run = %q, %v; want the decoded host path", text, err)
 	}
@@ -1972,7 +1989,7 @@ func TestStepStoppingClearsLocation(t *testing.T) {
 	s.file, s.line = "/l/t.php", 5
 	go eng.respondTo("run -i 1\x00", "<response command=\"run\" status=\"stopping\" reason=\"ok\"/>")
 
-	out, err := s.step("run")
+	out, err := s.step("run", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1986,7 +2003,7 @@ func TestStepStartingClearsLocation(t *testing.T) {
 	s.file, s.line = "/l/t.php", 5
 	go eng.respondTo("run -i 1\x00", "<response command=\"run\" status=\"starting\" reason=\"ok\"/>")
 
-	out, err := s.step("run")
+	out, err := s.step("run", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1999,7 +2016,7 @@ func TestStepBreakUpdatesLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respondTo("step_over -i 1\x00", "<response command=\"step_over\" status=\"break\" reason=\"ok\"><message filename=\"file:///d/t.php\" lineno=\"7\"/></response>")
 
-	out, err := s.step("step_over")
+	out, err := s.step("step_over", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2105,14 +2122,14 @@ func TestPauseInterruptsRun(t *testing.T) {
 
 	runErr := make(chan error, 1)
 	go func() {
-		_, err := s.step("run")
+		_, err := s.step("run", false)
 		runErr <- err
 	}()
 
 	breakOut := make(chan string, 1)
 	breakErr := make(chan error, 1)
 	go func() {
-		out, err := s.step("break")
+		out, err := s.step("break", false)
 		breakOut <- out
 		breakErr <- err
 	}()
@@ -2147,7 +2164,7 @@ func TestPendingCommandsFailOnDisconnect(t *testing.T) {
 	s, eng := newActivePipe(t)
 	runErr := make(chan error, 1)
 	go func() {
-		_, err := s.step("run")
+		_, err := s.step("run", false)
 		runErr <- err
 	}()
 	eng.readCmd() // wait until run is on the wire
@@ -2172,7 +2189,7 @@ func TestDetachWhileRunPending(t *testing.T) {
 	s, eng := newActivePipe(t)
 	runErr := make(chan error, 1)
 	go func() {
-		_, err := s.step("run")
+		_, err := s.step("run", false)
 		runErr <- err
 	}()
 	eng.readCmd() // the run command is pending in the engine
@@ -2202,7 +2219,7 @@ func TestStopWhileRunPending(t *testing.T) {
 	s, eng := newActivePipe(t)
 	runErr := make(chan error, 1)
 	go func() {
-		_, err := s.step("run")
+		_, err := s.step("run", false)
 		runErr <- err
 	}()
 	eng.readCmd() // the run command is pending in the engine
@@ -2282,7 +2299,7 @@ func TestStartReaderFailsPreviousWaiters(t *testing.T) {
 	s, eng := newActivePipe(t)
 	runErr := make(chan error, 1)
 	go func() {
-		_, err := s.step("run")
+		_, err := s.step("run", false)
 		runErr <- err
 	}()
 	eng.readCmd() // run is pending on the old connection; its reader stays alive
@@ -2337,7 +2354,7 @@ func TestLateReaderDoesNotDisturbNewSession(t *testing.T) {
 func TestPauseRejectedWhenAsyncBreakUnsupported(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.asyncBreak = false
-	if _, err := s.step("break"); err == nil || !strings.Contains(err.Error(), "supports_async=0") {
+	if _, err := s.step("break", false); err == nil || !strings.Contains(err.Error(), "supports_async=0") {
 		t.Fatalf("pause = %v; want a supports_async=0 error", err)
 	}
 }
@@ -2564,6 +2581,507 @@ func TestBreakpointListShowsCondition(t *testing.T) {
 	}
 }
 
+func collectStepCommands(t *testing.T, ch <-chan string, n int) []string {
+	t.Helper()
+	got := make([]string, 0, n)
+	for len(got) < n {
+		select {
+		case cmd := <-ch:
+			got = append(got, cmd)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("got %d commands %q, want %d", len(got), got, n)
+		}
+	}
+	return got
+}
+
+func TestStepWithLocals(t *testing.T) {
+	s, eng := newActivePipe(t)
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response xmlns:xdebug="https://xdebug.org/dbgp/xdebug" command="step_over" status="break" reason="ok">` +
+				`<xdebug:message filename="file:///d/a.php" lineno="5"/></response>`
+		case "context_get -d 0 -c 0":
+			return `<response command="context_get" status="break">` +
+				`<property name="$x" fullname="$x" type="int">1</property>` +
+				`<property name="$big" fullname="$big" type="array" numchildren="5"></property></response>`
+		default:
+			return `<response command="feature_set" status="break"/>`
+		}
+	}, 4)
+
+	out, err := s.step("step_over", true)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	got := collectStepCommands(t, cmds, 4)
+	want := []string{
+		"step_over",
+		"feature_set -n max_depth -v 0",
+		"context_get -d 0 -c 0",
+		"feature_set -n max_depth -v 3",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("engine commands = %q; want %q", got, want)
+	}
+	if !strings.Contains(out, "location=/l/a.php:5") ||
+		!strings.Contains(out, "$x (int) = 1") ||
+		!strings.Contains(out, "$big (array) = array {5 children}") {
+		t.Fatalf("step output = %q; want the location and both locals", out)
+	}
+}
+
+func TestStepWithoutLocals(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("step_over -i 1\x00", `<response command="step_over" status="break" reason="ok"/>`)
+
+	if _, err := s.step("step_over", false); err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got another command after a step without locals")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestStepStoppingSkipsLocals(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("step_over -i 1\x00", `<response command="step_over" status="stopping" reason="ok"/>`)
+
+	out, err := s.step("step_over", true)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	if !strings.Contains(out, "(script finished)") || !strings.Contains(out, "location=-") {
+		t.Fatalf("step output = %q; want a finished script without a location", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got a command after status=stopping")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestStepLocalsCapped(t *testing.T) {
+	s, eng := newActivePipe(t)
+	var props strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&props, `<property name="$v%d" fullname="$v%d" type="int">%d</property>`, i, i, i)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case strings.HasPrefix(cmd, "step_over"):
+			return `<response command="step_over" status="break" reason="ok">` +
+				`<message filename="file:///d/a.php" lineno="1"/></response>`
+		case strings.HasPrefix(cmd, "context_get"):
+			return `<response command="context_get" status="break">` + props.String() + `</response>`
+		default:
+			return `<response command="feature_set" status="break"/>`
+		}
+	}, 4)
+
+	out, err := s.step("step_over", true)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 4)
+	if n := strings.Count(out, "\n  $v"); n != maxLocalsLines {
+		t.Fatalf("locals lines = %d; want %d", n, maxLocalsLines)
+	}
+	if !strings.Contains(out, "(10 more; call context for all)") {
+		t.Fatalf("step output = %q; want the more-vars note", out)
+	}
+	if strings.Contains(out, "$v30") {
+		t.Fatalf("step output = %q; want no variable after the cap", out)
+	}
+}
+
+func TestStepLocalsErrorDoesNotFailStep(t *testing.T) {
+	s, eng := newActivePipe(t)
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case strings.HasPrefix(cmd, "step_over"):
+			return `<response command="step_over" status="break" reason="ok">` +
+				`<message filename="file:///d/a.php" lineno="7"/></response>`
+		case strings.HasPrefix(cmd, "context_get"):
+			return `<response command="context_get" status="break"><error code="301"><message>could not get context</message></error></response>`
+		default:
+			return `<response command="feature_set" status="break"/>`
+		}
+	}, 4)
+
+	out, err := s.step("step_over", true)
+	if err != nil {
+		t.Fatalf("step() error = %v; want the step to succeed", err)
+	}
+	got := collectStepCommands(t, cmds, 4)
+	if got[3] != "feature_set -n max_depth -v 3" {
+		t.Fatalf("last command = %q; want the max_depth restore", got[3])
+	}
+	if !strings.Contains(out, "state=break") || !strings.Contains(out, "locals: (error") {
+		t.Fatalf("step output = %q; want the step output and a locals error line", out)
+	}
+}
+
+func TestWatchAddListRemove(t *testing.T) {
+	s := newSession("/l", "/d")
+	out, err := s.WatchAdd("$i")
+	if err != nil || out != "watch 1 added: $i" {
+		t.Fatalf("WatchAdd = %q, %v; want watch 1 added: $i", out, err)
+	}
+	out, err = s.WatchAdd("count($items)")
+	if err != nil || out != "watch 2 added: count($items)" {
+		t.Fatalf("WatchAdd = %q, %v; want watch 2 added: count($items)", out, err)
+	}
+	out, err = s.WatchList()
+	want := "[1] $i\n[2] count($items)\n(not paused; values are shown after the next run/step)"
+	if err != nil || out != want {
+		t.Fatalf("WatchList = %q, %v; want %q", out, err, want)
+	}
+	out, err = s.WatchRemove(1)
+	if err != nil || out != "watch 1 removed" {
+		t.Fatalf("WatchRemove(1) = %q, %v; want watch 1 removed", out, err)
+	}
+	out, err = s.WatchList()
+	want = "[2] count($items)\n(not paused; values are shown after the next run/step)"
+	if err != nil || out != want {
+		t.Fatalf("WatchList after remove = %q, %v; want %q", out, err, want)
+	}
+	if _, err := s.WatchRemove(99); err == nil || !strings.Contains(err.Error(), "no watch with id 99") {
+		t.Fatalf("WatchRemove(99) = %v; want no watch with id 99", err)
+	}
+	out, err = s.WatchClear()
+	if err != nil || out != "cleared 1 watch(es)" {
+		t.Fatalf("WatchClear = %q, %v; want cleared 1 watch(es)", out, err)
+	}
+	if out, err := s.WatchList(); err != nil || out != "(no watches)" {
+		t.Fatalf("WatchList after clear = %q, %v; want (no watches)", out, err)
+	}
+}
+
+func TestWatchAddRejectsEmpty(t *testing.T) {
+	s := newSession("/l", "/d")
+	for _, expr := range []string{"", "  "} {
+		if _, err := s.WatchAdd(expr); err == nil || err.Error() != "expression required" {
+			t.Fatalf("WatchAdd(%q) = %v; want expression required", expr, err)
+		}
+	}
+	if _, err := s.WatchAdd("$a\x00b"); err == nil || err.Error() != "expression must not contain NUL" {
+		t.Fatalf("WatchAdd with NUL = %v; want expression must not contain NUL", err)
+	}
+}
+
+func TestWatchAddLimit(t *testing.T) {
+	s := newSession("/l", "/d")
+	for i := 1; i <= maxWatches; i++ {
+		if _, err := s.WatchAdd(fmt.Sprintf("$v%d", i)); err != nil {
+			t.Fatalf("WatchAdd %d: %v", i, err)
+		}
+	}
+	if _, err := s.WatchAdd("$one_too_many"); err == nil || err.Error() != "too many watches (max 20)" {
+		t.Fatalf("21st WatchAdd = %v; want too many watches (max 20)", err)
+	}
+}
+
+func TestStepEvaluatesWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("count($items)"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok">` +
+				`<message filename="file:///d/a.php" lineno="5"/></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$i")):
+			return `<response command="eval" status="break"><property type="int">3</property></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("count($items)")):
+			return `<response command="eval" status="break"><property type="int">10</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	got := collectStepCommands(t, cmds, 3)
+	want := []string{
+		"step_over",
+		"eval -- " + base64.StdEncoding.EncodeToString([]byte("$i")),
+		"eval -- " + base64.StdEncoding.EncodeToString([]byte("count($items)")),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("engine commands = %q; want %q", got, want)
+	}
+	for _, line := range []string{"state=break reason=ok", "location=/l/a.php:5", "watches:", "  [1] $i = 3", "  [2] count($items) = 10"} {
+		if !strings.Contains(out, line) {
+			t.Errorf("step output = %q; missing %q", out, line)
+		}
+	}
+}
+
+func TestStepWithLocalsAndWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case cmd == "step_over":
+			return `<response command="step_over" status="break" reason="ok">` +
+				`<message filename="file:///d/a.php" lineno="5"/></response>`
+		case cmd == "context_get -d 0 -c 0":
+			return `<response command="context_get" status="break"><property name="$x" fullname="$x" type="int">1</property></response>`
+		case strings.HasPrefix(cmd, "eval -- "):
+			return `<response command="eval" status="break"><property type="int">3</property></response>`
+		default:
+			return `<response command="feature_set" status="break"/>`
+		}
+	}, 5)
+
+	out, err := s.step("step_over", true)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 5)
+	localsAt := strings.Index(out, "locals:")
+	watchesAt := strings.Index(out, "watches:")
+	if localsAt < 0 || watchesAt < 0 || watchesAt < localsAt {
+		t.Fatalf("step output = %q; want the watches block after the locals block", out)
+	}
+	if !strings.Contains(out, "  [1] $i = 3") {
+		t.Fatalf("step output = %q; want the watch value", out)
+	}
+}
+
+func TestStepWatchErrorContinues(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("$b"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$a")):
+			return `<response command="eval"><error code="206"><message><![CDATA[Call to undefined function]]></message></error></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$b")):
+			return `<response command="eval" status="break"><property type="int">2</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v; want the step to succeed", err)
+	}
+	collectStepCommands(t, cmds, 3)
+	if !strings.Contains(out, "  [1] $a = eval error 206: Call to undefined function") ||
+		!strings.Contains(out, "  [2] $b = 2") {
+		t.Fatalf("step output = %q; want the error for [1] and the value for [2]", out)
+	}
+}
+
+func TestStepWatchMultiline(t *testing.T) {
+	s, eng := newActivePipe(t)
+	expr := "$a\n$b"
+	if _, err := s.WatchAdd(expr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("$s"); err != nil {
+		t.Fatal(err)
+	}
+	val := "line1\nline2\rline3"
+	b64Val := base64.StdEncoding.EncodeToString([]byte(val))
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte(expr)):
+			return `<response command="eval" status="break"><property type="int">2</property></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$s")):
+			return `<response command="eval" status="break"><property type="string" encoding="base64">` + b64Val + `</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 3)
+	idx := strings.Index(out, "watches:")
+	if idx < 0 {
+		t.Fatalf("step output = %q; want a watches block", out)
+	}
+	lines := strings.Split(out[idx:], "\n")
+	want := []string{
+		"watches:",
+		`  [1] $a\n$b = 2`,
+		`  [2] $s = line1\nline2\rline3`,
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("watches lines = %q; want %q", lines, want)
+	}
+}
+
+func TestStepWatchNull(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$nope"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		default:
+			return `<response command="eval" status="break"><property type="null"/></response>`
+		}
+	}, 2)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 2)
+	if !strings.Contains(out, "  [1] $nope = null") {
+		t.Fatalf("step output = %q; want the null watch line", out)
+	}
+}
+
+func TestStepStoppingSkipsWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	go eng.respondTo("step_over -i 1\x00", `<response command="step_over" status="stopping" reason="ok"/>`)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	if strings.Contains(out, "watches:") {
+		t.Fatalf("step output = %q; want no watches block for status=stopping", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got an eval command after status=stopping")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestPauseSkipsWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	go eng.respondTo("break -i 1\x00", `<response command="break" status="break" reason="ok"/>`)
+
+	out, err := s.step("break", false)
+	if err != nil {
+		t.Fatalf("pause error = %v", err)
+	}
+	if strings.Contains(out, "watches:") {
+		t.Fatalf("pause output = %q; want no watches block", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got an eval command after pause")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestWatchesPersistAcrossSessions(t *testing.T) {
+	s, _ := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.dropLocked()
+	s.mu.Unlock()
+	out, err := s.WatchList()
+	want := "[1] $i\n(not paused; values are shown after the next run/step)"
+	if err != nil || out != want {
+		t.Fatalf("WatchList after session drop = %q, %v; want %q", out, err, want)
+	}
+}
+
+func TestWatchListPausedEvaluates(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	if _, err := s.WatchAdd("$a"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		if cmd != "eval -- "+base64.StdEncoding.EncodeToString([]byte("$a")) {
+			t.Errorf("engine command = %q; want eval of $a", cmd)
+		}
+		return `<response command="eval" status="break"><property type="int">7</property></response>`
+	}, 1)
+	out, err := s.WatchList()
+	if err != nil {
+		t.Fatalf("WatchList() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 1)
+	if !strings.Contains(out, "watches:") || !strings.Contains(out, "  [1] $a = 7") {
+		t.Fatalf("WatchList = %q; want evaluated watch", out)
+	}
+}
+
+func TestWatchValueTruncated(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$s"); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", maxWatchValueBytes+50)
+	b64 := base64.StdEncoding.EncodeToString([]byte(long))
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		default:
+			return `<response command="eval" status="break"><property type="string" encoding="base64">` + b64 + `</property></response>`
+		}
+	}, 2)
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 2)
+	want := "  [1] $s = " + strings.Repeat("x", maxWatchValueBytes) + "…"
+	if !strings.Contains(out, want) {
+		t.Fatalf("step output = %q; want the watch value cut at %d bytes with an ellipsis", out, maxWatchValueBytes)
+	}
+}
+
+func TestTruncateLocalsKeepsUTF8(t *testing.T) {
+	long := strings.Repeat("é", maxLocalsValueBytes)
+	got := truncateLocals(long)
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
+		t.Fatalf("truncateLocals = %q; want valid UTF-8 with an ellipsis", got)
+	}
+	if len(got) > maxLocalsValueBytes+len("…") {
+		t.Fatalf("truncateLocals length = %d; want at most %d bytes plus the ellipsis", len(got), maxLocalsValueBytes)
+	}
+}
 func TestOpenOnceBindsListenAddr(t *testing.T) {
 	s := newSession(t.TempDir(), "")
 	s.dbgAddr = "127.0.0.1:0" // port 0: the OS picks one, and lsof is skipped
