@@ -32,7 +32,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
 |---|---|---|
 | **AI can't debug POST/PUT/PATCH** | PhpStorm MCP = GET only | `xdbg_request` takes `method`, `headers`, `body` |
 | **Auth / cookies / JWT** | Nowhere to put the header | Pass `headers: {"Authorization": "Bearer …"}` (or read from a file to keep secrets out of the chat) |
-| **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"` pauses at the breakpoint |
+| **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"`, then `xdbg_run` stops at the breakpoint |
 | **Host ↔ container paths** | Breakpoints need container paths; stacks show container paths | Set breakpoints with host paths; stacks come back as host paths |
 | **Port conflicts** | Two debuggers fight over 9003 | Detects a holder on the same address (lsof), waits up to 10 s for its turn, then tells you who's blocking |
 | **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`); releases as soon as Xdebug connects — PhpStorm, browser Xdebug, and other tools work freely between calls |
@@ -270,9 +270,9 @@ without an active session. It does not advance execution or mutate state.
 container path); `line` is 1-based. Sets a line breakpoint. If a session is
 already active, the breakpoint is applied immediately and its engine-assigned
 id is returned. If no session is active, the breakpoint is queued and applied
-automatically on the next session (the next `xdbg_request` or
-`xdbg_run_command`). Multiple breakpoints can be set before triggering the
-request; xdbg sends them to the engine when it connects.
+automatically on the next session (the next `xdbg_request`,
+`xdbg_request_from_files`, `xdbg_run_command` or `xdbg_listen`). Multiple
+breakpoints can be set before triggering the request; xdbg sends them to the engine when it connects.
 The queued reply includes a stable local handle, such as `q1`, `q2`, or `q3`.
 Use this handle to remove the breakpoint without an active session.
 The handle stays the same across sessions and xdbg does not reuse it in the same process.
@@ -332,11 +332,14 @@ An invalid engine id returns an error before xdbg clears the local queue.
 string→string; `body` is a raw string; `timeoutMs` defaults to 15000. Fires
 an HTTP request at the app with full control over method, headers, and body.
 Because the container has `xdebug.start_with_request=yes`, the request makes
-php-fpm dial the DBGp port; xdbg adopts the connection, applies queued
-breakpoints, and pauses at the first break. When no breakpoints are set, the
-script runs to completion and the request returns. To debug interactively,
-set breakpoints first, then call `xdbg_request` — the tool returns once the
-session is paused, and you drive it with `xdbg_run` / `xdbg_step_*` / etc.
+php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
+breakpoints. When no breakpoints are set, the script runs to completion and
+the tool returns `request fired; script ran to completion`. When breakpoints
+are set, the tool returns `request fired; session paused at script start —
+call run/step to drive`: the engine waits at the first line of the script.
+Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
+`xdbg_stack`, `xdbg_context`, `xdbg_eval`. When you are done, call
+`xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
 HTTP client errors return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
 
@@ -347,6 +350,7 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names return an error with the line number.
 `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
+With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
 
@@ -371,10 +375,10 @@ failing with "debug session already active".
 `timeoutMs` defaults to 30000. Runs the command inside the container (prefixed
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
-is returned. When breakpoints are set, the session pauses at the first break
-and the caller drives it with `xdbg_run` / `xdbg_step_*` — the command output
-is not available until the script finishes. If the command exits before Xdebug
-connects (a bad service, a typo, or Xdebug off in the container), it returns
+is returned. When breakpoints are set, the tool returns `command fired; session
+paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
+first breakpoint. The command output is not available until the script
+finishes. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 
@@ -382,8 +386,10 @@ promptly with the command output and exit status instead of waiting for
 Resumes execution after a break — the engine runs until the next breakpoint
 or until the script finishes. Returns the new state (`break`/`stopping`) and
 the current location. When the script finishes, the state becomes `stopping`
-and the response notes `(script finished)`. Call it repeatedly to step
-through breakpoints.
+and the response notes `(script finished)`. The session stays open
+(`state=stopping`) until you call `xdbg_detach` or `xdbg_stop`; until then
+`xdbg_request` and `xdbg_run_command` fail with `debug session already active
+— call detach or stop first`. Call it repeatedly to step through breakpoints.
 
 ### `xdbg_step_into()`
 Steps into the next line — if the next line is a function call, execution
@@ -504,7 +510,7 @@ shell access.
 1. `xdbg_container_status` — check Xdebug is enabled in the container
 2. `xdbg_container_enable` — turn it on if it's off
 3. `xdbg_set_breakpoint` `{file:"src/.../FooController.php", line:42}`
-4. `xdbg_request` `{url:"http://127.0.0.1:8090/api/foo", method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer …"}, body:"{…}"}` → breaks at `FooController:42`
+4. `xdbg_request` `{url:"http://127.0.0.1:8090/api/foo", method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer …"}, body:"{…}"}` → `session paused at script start`; then `xdbg_run` → breaks at `FooController:42`
 5. `xdbg_stack` / `_context` / `_eval` / `_step_*` / `_run` — inspect and step
 6. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
 7. `xdbg_container_disable` — turn Xdebug off (restore container performance)
@@ -526,7 +532,7 @@ shell access.
 1. `xdbg_container_status` — check Xdebug is enabled in the container
 2. `xdbg_container_enable` — turn it on if it's off
 3. `xdbg_set_breakpoint` …
-4. `xdbg_run_command` `{command:"bin/console app:my-command --option=value"}` → pauses at the breakpoint
+4. `xdbg_run_command` `{command:"bin/console app:my-command --option=value"}` → `session paused at script start`; then `xdbg_run` → pauses at the breakpoint
 5. `xdbg_stack` / `_context` / `_eval` / `_step_*` / `_run` — inspect and step
 6. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
 7. `xdbg_container_disable` — turn Xdebug off (restore container performance)

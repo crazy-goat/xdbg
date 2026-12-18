@@ -25,7 +25,7 @@ end box
 
 Agent -> MCP: xdbg_container_enable()
 MCP -> Core: dispatch
-Core -> Xdebug: set-xdebug-on (shell)
+Core -> Xdebug: <container-exec> <xdebug-enable-cmd> (shell)
 Xdebug --> Core: ok
 
 Agent -> MCP: xdbg_set_breakpoint("src/FooController.php", 42)
@@ -41,10 +41,15 @@ Fpm -> Script: execute FooController::bar()
 Script -> Xdebug: Xdebug hooks fire
 Xdebug -> Listener: dial out\nhost.docker.internal:9003
 Listener -> Core: adopt connection
-Core -> Listener: close :9003\n(right after first accept)
+Core -> Listener: close :9003 (one connection per call)
 Core -> Xdebug: apply breakpoints\nbreakpoint_set FooController.php:42
+Core --> Agent: session paused at script start
+
+Agent -> MCP: xdbg_run()
+MCP -> Core: dispatch
 Core -> Xdebug: run
-Xdebug -> Core: break at FooController.php:42
+Xdebug --> Core: break at FooController.php:42
+Core --> Agent: state=break location=FooController.php:42
 
 == Debug session ==
 
@@ -87,7 +92,7 @@ Core --> Agent: detached
 
 Agent -> MCP: xdbg_container_disable()
 MCP -> Core: dispatch
-Core -> Xdebug: set-xdebug-off (shell)
+Core -> Xdebug: <container-exec> <xdebug-disable-cmd> (shell)
 Xdebug --> Core: ok
 
 @enduml
