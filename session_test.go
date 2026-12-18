@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -85,6 +86,20 @@ func (e *fakeEngine) respond(responses ...string) {
 		}
 		e.send(xmlProlog + withTx(response, txOf(line)))
 	}
+}
+
+// answerSequence replies to n commands using handler to build each response.
+// The returned channel receives each command (without -i tx) before the reply.
+func answerSequence(eng *fakeEngine, handler func(cmd string) string, n int) <-chan string {
+	ch := make(chan string, n)
+	go func() {
+		for i := 0; i < n; i++ {
+			cmd, tx := eng.readCmd()
+			ch <- cmd
+			eng.send(xmlProlog + withTx(handler(cmd), tx))
+		}
+	}()
+	return ch
 }
 
 // respondTo checks the exact command before it sends the response.
@@ -1028,7 +1043,7 @@ func TestPropertyNamesRejectNUL(t *testing.T) {
 			var text string
 			var err error
 			if method == "get" {
-				text, err = s.PropertyGet("$x\x00stop", 0)
+				text, err = s.PropertyGet("$x\x00stop", 0, 0, defaultMaxDepth, 4096)
 			} else {
 				text, err = s.PropertySet("$x\x00stop", "99")
 			}
@@ -1084,11 +1099,101 @@ func TestPropertyGetQuotesName(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, eng := newActivePipe(t)
-			go eng.respondTo("property_get -i 1 -d 2 -n "+tc.arg+"\x00", `<response command="property_get"><property type="int">5</property></response>`)
+			go eng.respondTo("property_get -i 1 -d 2 -p 0 -m 4096 -n "+tc.arg+"\x00", `<response command="property_get"><property name="$x" fullname="$x" type="int">5</property></response>`)
 
-			text, err := s.PropertyGet(tc.name, 2)
-			if err != nil || text != "5" {
+			text, err := s.PropertyGet(tc.name, 2, 0, defaultMaxDepth, 4096)
+			if err != nil || text != "$x (int) = 5" {
 				t.Fatalf("PropertyGet = %q, %v; want the property value", text, err)
+			}
+		})
+	}
+}
+
+func TestPropertyGetQuotesNameAndSendsPage(t *testing.T) {
+	s, eng := newActivePipe(t)
+	commands := answerSequence(eng, func(cmd string) string {
+		if strings.HasPrefix(cmd, "property_get") {
+			return `<response command="property_get"><property name="$weird" fullname="$weird[&quot;a b&quot;]" type="array" children="0" numchildren="0"/></response>`
+		}
+		return `<response command="feature_set" success="1"/>`
+	}, 3)
+
+	out, err := s.PropertyGet(`$weird["a b"]`, 1, 2, 1, 4096)
+	if err != nil {
+		t.Fatalf("PropertyGet: %v", err)
+	}
+	var got []string
+	for i := 0; i < 3; i++ {
+		got = append(got, <-commands)
+	}
+	wantProp := `property_get -d 1 -p 2 -m 4096 -n "$weird[\"a b\"]"`
+	found := false
+	for _, cmd := range got {
+		if cmd == wantProp {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("engine commands = %q; want one to be %q", got, wantProp)
+	}
+	if !strings.Contains(out, `$weird["a b"] (array) 0 children`) {
+		t.Fatalf("PropertyGet = %q", out)
+	}
+}
+
+func TestPropertyGetOutputCut(t *testing.T) {
+	long := strings.Repeat("x", 70000)
+	enc := base64.StdEncoding.EncodeToString([]byte(long))
+	s, eng := newActivePipe(t)
+	go eng.respondTo("property_get -i 1 -d 0 -p 0 -m 4096 -n \"$big\"\x00", `<response command="property_get"><property name="$big" fullname="$big" type="string" encoding="base64">`+enc+`</property></response>`)
+
+	out, err := s.PropertyGet("$big", 0, 0, defaultMaxDepth, 4096)
+	if err != nil {
+		t.Fatalf("PropertyGet: %v", err)
+	}
+	note := "\n… (output cut at 64 KB)"
+	if !strings.HasSuffix(out, note) {
+		t.Fatalf("output does not end with the cut note: %q", out[len(out)-min(len(out), 80):])
+	}
+	if len(out) > maxPropertyOutput+len(note) {
+		t.Fatalf("output length = %d; want at most %d plus the note", len(out), maxPropertyOutput)
+	}
+}
+
+func TestPropertyGetDepthRestoresMaxDepth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		xml  string
+		want bool // expect an error
+	}{
+		{"success", `<response command="property_get"><property name="$x" fullname="$x" type="int">1</property></response>`, false},
+		{"engine error", `<response command="property_get"><error code="300"><message>can not get property</message></error></response>`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, eng := newActivePipe(t)
+			commands := answerSequence(eng, func(cmd string) string {
+				if strings.HasPrefix(cmd, "property_get") {
+					return tc.xml
+				}
+				return `<response command="feature_set" success="1"/>`
+			}, 3)
+
+			_, err := s.PropertyGet("$x", 0, 0, 5, 4096)
+			if tc.want && (err == nil || !strings.Contains(err.Error(), "300")) {
+				t.Fatalf("PropertyGet error = %v; want an error with code 300", err)
+			}
+			if !tc.want && err != nil {
+				t.Fatalf("PropertyGet error = %v", err)
+			}
+			want := []string{
+				"feature_set -n max_depth -v 5",
+				`property_get -d 0 -p 0 -m 4096 -n "$x"`,
+				"feature_set -n max_depth -v 3",
+			}
+			for i, w := range want {
+				if got := <-commands; got != w {
+					t.Fatalf("command %d = %q; want %q", i, got, w)
+				}
 			}
 		})
 	}
@@ -1098,7 +1203,7 @@ func TestPropertyGetEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="property_get"><error code="300"><message>can not get property</message></error></response>`)
 
-	text, err := s.PropertyGet("$missing", 0)
+	text, err := s.PropertyGet("$missing", 0, 0, defaultMaxDepth, 4096)
 	if err == nil || err.Error() != "property_get error 300: can not get property" || text != "" {
 		t.Fatalf("PropertyGet = %q, %v; want the engine error, not (not found)", text, err)
 	}
@@ -1108,7 +1213,7 @@ func TestPropertyGetNoProperty(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="property_get"/>`)
 
-	text, err := s.PropertyGet("$missing", 0)
+	text, err := s.PropertyGet("$missing", 0, 0, defaultMaxDepth, 4096)
 	if err != nil || text != "(not found)" {
 		t.Fatalf("PropertyGet = %q, %v; want (not found) without an engine error", text, err)
 	}
@@ -2015,6 +2120,53 @@ func TestStopWhileRunPending(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("run did not return within 1s after stop")
+	}
+}
+
+// TestControlCommandsBypassPendingPropertyGet checks that Detach and Stop do
+// not wait on seqMu when a PropertyGet holds the write lock with no reply.
+func TestControlCommandsBypassPendingPropertyGet(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		run  func(*session) (string, error)
+		want string
+	}{
+		{"detach", (*session).Detach, "detached"},
+		{"stop", (*session).Stop, "stopped"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, eng := newActivePipe(t)
+			procErr := make(chan error, 1)
+			go func() {
+				_, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth, 4096)
+				procErr <- err
+			}()
+			if cmd, _ := eng.readCmd(); !strings.HasPrefix(cmd, "property_get ") {
+				t.Fatalf("engine got %q, want a property_get command", cmd)
+			}
+
+			done := make(chan string, 1)
+			go func() {
+				out, _ := c.run(s)
+				done <- out
+			}()
+			select {
+			case out := <-done:
+				if out != c.want {
+					t.Fatalf("out = %q, want %q", out, c.want)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not return within 1s while property_get was pending", c.name)
+			}
+			select {
+			case err := <-procErr:
+				if err == nil {
+					t.Fatal("PropertyGet = nil; want an error after the connection dropped")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("PropertyGet did not return within 1s after the control command")
+			}
+		})
 	}
 }
 

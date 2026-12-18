@@ -26,6 +26,13 @@ const maxPacketLen = 64 << 20 // 64 MiB
 // before it fails the waiting commands.
 const maxSkippedPackets = 1000
 
+// defaultMaxDepth is the session-wide Xdebug max_depth that adopt sets.
+const defaultMaxDepth = 3
+
+// maxPropertyOutput is the maximum size in bytes of a property_get result
+// before xdbg cuts it.
+const maxPropertyOutput = 65536
+
 // handshakeTimeout bounds the DBGp handshake (the <init> packet plus the
 // feature/breakpoint round trips) after Xdebug has connected. It is a variable
 // so tests can shorten it.
@@ -125,11 +132,15 @@ type session struct {
 	adoptErr   error         // why the last adopt failed (nil on success); read by the waiters after ready closes
 	asyncBreak bool          // engine supports `break` while running (supports_async); optimistic by default
 
-	// Concurrency: wmu serializes the actual conn.Write of every command (and
-	// nothing else). Reading is owned by one reader goroutine per connection,
-	// which routes each <response> to its waiter by transaction_id. rmu guards
-	// the reader bookkeeping below. The command's conn and tx are read/written
-	// under mu so adopt (which holds mu for the whole handshake) is race-free.
+	// Concurrency: seqMu is a read lock for single commands and a write lock for
+	// a multi-command sequence such as a temporary feature_set, so no other
+	// command runs while the depth is changed. wmu serializes the actual conn.Write of every
+	// command (and nothing else). Reading is owned by one reader goroutine per
+	// connection, which routes each <response> to its waiter by transaction_id.
+	// rmu guards the reader bookkeeping below. The command's conn and tx are
+	// read/written under mu so adopt (which holds mu for the whole handshake) is
+	// race-free.
+	seqMu      sync.RWMutex
 	wmu        sync.Mutex
 	rmu        sync.Mutex
 	readerConn net.Conn        // the connection the current reader serves; nil when no reader runs
@@ -505,9 +516,9 @@ func (s *session) adoptLocked(conn net.Conn) {
 	s.state = "started"
 	log.Printf("session started: %s", s.toHost(ir.Fileuri))
 
-	s.rawLocked("feature_set", "-n max_depth -v 3")      //nolint:errcheck // best-effort feature negotiation
-	s.rawLocked("feature_set", "-n max_children -v 100") //nolint:errcheck // best-effort feature negotiation
-	s.rawLocked("feature_set", "-n max_data -v 4096")    //nolint:errcheck // best-effort feature negotiation
+	s.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
+	s.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
+	s.rawLocked("feature_set", "-n max_data -v 4096")                            //nolint:errcheck // best-effort feature negotiation
 	s.negotiateAsyncBreakLocked()
 	for i := range s.pending {
 		p := &s.pending[i]
@@ -681,7 +692,9 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 // cmd sends one DBGp command and returns its response. It does not hold s.mu
 // while waiting, so another MCP call (e.g. pause) can run at the same time.
 func (s *session) cmd(name, args string) (*xResp, string, error) {
-	return s.cmdWithin(name, args, 0)
+	s.seqMu.RLock()
+	defer s.seqMu.RUnlock()
+	return s.cmdLocked(name, args, 0)
 }
 
 // cmdWithin is cmd with an optional deadline. A non-zero timeout bounds both
@@ -689,7 +702,17 @@ func (s *session) cmd(name, args string) (*xResp, string, error) {
 // Detach/Stop use so they cannot hang behind a pending run. It returns
 // "no active session" when the connection is gone, and the reader's error when
 // the connection drops while waiting.
+//
+// cmdWithin does not take seqMu: control commands must not wait behind a hung
+// multi-command sequence such as PropertyGet that holds the write lock.
 func (s *session) cmdWithin(name, args string, timeout time.Duration) (*xResp, string, error) {
+	return s.cmdLocked(name, args, timeout)
+}
+
+// cmdLocked sends one DBGp command without taking seqMu. Callers hold seqMu
+// (read for cmd, write for PropertyGet) or are control commands (cmdWithin);
+// the function itself does not take seqMu.
+func (s *session) cmdLocked(name, args string, timeout time.Duration) (*xResp, string, error) {
 	// Read conn under mu so adopt (which holds mu for the whole handshake)
 	// cannot race with a command issued mid-handshake.
 	s.mu.Lock()
@@ -1212,7 +1235,7 @@ func (s *session) Context(depth int) (string, error) {
 	}
 	var b strings.Builder
 	for _, p := range r.Props {
-		fmt.Fprintf(&b, "%s (%s) = %s\n", p.Name, p.Type, summarize(p))
+		fmt.Fprintf(&b, "%s (%s) = %s\n", propName(p), typeLabel(p), summarize(p))
 	}
 	if b.Len() == 0 {
 		return "(no variables)", nil
@@ -1232,18 +1255,35 @@ func (s *session) Eval(expr string) (string, error) {
 	return summarize(r.Props[0]), nil
 }
 
-func (s *session) PropertyGet(name string, depth int) (string, error) {
+func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData int) (string, error) {
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("name must not contain NUL")
 	}
-	r, _, err := s.cmd("property_get", fmt.Sprintf("-d %d -n %s", depth, quoteArg(name)))
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	if depth != defaultMaxDepth {
+		if _, _, err := s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(depth), 0); err != nil {
+			return "", err
+		}
+		defer func() {
+			// best-effort restore: the session keeps the temporary depth otherwise
+			_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
+		}()
+	}
+	args := fmt.Sprintf("-d %d -p %d -m %d -n %s", stackDepth, page, maxData, quoteArg(name))
+	r, _, err := s.cmdLocked("property_get", args, 0)
 	if err != nil {
 		return "", err
 	}
 	if len(r.Props) == 0 {
 		return "(not found)", nil
 	}
-	return summarize(r.Props[0]), nil
+	out := formatTree(r.Props[0], depth)
+	if len(out) > maxPropertyOutput {
+		out = strings.ToValidUTF8(out[:maxPropertyOutput], "")
+		out += "\n… (output cut at 64 KB)"
+	}
+	return out, nil
 }
 
 func (s *session) PropertySet(name, value string) (string, error) {

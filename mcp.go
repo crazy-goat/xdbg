@@ -97,7 +97,13 @@ func newMCP(s *session) *mcpServer {
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope.", obj(map[string]any{"stackDepth": prop("integer", "stack frame, default 0")})},
 		{"eval", "Evaluate a PHP expression in the current scope.", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
-		{"property_get", "Get one variable/property by name.", obj(map[string]any{"name": prop("string", "variable name, e.g. $foo"), "stackDepth": prop("integer", "stack frame, default 0")}, "name")},
+		{"property_get", "Get one variable/property by name. Children are listed with their full names: pass a full name back to drill in. Large arrays are paged (100 per page).", obj(map[string]any{
+			"name":       prop("string", "variable name or fullname as xdbg prints it, e.g. $order->items[0][\"sku\"]. xdbg quotes it."),
+			"stackDepth": prop("integer", "stack frame, default 0 (0 = current function)"),
+			"page":       prop("integer", "page of children, default 0. Page size is 100."),
+			"depth":      prop("integer", "levels of children to show, default 1, max 5"),
+			"maxData":    prop("integer", "max bytes of a string value, default 4096, 0 = no limit"),
+		}, "name")},
 		{"property_set", "Set a variable to a PHP literal value.", obj(map[string]any{"name": prop("string", "variable name"), "value": prop("string", "PHP value")}, "name", "value")},
 		{"detach", "Detach: let the script finish, drop the session.", obj(nil)},
 		{"stop", "Stop: terminate the debugged script.", obj(nil)},
@@ -258,7 +264,28 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "eval":
 		return s.Eval(getStr(a, "expression"))
 	case "property_get":
-		return s.PropertyGet(getStr(a, "name"), getInt(a, "stackDepth"))
+		page := getInt(a, "page")
+		if page < 0 {
+			page = 0
+		}
+		depth := 1
+		if a["depth"] != nil {
+			depth = getInt(a, "depth")
+		}
+		if depth < 0 {
+			depth = 0
+		}
+		if depth > 5 {
+			depth = 5
+		}
+		maxData := 4096
+		if a["maxData"] != nil {
+			maxData = getInt(a, "maxData")
+		}
+		if maxData < 0 {
+			maxData = 0
+		}
+		return s.PropertyGet(getStr(a, "name"), getInt(a, "stackDepth"), page, depth, maxData)
 	case "property_set":
 		return s.PropertySet(getStr(a, "name"), getStr(a, "value"))
 	case "detach":

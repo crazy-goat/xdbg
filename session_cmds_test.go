@@ -94,13 +94,13 @@ func TestEvalNoResult(t *testing.T) {
 func TestPropertyGetValue(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	response := eng.answer(xmlProlog + `<response command="property_get" transaction_id="1">` +
-		`<property name="$x" type="int"><![CDATA[42]]></property></response>`)
+		`<property name="$x" fullname="$x" type="int"><![CDATA[42]]></property></response>`)
 
-	out, err := s.PropertyGet("$x", 2)
-	if command := <-response; command != `property_get -i 1 -d 2 -n "$x"` {
+	out, err := s.PropertyGet("$x", 2, 0, defaultMaxDepth, 4096)
+	if command := <-response; command != `property_get -i 1 -d 2 -p 0 -m 4096 -n "$x"` {
 		t.Fatalf("engine got %q", command)
 	}
-	if err != nil || out != "42" {
+	if err != nil || out != "$x (int) = 42" {
 		t.Fatalf("PropertyGet() = %q, %v", out, err)
 	}
 }
@@ -109,8 +109,8 @@ func TestPropertyGetNotFound(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	response := eng.answer(xmlProlog + `<response command="property_get" transaction_id="1"/>`)
 
-	out, err := s.PropertyGet("$nope", 0)
-	if command := <-response; command != `property_get -i 1 -d 0 -n "$nope"` {
+	out, err := s.PropertyGet("$nope", 0, 0, defaultMaxDepth, 4096)
+	if command := <-response; command != `property_get -i 1 -d 0 -p 0 -m 4096 -n "$nope"` {
 		t.Fatalf("engine got %q", command)
 	}
 	if err != nil || out != "(not found)" {

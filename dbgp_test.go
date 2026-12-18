@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/base64"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -272,6 +273,69 @@ func TestSummarizeChildren(t *testing.T) {
 				t.Fatalf("summarize = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSummarizeObjectClassname(t *testing.T) {
+	var r xResp
+	xml := `<property name="$obj" type="object" classname="Node" children="1" numchildren="5"></property>`
+	if err := unmarshal(xmlProlog+`<response command="context_get" status="break">`+xml+`</response>`, &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got, want := summarize(r.Props[0]), "object Node {5 children}"; got != want {
+		t.Fatalf("summarize = %q, want %q", got, want)
+	}
+}
+
+func TestFormatTreePaging(t *testing.T) {
+	makeProp := func(page int) xProp {
+		var r xResp
+		xml := `<property name="$big" fullname="$big" type="array" children="1" numchildren="300" page="` +
+			strconv.Itoa(page) + `" pagesize="100"><property name="k" fullname="x" type="int">1</property></property>`
+		if err := unmarshal(xmlProlog+`<response command="property_get" status="break">`+xml+`</response>`, &r); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return r.Props[0]
+	}
+	out := formatTree(makeProp(1), 1)
+	if !strings.Contains(out, "page 1 of 3") || !strings.Contains(out, "(more: page=2)") {
+		t.Fatalf("page 1 output = %q; want page 1 of 3 and more page=2", out)
+	}
+	out = formatTree(makeProp(2), 1)
+	if !strings.Contains(out, "page 2 of 3") || strings.Contains(out, "more:") {
+		t.Fatalf("page 2 output = %q; want page 2 of 3 without more", out)
+	}
+}
+
+func TestFormatTreeFullnameDecoded(t *testing.T) {
+	var r xResp
+	xml := `<property name="$a" type="array" children="1" numchildren="1">` +
+		`<property name="k" fullname="$a[&quot;k&quot;]-&gt;x" type="int">1</property></property>`
+	if err := unmarshal(xmlProlog+`<response command="property_get" status="break">`+xml+`</response>`, &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	out := formatTree(r.Props[0], 1)
+	found := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), `$a["k"]->x`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("formatTree = %q; want a child line starting with the decoded fullname", out)
+	}
+}
+
+func TestFormatTreeTruncatedString(t *testing.T) {
+	var r xResp
+	enc := base64.StdEncoding.EncodeToString([]byte("0123456789"))
+	xml := `<property name="$s" fullname="$s" type="string" size="5000" encoding="base64">` + enc + `</property>`
+	if err := unmarshal(xmlProlog+`<response command="property_get" status="break">`+xml+`</response>`, &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	out := formatTree(r.Props[0], 1)
+	if !strings.Contains(out, "5000 bytes") {
+		t.Fatalf("formatTree = %q; want the size note", out)
 	}
 }
 
