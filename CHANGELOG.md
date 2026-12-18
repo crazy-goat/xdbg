@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- The README now recommends the prebuilt release binary as the primary install method and links to `install.md` for the full steps and checksum verification. `go install` is no longer marked as recommended (#52)
+
 ### Fixed
 - The MCP config examples, the flags reference and the `--xdebug-*-cmd` flag help no longer repeat the `--container-exec` prefix, and the flags reference shows the real `--local-root` default (#61)
 
