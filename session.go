@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const maxPacketLen = 64 << 20 // 64 MiB
@@ -1188,8 +1189,17 @@ func (s *session) BreakpointClearAll() (string, error) {
 	return fmt.Sprintf("cleared %d breakpoint(s)", len(pending)), nil
 }
 
+// maxLocalsLines caps the number of local variable lines a step with locals
+// prints.
+const maxLocalsLines = 30
+
+// maxLocalsValueBytes caps the summarized value of one local variable line.
+const maxLocalsValueBytes = 120
+
 // step runs run/step_into/step_over/step_out/break and reports the new location.
-func (s *session) step(cmd string) (string, error) {
+// When withLocals is true and the session pauses at a break, it also lists the
+// top-level local variables of frame 0.
+func (s *session) step(cmd string, withLocals bool) (string, error) {
 	if cmd == "break" {
 		s.mu.Lock()
 		async := s.asyncBreak
@@ -1198,17 +1208,83 @@ func (s *session) step(cmd string) (string, error) {
 			return "", fmt.Errorf("engine does not support async break (supports_async=0)")
 		}
 	}
-	r, _, err := s.cmd(cmd, "")
+	// Hold the write lock across the step and the optional locals lookup, so
+	// another command cannot run between them. Pause (break) is a control
+	// command that bypasses seqMu, so it can still interrupt a pending run.
+	var r *xResp
+	var err error
+	if cmd == "break" {
+		r, _, err = s.cmdWithin("break", "", 0)
+	} else {
+		s.seqMu.Lock()
+		defer s.seqMu.Unlock()
+		r, _, err = s.cmdLocked(cmd, "", 0)
+	}
 	if err != nil {
 		return "", err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, s.location())
+	s.mu.Unlock()
 	if r.Status == "stopping" {
 		out += "\n(script finished)"
 	}
+	if withLocals && r.Status == "break" {
+		out += "\n" + s.stepLocalsLocked()
+	}
 	return out, nil
+}
+
+// stepLocalsLocked lists frame-0 locals with max_depth 0 and always restores
+// the session default depth. The caller holds seqMu for writing. It does not
+// return an error: the step itself succeeded, so a locals failure becomes an
+// output line.
+func (s *session) stepLocalsLocked() string {
+	restore := func() {
+		_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
+	}
+	if _, _, err := s.cmdLocked("feature_set", "-n max_depth -v 0", 0); err != nil {
+		restore()
+		return "locals: (error: " + err.Error() + ")"
+	}
+	defer restore()
+	r, _, err := s.cmdLocked("context_get", "-d 0 -c 0", 0)
+	if err != nil {
+		return "locals: (error: " + err.Error() + ")"
+	}
+	return formatLocals(r.Props)
+}
+
+// formatLocals renders the short locals list for a step response.
+func formatLocals(props []xProp) string {
+	var b strings.Builder
+	b.WriteString("locals:")
+	for i, p := range props {
+		if i == maxLocalsLines {
+			break
+		}
+		fmt.Fprintf(&b, "\n  %s (%s)", propName(p), typeLabel(p))
+		if sum := summarize(p); sum != "" {
+			fmt.Fprintf(&b, " = %s", truncateLocals(sum))
+		}
+	}
+	if len(props) > maxLocalsLines {
+		fmt.Fprintf(&b, "\n  (%d more; call context for all)", len(props)-maxLocalsLines)
+	}
+	return b.String()
+}
+
+// truncateLocals cuts a summarized value at maxLocalsValueBytes without
+// splitting a UTF-8 rune and adds an ellipsis.
+func truncateLocals(s string) string {
+	if len(s) <= maxLocalsValueBytes {
+		return s
+	}
+	cut := s[:maxLocalsValueBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "…"
 }
 
 func (s *session) Stack() (string, error) {

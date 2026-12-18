@@ -564,3 +564,42 @@ func TestServeIOConcurrentCalls(t *testing.T) {
 		t.Fatal("serveIO did not return after the run was released")
 	}
 }
+
+func TestStepToolsHaveLocals(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result = %T", resp.Result)
+	}
+	tools, ok := res["tools"].([]mcpTool)
+	if !ok {
+		t.Fatalf("tools/list tools = %T", res["tools"])
+	}
+	wantLocals := map[string]bool{"run": true, "step_into": true, "step_over": true, "step_out": true, "pause": false}
+	for _, tool := range tools {
+		want, relevant := wantLocals[tool.Name]
+		if !relevant {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s schema has no properties", tool.Name)
+		}
+		locals, hasLocals := props["locals"]
+		if hasLocals != want {
+			t.Errorf("%s schema locals present = %v; want %v", tool.Name, hasLocals, want)
+			continue
+		}
+		if !want {
+			continue
+		}
+		prop, ok := locals.(map[string]any)
+		if !ok || prop["type"] != "boolean" {
+			t.Errorf("%s schema locals = %v; want a boolean property", tool.Name, locals)
+		}
+	}
+}

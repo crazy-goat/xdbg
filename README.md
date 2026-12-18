@@ -382,7 +382,7 @@ finishes. If the command exits before Xdebug connects (a bad service, a typo, or
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 
-### `xdbg_run()`
+### `xdbg_run(bool? locals)`
 Resumes execution after a break — the engine runs until the next breakpoint
 or until the script finishes. Returns the new state (`break`/`stopping`) and
 the current location. When the script finishes, the state becomes `stopping`
@@ -390,23 +390,45 @@ and the response notes `(script finished)`. The session stays open
 (`state=stopping`) until you call `xdbg_detach` or `xdbg_stop`; until then
 `xdbg_request` and `xdbg_run_command` fail with `debug session already active
 — call detach or stop first`. Call it repeatedly to step through breakpoints.
+Every step tool returns the location as `location=<host path>:<line>` (or `-`
+when there is no location). Set `locals` to `true` to also list the top-level
+local variables of frame 0 in the same reply. The list has at most 30 lines,
+and each value is cut at 120 bytes. Arrays and objects show only their child
+count, for example `$big (array) = array {300 children}`. More variables add
+`  (N more; call context for all)`. The tool restores the session `max_depth`
+after the locals lookup. Without `locals`, the output is the same as before.
+No locals appear when the status is `stopping` or `stopped`. If the locals
+lookup fails, the step still succeeds and adds `locals: (error: <text>)`.
+Example with `{locals: true}`:
+```
+state=break reason=ok
+location=/home/me/app/t.php:19
+locals:
+  $local (uninitialized)
+  $x (int) = 1
+```
 
-### `xdbg_step_into()`
+### `xdbg_step_into(bool? locals)`
 Steps into the next line — if the next line is a function call, execution
 pauses at the first line inside the called function. Returns the new state
 and location. Use it to follow execution into callees. When there's nothing
-to step into, behaves like `xdbg_step_over`.
+to step into, behaves like `xdbg_step_over`. Set `locals` to `true` to also
+list the top-level local variables. See `xdbg_run` for the format and limits.
 
-### `xdbg_step_over()`
+### `xdbg_step_over(bool? locals)`
 Steps over the next line — if the line is a function call, the function runs
 to completion and execution pauses on the next line of the caller. Returns
 the new state and location. Use it to advance without descending into
-callees.
+callees. Set `locals` to `true` to also list the top-level local variables.
+Use it while stepping through short functions, and use `xdbg_context` when
+you need full detail. See `xdbg_run` for the format and limits.
 
-### `xdbg_step_out()`
+### `xdbg_step_out(bool? locals)`
 Steps out of the current function — execution runs until the current
 function returns, then pauses at the caller. Returns the new state and
-location. Use it to escape a function you stepped into by mistake.
+location. Use it to escape a function you stepped into by mistake. Set
+`locals` to `true` to also list the top-level local variables. See `xdbg_run`
+for the format and limits.
 
 ### `xdbg_pause()`
 Breaks (pauses) execution immediately, as if a breakpoint were hit at the

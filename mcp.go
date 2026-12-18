@@ -56,6 +56,11 @@ func obj(props map[string]any, required ...string) map[string]any {
 
 func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, "description": desc} }
 
+// stepLocalsSchema is the optional locals argument shared by run and step_*.
+func stepLocalsSchema() map[string]any {
+	return map[string]any{"locals": prop("boolean", "also list top-level local variables (max 30 lines) after the step; default false")}
+}
+
 func newMCP(s *session) *mcpServer {
 	strMap := map[string]any{"type": "object", "description": "HTTP headers", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
@@ -89,10 +94,10 @@ func newMCP(s *session) *mcpServer {
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
-		{"run", "Resume to the next breakpoint or end.", obj(nil)},
-		{"step_into", "Step into.", obj(nil)},
-		{"step_over", "Step over.", obj(nil)},
-		{"step_out", "Step out.", obj(nil)},
+		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame.", obj(stepLocalsSchema())},
+		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame.", obj(stepLocalsSchema())},
+		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame.", obj(stepLocalsSchema())},
+		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame.", obj(stepLocalsSchema())},
 		{"pause", "Break/pause execution.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
@@ -252,15 +257,15 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		}
 		return s.RunCommand(getStr(a, "command"), time.Duration(t)*time.Millisecond)
 	case "run":
-		return s.step("run")
+		return s.step("run", getBool(a, "locals"))
 	case "step_into":
-		return s.step("step_into")
+		return s.step("step_into", getBool(a, "locals"))
 	case "step_over":
-		return s.step("step_over")
+		return s.step("step_over", getBool(a, "locals"))
 	case "step_out":
-		return s.step("step_out")
+		return s.step("step_out", getBool(a, "locals"))
 	case "pause":
-		return s.step("break")
+		return s.step("break", false)
 	case "stack":
 		return s.Stack()
 	case "context":
@@ -327,6 +332,16 @@ func getInt(m map[string]any, k string) int {
 		return n
 	}
 	return 0
+}
+
+func getBool(m map[string]any, k string) bool {
+	switch v := m[k].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true"
+	}
+	return false
 }
 
 func getStrMap(m map[string]any, k string) map[string]string {

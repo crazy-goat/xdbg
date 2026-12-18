@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `run`, `step_into`, `step_over` and `step_out` accept an optional `locals` parameter (default false). When it is true and the step pauses at a break, the reply also lists up to 30 top-level local variables of frame 0 with values cut at 120 bytes. The tool sets the session `max_depth` to 0 for the lookup and restores it afterwards. The step reply always includes the location (#43)
+
 ## [0.3.2] - 2026-12-18
 
 ### Changed

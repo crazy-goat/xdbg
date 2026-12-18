@@ -64,8 +64,12 @@ User says: *"The `/api/orders` endpoint returns 500 when I send a JSON payload. 
 7. `context` → inspect `$request`, `$orderService`, local variables
    `context {context: 1}` → check `$_SERVER`, `$_POST`
 8. `eval('$request->getContent()')` → confirm what actually arrived
-9. `step_over` → advance one line without descending into callees
+9. `step_over {locals: true}` → advance one line and show the top-level locals
 10. `run` → continue to next breakpoint or end
+
+Use `step_over {locals: true}` or `step_into {locals: true}` while stepping
+through short functions. The reply shows the location and a short locals list
+in one call. Use `context` for full detail, nested values, or superglobals.
 11. `detach` or `stop` → end session
 12. `container_disable` → turn Xdebug off (optional, restores performance)
 
@@ -118,9 +122,13 @@ User says: *"`bin/console app:process-queue --queue=orders` fails silently. I th
 5. The tool returns `command fired; session paused at script start — call run/step to drive`. Call `run` → `break` at `QueueProcessor.php:87`.
 6. `context` → inspect `$queue`, `$orders`
 7. `eval('$this->logger->getLogs()')` → check what was logged before the breakpoint
-8. `step_into` → descend into the function call on the next line
-9. `step_over` → advance without descending
+8. `step_into {locals: true}` → descend into the function call and show the top-level locals
+9. `step_over {locals: true}` → advance and show the top-level locals
 10. `run` → continue to next breakpoint or finish
+
+Use `{locals: true}` while stepping through short functions. The reply shows
+the location and a short locals list in one call. Use `context` for full
+detail, nested values, or superglobals.
 11. `detach` → let the command finish and see its output, or `stop` → kill it
 12. `container_disable`
 
@@ -161,7 +169,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
    ```
 6. **`run`** — the script runs to the breakpoint; the result shows `state=break` at `ProcessOrderHandler.php:15`.
-7. `stack`, `context`, `eval` — inspect and step as usual
+7. `stack`, `context`, `eval` — inspect, then step (use `step_over {locals: true}` or `step_into {locals: true}` for a short locals list)
 8. `detach` or `stop` — end the session
 9. `container_disable`
 
@@ -263,8 +271,8 @@ hit, use `eval` during a break to test the expression.
 | *"I need to debug the worker container"* | `container_status` → enable → `set_breakpoint` → `listen` (launch command while it waits) → `run` → inspect |
 | *"What's in $user here?"* | `context` or `property_get('$user')` or `eval('$user->getRoles()')` |
 | *"What headers/params arrived?"* | `context {context: 1}` or `property_get {name: "$_SERVER[\"HTTP_AUTHORIZATION\"]", context: 1}` |
-| *"Step into this function"* | `step_into` |
-| *"Let it run to the next breakpoint"* | `run` |
+| *"Step into this function"* | `step_into` (add `{locals: true}` to also list top-level locals) |
+| *"Let it run to the next breakpoint"* | `run` (add `{locals: true}` to also list top-level locals) |
 | *"Run until this function returns"* | `step_out` |
 | *"Set $limit to 5 and go on"* | `property_set('$limit', '5')` → `run` |
 | *"It is stuck in a loop, stop there"* | `pause` (it cannot interrupt a running `run` yet, see #25) |
