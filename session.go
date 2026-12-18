@@ -1228,8 +1228,24 @@ func (s *session) Stack() (string, error) {
 	return b.String(), nil
 }
 
-func (s *session) Context(depth int) (string, error) {
-	r, _, err := s.cmd("context_get", "-d "+strconv.Itoa(depth))
+// validateContext rejects DBGp context ids other than locals, superglobals and
+// user constants before any command reaches the engine.
+func validateContext(context int) error {
+	if context < 0 || context > 2 {
+		return fmt.Errorf("context must be 0 (locals), 1 (superglobals) or 2 (constants)")
+	}
+	return nil
+}
+
+func (s *session) Context(stackDepth, context int) (string, error) {
+	if err := validateContext(context); err != nil {
+		return "", err
+	}
+	args := "-d " + strconv.Itoa(stackDepth)
+	if context != 0 {
+		args += " -c " + strconv.Itoa(context)
+	}
+	r, _, err := s.cmd("context_get", args)
 	if err != nil {
 		return "", err
 	}
@@ -1238,6 +1254,9 @@ func (s *session) Context(depth int) (string, error) {
 		fmt.Fprintf(&b, "%s (%s) = %s\n", propName(p), typeLabel(p), summarize(p))
 	}
 	if b.Len() == 0 {
+		if context == 2 {
+			return "(no user constants)", nil
+		}
 		return "(no variables)", nil
 	}
 	return b.String(), nil
@@ -1255,7 +1274,10 @@ func (s *session) Eval(expr string) (string, error) {
 	return summarize(r.Props[0]), nil
 }
 
-func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData int) (string, error) {
+func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, context int) (string, error) {
+	if err := validateContext(context); err != nil {
+		return "", err
+	}
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("name must not contain NUL")
 	}
@@ -1270,7 +1292,11 @@ func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData int)
 			_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
 		}()
 	}
-	args := fmt.Sprintf("-d %d -p %d -m %d -n %s", stackDepth, page, maxData, quoteArg(name))
+	args := fmt.Sprintf("-d %d", stackDepth)
+	if context != 0 {
+		args += " -c " + strconv.Itoa(context)
+	}
+	args += fmt.Sprintf(" -p %d -m %d -n %s", page, maxData, quoteArg(name))
 	r, _, err := s.cmdLocked("property_get", args, 0)
 	if err != nil {
 		return "", err

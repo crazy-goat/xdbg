@@ -62,6 +62,7 @@ User says: *"The `/api/orders` endpoint returns 500 when I send a JSON payload. 
 5. The tool returns with `break` at `OrderController.php:42`.
 6. `stack` → see the call stack
 7. `context` → inspect `$request`, `$orderService`, local variables
+   `context {context: 1}` → check `$_SERVER`, `$_POST`
 8. `eval('$request->getContent()')` → confirm what actually arrived
 9. `step_over` → advance one line without descending into callees
 10. `run` → continue to next breakpoint or end
@@ -260,6 +261,7 @@ hit, use `eval` during a break to test the expression.
 | *"This command fails: bin/console app:bar"* | `container_status` → enable → `set_breakpoint` → `run_command` → inspect |
 | *"I need to debug the worker container"* | `container_status` → enable → `set_breakpoint` → `listen` → instruct user to launch command → `status` → inspect |
 | *"What's in $user here?"* | `context` or `property_get('$user')` or `eval('$user->getRoles()')` |
+| *"What headers/params arrived?"* | `context {context: 1}` or `property_get {name: "$_SERVER[\"HTTP_AUTHORIZATION\"]", context: 1}` |
 | *"Step into this function"* | `step_into` |
 | *"Let it run to the next breakpoint"* | `run` |
 | *"Run until this function returns"* | `step_out` |

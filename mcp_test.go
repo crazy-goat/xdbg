@@ -131,6 +131,59 @@ func TestPropertyGetToolSchema(t *testing.T) {
 	t.Fatal("tools/list has no property_get tool")
 }
 
+func TestContextToolSchema(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result = %T", resp.Result)
+	}
+	tools, ok := res["tools"].([]mcpTool)
+	if !ok {
+		t.Fatalf("tools/list tools = %T", res["tools"])
+	}
+	for _, name := range []string{"context", "property_get"} {
+		found := false
+		for _, tool := range tools {
+			if tool.Name != name {
+				continue
+			}
+			found = true
+			props, ok := tool.InputSchema["properties"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s schema has no properties", name)
+			}
+			p, ok := props["context"].(map[string]any)
+			if !ok || p["type"] != "integer" {
+				t.Errorf("%s schema context = %v; want an integer property", name, props["context"])
+			}
+		}
+		if !found {
+			t.Fatalf("tools/list has no %s tool", name)
+		}
+	}
+}
+
+func TestToolsCallBadContextIsError(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, body := range []string{
+		`{"name":"context","arguments":{"context":5}}`,
+		`{"name":"property_get","arguments":{"name":"$x","context":5}}`,
+	} {
+		resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(body)})
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("tools/call failed: %+v", resp)
+		}
+		res, ok := resp.Result.(map[string]any)
+		if !ok || res["isError"] != true {
+			t.Fatalf("%s must return isError: true, got %+v", body, resp.Result)
+		}
+	}
+}
+
 func TestToolsCallSetBreakpointEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`)

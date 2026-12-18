@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `context` and `property_get` accept a `context` parameter: 0 = locals (default), 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`, and others), 2 = user-defined constants. `property_get` uses the context for the DBGp `-c` flag, so superglobal entries and constants can be read by name. An invalid context id returns an error (#41)
 - `property_get` lists children with their full names, supports paging with `page`, child depth with `depth` (restoring the session `max_depth` afterwards), and string size limits with `maxData`. It shows object class names, page information, string size notes, and cuts output at 64 KB (#40)
 - `set_breakpoint` accepts optional `condition`, `hit_value` and `hit_condition` parameters for conditional and hit-count breakpoints. Live and queued breakpoints share one `bp.setArgs()` builder, `breakpoint_list` shows conditions, hit filters and hit counts, and the tool warns that Xdebug does not validate conditions (#38)
 - `--listen-addr` chooses the address the DBGp listener binds to, `0.0.0.0` by default, so a laptop can keep the debug port off the network with `--listen-addr 127.0.0.1`. It takes an IP literal, so a name such as `localhost` is rejected instead of binding whichever address it resolves to first (#46)
