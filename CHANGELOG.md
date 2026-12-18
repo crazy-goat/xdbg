@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `run`, `step_into`, `step_over` and `step_out` accept an optional `locals` parameter (default false). When it is true and the step pauses at a break, the reply also lists up to 30 top-level local variables of frame 0 with values cut at 120 bytes. The tool sets the session `max_depth` to 0 for the lookup and restores it afterwards. The step reply always includes the location (#43)
 - `context` and `property_get` accept a `context` parameter: 0 = locals (default), 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`, and others), 2 = user-defined constants. `property_get` uses the context for the DBGp `-c` flag, so superglobal entries and constants can be read by name. An invalid context id returns an error (#41)
 - `property_get` lists children with their full names, supports paging with `page`, child depth with `depth` (restoring the session `max_depth` afterwards), and string size limits with `maxData`. It shows object class names, page information, string size notes, and cuts output at 64 KB (#40)
 - `set_breakpoint` accepts optional `condition`, `hit_value` and `hit_condition` parameters for conditional and hit-count breakpoints. Live and queued breakpoints share one `bp.setArgs()` builder, `breakpoint_list` shows conditions, hit filters and hit counts, and the tool warns that Xdebug does not validate conditions (#38)

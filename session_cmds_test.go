@@ -136,7 +136,7 @@ func TestStepReportsStateReasonLocation(t *testing.T) {
 	response := eng.answer(xmlProlog + `<response xmlns:xdebug="https://xdebug.org/dbgp/xdebug" command="step_into" transaction_id="1" status="break" reason="ok">` +
 		`<xdebug:message filename="file:///d/src/A.php" lineno="9"/></response>`)
 
-	out, err := s.step("step_into")
+	out, err := s.step("step_into", false)
 	if command := <-response; command != "step_into -i 1" {
 		t.Fatalf("engine got %q", command)
 	}
