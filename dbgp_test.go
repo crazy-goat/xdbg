@@ -340,11 +340,12 @@ func TestFormatTreeTruncatedString(t *testing.T) {
 }
 
 func TestUnmarshalPropertyDecodeError(t *testing.T) {
-	// An error while decoding a property's own fields must surface from UnmarshalXML.
+	// An error while decoding a nested property must surface from UnmarshalXML.
+	// The size attribute is lenient (issue #134), so use a mismatched end tag.
 	var r xResp
 	xml := xmlProlog + `<response command="context_get" status="break">` +
 		`<property name="$arr" type="array" children="1">` +
-		`<property name="bad" type="int" size="not-a-number">1</property>` +
+		`<property name="bad" type="int">1</propert></property>` +
 		`</property></response>`
 	if err := unmarshal(xml, &r); err == nil {
 		t.Fatal("unmarshal = nil error, want a property decode error")
