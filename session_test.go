@@ -2123,6 +2123,53 @@ func TestStopWhileRunPending(t *testing.T) {
 	}
 }
 
+// TestControlCommandsBypassPendingPropertyGet checks that Detach and Stop do
+// not wait on seqMu when a PropertyGet holds the write lock with no reply.
+func TestControlCommandsBypassPendingPropertyGet(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		run  func(*session) (string, error)
+		want string
+	}{
+		{"detach", (*session).Detach, "detached"},
+		{"stop", (*session).Stop, "stopped"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, eng := newActivePipe(t)
+			procErr := make(chan error, 1)
+			go func() {
+				_, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth, 4096)
+				procErr <- err
+			}()
+			if cmd, _ := eng.readCmd(); !strings.HasPrefix(cmd, "property_get ") {
+				t.Fatalf("engine got %q, want a property_get command", cmd)
+			}
+
+			done := make(chan string, 1)
+			go func() {
+				out, _ := c.run(s)
+				done <- out
+			}()
+			select {
+			case out := <-done:
+				if out != c.want {
+					t.Fatalf("out = %q, want %q", out, c.want)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not return within 1s while property_get was pending", c.name)
+			}
+			select {
+			case err := <-procErr:
+				if err == nil {
+					t.Fatal("PropertyGet = nil; want an error after the connection dropped")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("PropertyGet did not return within 1s after the control command")
+			}
+		})
+	}
+}
+
 // TestStartReaderFailsPreviousWaiters reproduces the ordering in which a new
 // reader replaces the waiter table before the old reader's finishReader runs:
 // the old reader then early-returns on the readerConn mismatch, so the old

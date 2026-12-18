@@ -702,9 +702,10 @@ func (s *session) cmd(name, args string) (*xResp, string, error) {
 // Detach/Stop use so they cannot hang behind a pending run. It returns
 // "no active session" when the connection is gone, and the reader's error when
 // the connection drops while waiting.
+//
+// cmdWithin does not take seqMu: control commands must not wait behind a hung
+// multi-command sequence such as PropertyGet that holds the write lock.
 func (s *session) cmdWithin(name, args string, timeout time.Duration) (*xResp, string, error) {
-	s.seqMu.RLock()
-	defer s.seqMu.RUnlock()
 	return s.cmdLocked(name, args, timeout)
 }
 

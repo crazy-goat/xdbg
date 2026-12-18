@@ -282,6 +282,9 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		if a["maxData"] != nil {
 			maxData = getInt(a, "maxData")
 		}
+		if maxData < 0 {
+			maxData = 0
+		}
 		return s.PropertyGet(getStr(a, "name"), getInt(a, "stackDepth"), page, depth, maxData)
 	case "property_set":
 		return s.PropertySet(getStr(a, "name"), getStr(a, "value"))
