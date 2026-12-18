@@ -350,6 +350,7 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names return an error with the line number.
 `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
+With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
 

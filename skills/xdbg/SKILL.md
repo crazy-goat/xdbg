@@ -258,8 +258,8 @@ hit, use `eval` during a break to test the expression.
 
 | User says | You should |
 |---|---|
-| *"Debug this endpoint: POST /api/foo with body {...}"* | `container_status` → enable → `set_breakpoint` → `request` → inspect |
-| *"This command fails: bin/console app:bar"* | `container_status` → enable → `set_breakpoint` → `run_command` → inspect |
+| *"Debug this endpoint: POST /api/foo with body {...}"* | `container_status` → enable → `set_breakpoint` → `request` → `run` → inspect |
+| *"This command fails: bin/console app:bar"* | `container_status` → enable → `set_breakpoint` → `run_command` → `run` → inspect |
 | *"I need to debug the worker container"* | `container_status` → enable → `set_breakpoint` → `listen` (launch command while it waits) → `run` → inspect |
 | *"What's in $user here?"* | `context` or `property_get('$user')` or `eval('$user->getRoles()')` |
 | *"What headers/params arrived?"* | `context {context: 1}` or `property_get {name: "$_SERVER[\"HTTP_AUTHORIZATION\"]", context: 1}` |
