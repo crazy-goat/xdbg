@@ -30,7 +30,10 @@ type xResp struct {
 	Stacks        []xStk   `xml:"stack"`      // stack_get
 	Props         []xProp  `xml:"property"`   // context_get / eval / property_get
 	Breakpoints   []xBkpt  `xml:"breakpoint"` // breakpoint_list
-	Error         *xErr    `xml:"error"`
+	ReturnValue   *struct {
+		Props []xProp `xml:"property"`
+	} `xml:"return_value"` // xdebug:return_value on return breakpoints
+	Error *xErr `xml:"error"`
 }
 
 func (r *xResp) err(cmd string) error {
@@ -145,6 +148,8 @@ type xBkpt struct {
 	HitCond    string `xml:"hit_condition,attr"`
 	Expression string `xml:"expression"`
 	Exception  string `xml:"exception,attr"`
+	Function   string `xml:"function,attr"`
+	Class      string `xml:"class,attr"`
 }
 
 type xErr struct {

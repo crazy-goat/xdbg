@@ -77,6 +77,13 @@ func newMCP(s *session) *mcpServer {
 			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
 		}, "exception")},
+		{"set_function_breakpoint", "Set a breakpoint on a function or method call or return. Stops when the function is called (on: call, default) or returns (on: return). `function` is a function or method name, for example f or bar; Foo::bar is also accepted and is split into class Foo and method bar. Use `class` for an instance or static method. On a return stop, the return value is shown on a return_value= line only when the caller uses the result. Quirks: conditions are ignored on call and return breakpoints, so there is no condition parameter (use hit_value, or a conditional line breakpoint inside the function); function and method names are not validated, so a typo gives a breakpoint that never stops; at a return stop, location is the caller line while stack frame 0 is the function. Works live and queued like set_breakpoint. Reports DBGp errors.", obj(map[string]any{
+			"function":      prop("string", "function or method name, e.g. f or bar; Foo::bar is also accepted and is split into class Foo and method bar"),
+			"class":         prop("string", "class name for an instance or static method, e.g. Foo"),
+			"on":            map[string]any{"type": "string", "enum": []string{"call", "return"}, "description": "stop on call (default) or on return; on return the return value is shown when the caller uses it"},
+			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
+		}, "function")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
 		{"breakpoint_clear", "Clear ALL breakpoints (queued and applied). Safe with or without an active session.", obj(nil)},
@@ -249,6 +256,8 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		return s.SetBreakpoint(b)
 	case "set_exception_breakpoint":
 		return s.SetExceptionBreakpoint(getStr(a, "exception"), getInt(a, "hit_value"), getStr(a, "hit_condition"))
+	case "set_function_breakpoint":
+		return s.SetFunctionBreakpoint(getStr(a, "function"), getStr(a, "class"), getStr(a, "on"), getInt(a, "hit_value"), getStr(a, "hit_condition"))
 	case "breakpoint_list":
 		return s.BreakpointList()
 	case "breakpoint_remove":
