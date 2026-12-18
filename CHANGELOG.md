@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
 ### Changed
 - The README now recommends the prebuilt release binary as the primary install method and links to `install.md` for the full steps and checksum verification. `go install` is no longer marked as recommended (#52)
 
