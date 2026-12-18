@@ -1582,20 +1582,6 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 	return s.Status(), nil
 }
 
-// ListenFireForget opens the DBGp port and returns immediately — the listener
-// stays open and the next Xdebug connection will be adopted. Use when the
-// caller wants to arm the listener and then trigger the command separately
-// (e.g. via run_command) without blocking on listen. Check status
-// later to see if a session was adopted.
-func (s *session) ListenFireForget() (string, error) {
-	// We don't know the accept timeout here — use a long default (1h) so the
-	// listener stays open. It is closed right after the first accept, before adopt() runs.
-	if _, err := s.openOnce(time.Hour, 10*time.Second); err != nil {
-		return "", err
-	}
-	return "listener armed (fire-and-forget); check status to see if a session was adopted", nil
-}
-
 // RunCommand executes a command inside the container (e.g. a Symfony console
 // command) and waits for the resulting Xdebug connection. Like doAndWait but
 // for CLI commands instead of HTTP requests. When no breakpoints are set, the
