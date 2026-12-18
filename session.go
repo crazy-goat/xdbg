@@ -120,18 +120,20 @@ type waiter struct {
 }
 
 type session struct {
-	mu         sync.Mutex
-	conn       net.Conn
-	r          *bufio.Reader
-	tx         int
-	state      string // "no session" | "started" | "break" | "stopping"
-	file       string // current location, host path
-	line       int
-	pending    []bp
-	nextQID    int           // never reset when breakpoints are removed or cleared
-	ready      chan struct{} // closed on each adopt; lets ListenWait/DoRequest await a connection
-	adoptErr   error         // why the last adopt failed (nil on success); read by the waiters after ready closes
-	asyncBreak bool          // engine supports `break` while running (supports_async); optimistic by default
+	mu          sync.Mutex
+	conn        net.Conn
+	r           *bufio.Reader
+	tx          int
+	state       string // "no session" | "started" | "break" | "stopping"
+	file        string // current location, host path
+	line        int
+	pending     []bp
+	nextQID     int           // never reset when breakpoints are removed or cleared
+	watches     []watch       // persists across sessions, like pending
+	nextWatchID int           // last id given; the first watch gets 1
+	ready       chan struct{} // closed on each adopt; lets ListenWait/DoRequest await a connection
+	adoptErr    error         // why the last adopt failed (nil on success); read by the waiters after ready closes
+	asyncBreak  bool          // engine supports `break` while running (supports_async); optimistic by default
 
 	// Concurrency: seqMu is a read lock for single commands and a write lock for
 	// a multi-command sequence such as a temporary feature_set, so no other
@@ -1189,12 +1191,117 @@ func (s *session) BreakpointClearAll() (string, error) {
 	return fmt.Sprintf("cleared %d breakpoint(s)", len(pending)), nil
 }
 
+// WatchAdd adds a watch expression that is evaluated after every break step.
+func (s *session) WatchAdd(expr string) (string, error) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return "", fmt.Errorf("expression required")
+	}
+	if strings.ContainsRune(expr, 0) {
+		return "", fmt.Errorf("expression must not contain NUL")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.watches) >= maxWatches {
+		return "", fmt.Errorf("too many watches (max %d)", maxWatches)
+	}
+	s.nextWatchID++
+	w := watch{id: s.nextWatchID, expr: expr}
+	s.watches = append(s.watches, w)
+	return fmt.Sprintf("watch %d added: %s", w.id, w.expr), nil
+}
+
+// WatchRemove removes one watch expression by id.
+func (s *session) WatchRemove(id int) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, w := range s.watches {
+		if w.id == id {
+			s.watches = append(s.watches[:i], s.watches[i+1:]...)
+			return fmt.Sprintf("watch %d removed", id), nil
+		}
+	}
+	return "", fmt.Errorf("no watch with id %d", id)
+}
+
+// WatchClear removes every watch expression.
+func (s *session) WatchClear() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.watches)
+	s.watches = nil
+	return fmt.Sprintf("cleared %d watch(es)", n), nil
+}
+
+// WatchList lists the watch expressions. When a session is paused, it also
+// evaluates each watch and shows the values.
+func (s *session) WatchList() (string, error) {
+	s.seqMu.RLock()
+	defer s.seqMu.RUnlock()
+	s.mu.Lock()
+	if len(s.watches) == 0 {
+		s.mu.Unlock()
+		return "(no watches)", nil
+	}
+	paused := s.conn != nil && s.state == "break"
+	if paused {
+		s.mu.Unlock()
+		return s.watchesLocked(), nil
+	}
+	ws := append([]watch(nil), s.watches...)
+	s.mu.Unlock()
+	var b strings.Builder
+	for _, w := range ws {
+		fmt.Fprintf(&b, "[%d] %s\n", w.id, w.expr)
+	}
+	b.WriteString("(not paused; values are shown after the next run/step)")
+	return b.String(), nil
+}
+
+// watchesLocked evaluates every watch and renders the watches block. The
+// caller holds seqMu for reading or writing. An error in one watch is shown
+// in its line and does not stop the other watches.
+func (s *session) watchesLocked() string {
+	s.mu.Lock()
+	ws := append([]watch(nil), s.watches...)
+	s.mu.Unlock()
+	var b strings.Builder
+	b.WriteString("watches:")
+	for _, w := range ws {
+		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, w.expr)
+		p, err := s.evalPropLocked(w.expr)
+		switch {
+		case err != nil:
+			b.WriteString(err.Error())
+		case p == nil:
+			b.WriteString("(no result)")
+		case p.Type == "null":
+			b.WriteString("null")
+		default:
+			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
+		}
+	}
+	return b.String()
+}
+
 // maxLocalsLines caps the number of local variable lines a step with locals
 // prints.
 const maxLocalsLines = 30
 
 // maxLocalsValueBytes caps the summarized value of one local variable line.
 const maxLocalsValueBytes = 120
+
+// maxWatches caps the number of watch expressions.
+const maxWatches = 20
+
+// maxWatchValueBytes caps the summarized value of one watch line.
+const maxWatchValueBytes = 200
+
+// watch is one watch expression with its stable id.
+type watch struct {
+	id   int
+	expr string
+}
 
 // step runs run/step_into/step_over/step_out/break and reports the new location.
 // When withLocals is true and the session pauses at a break, it also lists the
@@ -1231,6 +1338,16 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	}
 	if withLocals && r.Status == "break" {
 		out += "\n" + s.stepLocalsLocked()
+	}
+	// Watches are evaluated only after a run/step that stops at a break, not
+	// after pause or any other status. The non-break branch holds seqMu here.
+	if cmd != "break" && r.Status == "break" {
+		s.mu.Lock()
+		hasWatches := len(s.watches) > 0
+		s.mu.Unlock()
+		if hasWatches {
+			out += "\n" + s.watchesLocked()
+		}
 	}
 	return out, nil
 }
@@ -1277,10 +1394,16 @@ func formatLocals(props []xProp) string {
 // truncateLocals cuts a summarized value at maxLocalsValueBytes without
 // splitting a UTF-8 rune and adds an ellipsis.
 func truncateLocals(s string) string {
-	if len(s) <= maxLocalsValueBytes {
+	return truncateBytes(s, maxLocalsValueBytes)
+}
+
+// truncateBytes cuts s at maxBytes without splitting a UTF-8 rune and adds an
+// ellipsis when it cuts.
+func truncateBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
 		return s
 	}
-	cut := s[:maxLocalsValueBytes]
+	cut := s[:maxBytes]
 	for len(cut) > 0 && !utf8.ValidString(cut) {
 		cut = cut[:len(cut)-1]
 	}
@@ -1338,16 +1461,33 @@ func (s *session) Context(stackDepth, context int) (string, error) {
 	return b.String(), nil
 }
 
-func (s *session) Eval(expr string) (string, error) {
+// evalPropLocked sends one DBGp eval command. The caller holds seqMu.
+func (s *session) evalPropLocked(expr string) (*xProp, error) {
 	enc := base64.StdEncoding.EncodeToString([]byte(expr))
-	r, _, err := s.cmd("eval", "-- "+enc)
+	r, _, err := s.cmdLocked("eval", "-- "+enc, 0)
+	if err != nil {
+		return nil, err
+	}
+	if r.Error != nil {
+		return nil, r.err("eval")
+	}
+	if len(r.Props) == 0 {
+		return nil, nil
+	}
+	return &r.Props[0], nil
+}
+
+func (s *session) Eval(expr string) (string, error) {
+	s.seqMu.RLock()
+	defer s.seqMu.RUnlock()
+	p, err := s.evalPropLocked(expr)
 	if err != nil {
 		return "", err
 	}
-	if len(r.Props) == 0 {
+	if p == nil {
 		return "(no result)", nil
 	}
-	return summarize(r.Props[0]), nil
+	return summarize(*p), nil
 }
 
 func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, context int) (string, error) {

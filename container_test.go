@@ -98,8 +98,8 @@ func TestNewMCPContainerTools(t *testing.T) {
 		t.Errorf("only container_status expected: %v", got)
 	}
 	s.enableCmd, s.disableCmd = "x", "x"
-	if got = names(newMCP(s)); !got["container_enable"] || !got["container_disable"] || len(got) != 24 {
-		t.Errorf("want all 24 tools, got %d", len(got))
+	if got = names(newMCP(s)); !got["container_enable"] || !got["container_disable"] || len(got) != 28 {
+		t.Errorf("want all 28 tools, got %d", len(got))
 	}
 }
 

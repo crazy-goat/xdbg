@@ -243,6 +243,28 @@ Xdebug does not validate conditions: a syntax error or an undefined variable
 is accepted silently and the breakpoint never stops. If the breakpoint does not
 hit, use `eval` during a break to test the expression.
 
+### Stepping through a loop with watches
+
+Do not call `eval` after every step for the same expressions. Register watches
+once, and xdbg evaluates them after every `run` and `step_*` that stops at a
+break:
+
+1. `watch_add {expression: "$i"}`
+2. `watch_add {expression: "count($items)"}`
+3. `step_over` several times. Each reply includes a `watches:` block with the
+   current values, for example `[1] $i = 3`.
+
+Watches persist across sessions and there can be at most 20. Use
+`watch_list` to see the ids, `watch_remove {id: 1}` to remove one, and
+`watch_clear` to remove all. `watch_list` shows values only when the session
+is paused; otherwise it shows the expressions with a "not paused" note.
+
+WARNING: every watch runs on every step. Expressions with side effects
+(`$i++`, method calls that change state) change the debugged program. Watches
+run in the current frame only (frame 0); undefined variables and null both
+show `null` (use `isset($x) ? $x : '<undefined>'` if you need to tell them
+apart). Only expressions are allowed.
+
 ---
 
 ## Common Failure Modes & Recovery
@@ -257,6 +279,7 @@ hit, use `eval` during a break to test the expression.
 | `step_into` behaves like `step_over` | No function call on current line, or function is internal/native | Normal. Use `step_over` or `run` instead. |
 | Variables show `object {3 children}` | Nested values are collapsed | Call `property_get {name: "$variable"}`. Each child line shows its full name. Pass that full name back to `property_get` to drill in. For large arrays, pass `page`. |
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |
+| Watch shows `null` after `step_into` | Watches run in frame 0 only; a caller variable is not in the callee frame | Expected: frame 0 only. Watch callee variables, or step out to see caller variables. |
 | Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
 
