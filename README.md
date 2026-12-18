@@ -443,7 +443,8 @@ with `status=break` adds a `watches:` block after the location and any
 shows in its line (for example `eval error 206: ...`) and does not stop the
 other watches or fail the step. A null or undefined result shows `null`; a
 result without a property shows `(no result)`; a long value is cut at 200
-bytes plus `…`. Watches are not evaluated after `xdbg_pause` or for any
+bytes plus `…`. CR and LF in expressions and values show as literal `\r`
+and `\n` sequences, so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
 status other than `break`. With no watches, the output is identical to the
 output without this feature.
 ```

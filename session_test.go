@@ -2897,6 +2897,51 @@ func TestStepWatchErrorContinues(t *testing.T) {
 	}
 }
 
+func TestStepWatchMultiline(t *testing.T) {
+	s, eng := newActivePipe(t)
+	expr := "$a\n$b"
+	if _, err := s.WatchAdd(expr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("$s"); err != nil {
+		t.Fatal(err)
+	}
+	val := "line1\nline2\rline3"
+	b64Val := base64.StdEncoding.EncodeToString([]byte(val))
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte(expr)):
+			return `<response command="eval" status="break"><property type="int">2</property></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$s")):
+			return `<response command="eval" status="break"><property type="string" encoding="base64">` + b64Val + `</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 3)
+	idx := strings.Index(out, "watches:")
+	if idx < 0 {
+		t.Fatalf("step output = %q; want a watches block", out)
+	}
+	lines := strings.Split(out[idx:], "\n")
+	want := []string{
+		"watches:",
+		`  [1] $a\n$b = 2`,
+		`  [2] $s = line1\nline2\rline3`,
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("watches lines = %q; want %q", lines, want)
+	}
+}
+
 func TestStepWatchNull(t *testing.T) {
 	s, eng := newActivePipe(t)
 	if _, err := s.WatchAdd("$nope"); err != nil {

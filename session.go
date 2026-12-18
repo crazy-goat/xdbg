@@ -1239,46 +1239,55 @@ func (s *session) WatchList() (string, error) {
 	s.seqMu.RLock()
 	defer s.seqMu.RUnlock()
 	s.mu.Lock()
-	if len(s.watches) == 0 {
-		s.mu.Unlock()
+	ws := append([]watch(nil), s.watches...)
+	paused := s.conn != nil && s.state == "break"
+	s.mu.Unlock()
+	if len(ws) == 0 {
 		return "(no watches)", nil
 	}
-	paused := s.conn != nil && s.state == "break"
 	if paused {
-		s.mu.Unlock()
-		return s.watchesLocked(), nil
+		return s.watchesLocked(ws), nil
 	}
-	ws := append([]watch(nil), s.watches...)
-	s.mu.Unlock()
 	var b strings.Builder
 	for _, w := range ws {
-		fmt.Fprintf(&b, "[%d] %s\n", w.id, w.expr)
+		fmt.Fprintf(&b, "[%d] %s\n", w.id, escapeWatchLine(w.expr))
 	}
 	b.WriteString("(not paused; values are shown after the next run/step)")
 	return b.String(), nil
 }
 
-// watchesLocked evaluates every watch and renders the watches block. The
-// caller holds seqMu for reading or writing. An error in one watch is shown
-// in its line and does not stop the other watches.
-func (s *session) watchesLocked() string {
-	s.mu.Lock()
-	ws := append([]watch(nil), s.watches...)
-	s.mu.Unlock()
+// escapeWatchLine replaces CR and LF with literal \r and \n sequences so
+// every watch stays on one line.
+func escapeWatchLine(sv string) string {
+	if !strings.ContainsAny(sv, "\r\n") {
+		return sv
+	}
+	r := strings.NewReplacer("\r", "\\r", "\n", "\\n")
+	return r.Replace(sv)
+}
+
+// watchesLocked evaluates a snapshot of the watches and renders the watches
+// block. It returns "" when the snapshot is empty. The caller holds seqMu for
+// reading or writing. An error in one watch is shown in its line and does not
+// stop the other watches.
+func (s *session) watchesLocked(ws []watch) string {
+	if len(ws) == 0 {
+		return ""
+	}
 	var b strings.Builder
 	b.WriteString("watches:")
 	for _, w := range ws {
-		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, w.expr)
+		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, escapeWatchLine(w.expr))
 		p, err := s.evalPropLocked(w.expr)
 		switch {
 		case err != nil:
-			b.WriteString(err.Error())
+			b.WriteString(escapeWatchLine(err.Error()))
 		case p == nil:
 			b.WriteString("(no result)")
 		case p.Type == "null":
 			b.WriteString("null")
 		default:
-			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
+			b.WriteString(truncateBytes(escapeWatchLine(summarize(*p)), maxWatchValueBytes))
 		}
 	}
 	return b.String()
@@ -1343,10 +1352,10 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	// after pause or any other status. The non-break branch holds seqMu here.
 	if cmd != "break" && r.Status == "break" {
 		s.mu.Lock()
-		hasWatches := len(s.watches) > 0
+		ws := append([]watch(nil), s.watches...)
 		s.mu.Unlock()
-		if hasWatches {
-			out += "\n" + s.watchesLocked()
+		if block := s.watchesLocked(ws); block != "" {
+			out += "\n" + block
 		}
 	}
 	return out, nil
