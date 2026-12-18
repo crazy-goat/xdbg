@@ -99,6 +99,38 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 	t.Fatal("tools/list has no set_breakpoint tool")
 }
 
+func TestPropertyGetToolSchema(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result = %T", resp.Result)
+	}
+	tools, ok := res["tools"].([]mcpTool)
+	if !ok {
+		t.Fatalf("tools/list tools = %T", res["tools"])
+	}
+	for _, tool := range tools {
+		if tool.Name != "property_get" {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("property_get schema has no properties")
+		}
+		for _, name := range []string{"page", "depth", "maxData"} {
+			if _, ok := props[name]; !ok {
+				t.Errorf("property_get schema is missing %q", name)
+			}
+		}
+		return
+	}
+	t.Fatal("tools/list has no property_get tool")
+}
+
 func TestToolsCallSetBreakpointEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`)

@@ -144,7 +144,7 @@ func TestCallSendsDBGpCommand(t *testing.T) {
 		{"context", nil, "context_get -i 1 -d 0"},
 		{"context", map[string]any{"stackDepth": 2.0}, "context_get -i 1 -d 2"},
 		{"eval", map[string]any{"expression": "1+1"}, "eval -i 1 -- MSsx"},
-		{"property_get", map[string]any{"name": "$x", "stackDepth": "1"}, "property_get -i 1 -d 1 -n \"$x\""},
+		{"property_get", map[string]any{"name": "$x", "stackDepth": "1", "depth": 3.0}, "property_get -i 1 -d 1 -p 0 -m 4096 -n \"$x\""},
 		{"property_set", map[string]any{"name": "$x", "value": "5"}, "property_set -i 1 -n \"$x\" -- NQ=="},
 		{"set_breakpoint", map[string]any{"file": "src/A.php", "line": 3.0}, "breakpoint_set -i 1 -t line -f \"file:///d/src/A.php\" -n 3"},
 	} {

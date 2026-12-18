@@ -403,10 +403,10 @@ meaningful while paused.
 
 ### `xdbg_context(int? stackDepth)`
 `stackDepth` defaults to 0 (the top frame). Returns the variables in scope
-at the given stack frame, with their names, types, and a summarized value.
+at the given stack frame, with their full names, types, and a summarized value.
 Use it to inspect the local state at the current pause point. For nested
-values, the summary shows the type and child count (e.g.
-`object {3 children}`) — use `xdbg_property_get` to drill in.
+values, the summary shows the type, the class name for objects, and the child
+count (e.g. `object Node {3 children}`) — use `xdbg_property_get` to drill in.
 
 ### `xdbg_eval(string expression)`
 `expression` is a PHP expression (e.g. `$foo->bar()` or `count($items)`).
@@ -415,15 +415,30 @@ to test hypotheses, call methods, inspect computed values, or probe framework
 state. The expression is base64-encoded and sent via the DBGp `eval` command.
 Returns an error if the expression throws.
 
-### `xdbg_property_get(string name, int? stackDepth)`
-`name` is a variable name (e.g. `$foo`); `stackDepth` defaults to 0. Returns
-the value of one variable or property in the given stack frame. Use it to
-drill into a variable you saw in `xdbg_context` — for nested structures, it
-returns the child properties. Returns `(not found)` only when the engine returns no property and no error.
+### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData)`
+`name` is a variable name or a full name as xdbg prints it (e.g. `$foo` or
+`$order->items[0]["sku"]`); `stackDepth` defaults to 0. `page` defaults to
+0 and shows one page of 100 children. `depth` defaults to 1 and sets the
+number of child levels to show (0 to 5). `maxData` defaults to 4096 and sets
+the maximum bytes of a string value; 0 means no limit.
+
+Returns one variable or property in the given stack frame. The header shows
+the name, type, class name for objects, child count, and page information.
+Each child line shows its full name, type, facet, and value. Pass a child's
+full name back to `xdbg_property_get` to drill in; this works for array keys
+with spaces, quotes, backslashes, and brackets. Large arrays show
+`(more: page=N+1)` when more pages exist and `(no children on this page)`
+for an empty page.
+
+A truncated string shows the real size and the shown size, for example
+`(5000 bytes, showing 4096; use maxData=0 for all)`. The result is cut at
+64 KB and ends with `… (output cut at 64 KB)`.
+Returns `(not found)` only when the engine returns no property and no error.
 An engine error, including code 300 for a missing property, returns an error result.
 Property names support spaces, quotes, backslashes, and non-ASCII characters, for example `$arr['a b']` or `$arr["k"]`.
 Pass the original name; xdbg quotes and escapes it for DBGp.
 A name with a NUL byte returns `name must not contain NUL` without an engine command.
+Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full names are not usable.
 
 ### `xdbg_property_set(string name, string value)`
 `name` is a variable name; `value` is a PHP literal (e.g. `"bar"` or `42`).

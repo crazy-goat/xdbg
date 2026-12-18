@@ -54,8 +54,14 @@ type xStk struct {
 
 type xProp struct {
 	Name        string  `xml:"name,attr"`
+	Fullname    string  `xml:"fullname,attr"`
 	Type        string  `xml:"type,attr"`
+	Classname   string  `xml:"classname,attr"`
+	Facet       string  `xml:"facet,attr"`
 	Encoding    string  `xml:"encoding,attr"`
+	Size        int     `xml:"size,attr"`
+	Page        int     `xml:"page,attr"`
+	PageSize    int     `xml:"pagesize,attr"`
 	NumChildren int     `xml:"numchildren,attr"` // real number of children (all pages)
 	HasChildren string  `xml:"children,attr"`    // "1" or "0"; empty for scalars
 	Value       string  `xml:",chardata"`
@@ -95,8 +101,14 @@ func (p *xProp) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	}
 	var field struct {
 		Name        string  `xml:"name,attr"`
+		Fullname    string  `xml:"fullname,attr"`
 		Type        string  `xml:"type,attr"`
+		Classname   string  `xml:"classname,attr"`
+		Facet       string  `xml:"facet,attr"`
 		Encoding    string  `xml:"encoding,attr"`
+		Size        int     `xml:"size,attr"`
+		Page        int     `xml:"page,attr"`
+		PageSize    int     `xml:"pagesize,attr"`
 		HasChildren string  `xml:"children,attr"`
 		Value       string  `xml:",chardata"`
 		Children    []xProp `xml:"property"`
@@ -105,8 +117,14 @@ func (p *xProp) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		return err
 	}
 	p.Name = field.Name
+	p.Fullname = field.Fullname
 	p.Type = field.Type
+	p.Classname = field.Classname
+	p.Facet = field.Facet
 	p.Encoding = field.Encoding
+	p.Size = field.Size
+	p.Page = field.Page
+	p.PageSize = field.PageSize
 	p.HasChildren = field.HasChildren
 	p.Value = field.Value
 	p.Children = field.Children
@@ -148,15 +166,112 @@ func decodeVal(p xProp) string {
 	return strings.TrimSpace(p.Value)
 }
 
+// isContainer reports whether p has child properties.
+func isContainer(p xProp) bool {
+	return p.Type == "array" || p.Type == "object" || p.HasChildren == "1" || len(p.Children) > 0
+}
+
+// typeLabel renders the type with the class name for objects.
+func typeLabel(p xProp) string {
+	if p.Type == "object" && p.Classname != "" {
+		return p.Type + " " + p.Classname
+	}
+	return p.Type
+}
+
+// propName returns the full name when the engine sent one, otherwise the name.
+func propName(p xProp) string {
+	if p.Fullname != "" {
+		return p.Fullname
+	}
+	return p.Name
+}
+
 // summarize renders a property as one readable line.
 func summarize(p xProp) string {
-	if p.Type == "array" || p.Type == "object" || p.HasChildren == "1" || len(p.Children) > 0 {
+	if isContainer(p) {
 		n := max(p.NumChildren, len(p.Children)) // numchildren is missing in some engines
-		return p.Type + " {" + strconv.Itoa(n) + " children}"
+		return typeLabel(p) + " {" + strconv.Itoa(n) + " children}"
 	}
 	v := decodeVal(p)
 	if r := []rune(v); len(r) > 300 {
 		v = string(r[:300]) + "…"
 	}
 	return v
+}
+
+// scalarValue renders a scalar property value. Strings show the full decoded
+// value (the response cut bounds very large output); other scalars use summarize.
+func scalarValue(p xProp) string {
+	if p.Type == "string" {
+		return strconv.Quote(decodeVal(p))
+	}
+	return summarize(p)
+}
+
+// facetSuffix renders ", facet" when the engine sent a facet.
+func facetSuffix(p xProp) string {
+	if p.Facet == "" {
+		return ""
+	}
+	return ", " + p.Facet
+}
+
+// formatTree renders a property and its children up to levels levels deep.
+func formatTree(p xProp, levels int) string {
+	var b strings.Builder
+	n := max(p.NumChildren, len(p.Children))
+	if isContainer(p) {
+		fmt.Fprintf(&b, "%s (%s) %d children", propName(p), typeLabel(p), n)
+		pages := 0
+		if p.PageSize > 0 && n > 0 {
+			pages = (n + p.PageSize - 1) / p.PageSize
+		}
+		if pages > 1 {
+			fmt.Fprintf(&b, ", page %d of %d (%d per page)", p.Page, pages, p.PageSize)
+		}
+		b.WriteString("\n")
+		if len(p.Children) == 0 {
+			if pages > 0 && p.Page >= pages {
+				b.WriteString("(no children on this page)\n")
+			}
+		} else if levels > 0 {
+			for _, c := range p.Children {
+				writeChild(&b, c, 1, levels-1)
+			}
+		}
+		if pages > 1 && p.Page+1 < pages {
+			fmt.Fprintf(&b, "(more: page=%d)\n", p.Page+1)
+		}
+		return strings.TrimSuffix(b.String(), "\n")
+	}
+	fmt.Fprintf(&b, "%s (%s%s) = %s", propName(p), typeLabel(p), facetSuffix(p), scalarValue(p))
+	if p.Type == "string" {
+		if shown := len(decodeVal(p)); p.Size > shown {
+			fmt.Fprintf(&b, " (%d bytes, showing %d; use maxData=0 for all)", p.Size, shown)
+		}
+	}
+	return b.String()
+}
+
+// writeChild writes one child line and its descendants.
+func writeChild(b *strings.Builder, p xProp, indent, levels int) {
+	prefix := strings.Repeat("  ", indent)
+	if isContainer(p) {
+		n := max(p.NumChildren, len(p.Children))
+		fmt.Fprintf(b, "%s%s (%s%s) {%d children}\n", prefix, propName(p), typeLabel(p), facetSuffix(p), n)
+		if levels > 0 {
+			for _, c := range p.Children {
+				writeChild(b, c, indent+1, levels-1)
+			}
+		}
+		return
+	}
+	line := fmt.Sprintf("%s%s (%s%s) = %s", prefix, propName(p), typeLabel(p), facetSuffix(p), scalarValue(p))
+	if p.Type == "string" {
+		if shown := len(decodeVal(p)); p.Size > shown {
+			line += fmt.Sprintf(" (%d bytes, showing %d; use maxData=0 for all)", p.Size, shown)
+		}
+	}
+	b.WriteString(line + "\n")
 }

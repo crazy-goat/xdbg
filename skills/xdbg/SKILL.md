@@ -192,6 +192,29 @@ Use `property_set` with `{name: "$arr['a b']", value: "99"}` to change that entr
 xdbg escapes quotes and backslashes in property names for DBGp.
 Property names must not contain NUL bytes.
 
+## Large arrays and nested values
+
+`property_get` lists children with their full names. Pass a full name back to
+drill in, also for keys with spaces, quotes or brackets. Use `page` for arrays
+with more than 100 elements, `depth` (0 to 5) for more child levels, and
+`maxData` for long strings (0 means no limit).
+
+Large array example:
+
+```json
+{"name": "$big", "page": 1}
+```
+
+The header shows `page 1 of 3 (100 per page)`, and the output ends with
+`(more: page=2)`. A child line such as `$big["k100"] (int) = 100` gives the
+full name to pass to the next `property_get`.
+
+Long string example:
+
+```json
+{"name": "$weird[\"longstr\"]", "maxData": 0}
+```
+
 ---
 
 ## Loops and Hot Paths
@@ -222,7 +245,7 @@ hit, use `eval` during a break to test the expression.
 | `status` shows `no session` after `listen` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |
 | `request` / `run_command` error: "debug session already active — call detach or stop first" | Stale session from previous run | `detach` or `stop` first. Always check `status` before starting a new session. |
 | `step_into` behaves like `step_over` | No function call on current line, or function is internal/native | Normal. Use `step_over` or `run` instead. |
-| Variables show `object {3 children}` | Nested objects are collapsed | Use `property_get('$variable')` or `property_get('$variable->property')` to drill in. |
+| Variables show `object {3 children}` | Nested values are collapsed | Call `property_get {name: "$variable"}`. Each child line shows its full name. Pass that full name back to `property_get` to drill in. For large arrays, pass `page`. |
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |
 | Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
