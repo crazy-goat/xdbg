@@ -327,18 +327,22 @@ func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
-		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
+		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==<message filename="file:///d/other.php" lineno="99"/></stream>`)
 		eng.send(xmlProlog + `<response command="step_over" transaction_id="1" status="break" reason="ok"/>`)
 	}()
 
 	r, _, err := s.cmd("step_over", "")
 	if err != nil || r == nil || r.Status != "break" || s.state != "break" {
 		t.Fatalf("got %+v, %v, state %q", r, err, s.state)
+	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; a skipped stream packet must not change it", s.file, s.line)
 	}
 }
 
@@ -348,17 +352,21 @@ func TestRawLockedSkipsNotify(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
-		eng.send(xmlProlog + `<notify name="breakpoint_resolved"/>`)
+		eng.send(xmlProlog + `<notify name="breakpoint_resolved"><message filename="file:///d/other.php" lineno="99"/></notify>`)
 		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="1" id="70001"/>`)
 	}()
 
 	r, _, err := s.cmd("breakpoint_set", "-t line -f file:///d/a.php -n 3")
 	if err != nil || r == nil || r.ID != "70001" {
 		t.Fatalf("got %+v, %v", r, err)
+	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; a skipped notify must not change it", s.file, s.line)
 	}
 }
 
@@ -368,13 +376,14 @@ func TestRawLockedSkipsUnsolicitedResponse(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<response command="frobnicate" transaction_id="1"><error code="4"><message>unimplemented command</message></error></response>`)
 		eng.readCmd()
-		eng.send(xmlProlog + `<response status="stopping" reason="ok"/>`)
+		eng.send(xmlProlog + `<response status="stopping" reason="ok"><message filename="file:///d/other.php" lineno="99"/></response>`)
 		eng.send(xmlProlog + `<response command="stack_get" transaction_id="2"><stack where="{main}" level="0" filename="file:///d/a.php" lineno="3"/></response>`)
 	}()
 
@@ -388,6 +397,9 @@ func TestRawLockedSkipsUnsolicitedResponse(t *testing.T) {
 	if s.state == "stopping" {
 		t.Fatalf("state = %q; an unsolicited response must not be adopted", s.state)
 	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; an unsolicited response must not change it", s.file, s.line)
+	}
 }
 
 func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
@@ -396,11 +408,12 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	s.conn = conn
 	s.r = bufio.NewReader(conn)
 	s.state = "started"
+	s.file, s.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	s.startReader(conn, s.r)
 	go func() {
 		eng.readCmd()
-		eng.send(xmlProlog + `<response command="status" transaction_id="99" status="stopping"/>`)
+		eng.send(xmlProlog + `<response command="status" transaction_id="99" status="stopping"><message filename="file:///d/other.php" lineno="99"/></response>`)
 		eng.send(xmlProlog + `<response command="run" transaction_id="1" status="break"/>`)
 	}()
 
@@ -410,6 +423,9 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	}
 	if s.state == "stopping" {
 		t.Fatalf("state = %q; a wrong transaction_id must not be adopted", s.state)
+	}
+	if s.file != "/l/a.php" || s.line != 3 {
+		t.Fatalf("location = %s:%d; a wrong transaction_id must not change it", s.file, s.line)
 	}
 }
 
