@@ -19,6 +19,7 @@ stdio server. It is a single Go module, `github.com/crazy-goat/xdbg`, with one
 | `session.go` | DBGp session: listener, commands, breakpoints, path translation, container commands |
 | `dbgp.go` | DBGp XML response structs and decoding helpers |
 | `httpreq.go` | HTTP request sender used by the `request` tools |
+| `*_test.go` | Unit tests (package `main`, run with `go test`) |
 | `example/` | Demo PHP project with Docker Compose (nginx + PHP with Xdebug) |
 | `skills/xdbg/` | Agent skill that explains how to use the tools |
 | `docs/` | Architecture diagrams and the example preview; process docs |
@@ -32,9 +33,9 @@ Go version: from `go.mod` (CI uses `go-version-file: go.mod`).
 
 ```bash
 go build ./...                 # compile everything
-bin/lint.sh                    # gofmt, go vet, golangci-lint (.golangci.yml, v2), shellcheck; check only
+bin/lint.sh                    # go vet, golangci-lint (.golangci.yml, v2, includes the gofmt check), shellcheck; check only
 bin/lint.sh --fix              # golangci-lint fmt first, then the same checks
-go test -race -count=1 ./...   # there are no test files yet
+go test -race -count=1 ./...   # unit tests (*_test.go)
 
 make build                     # builds to ~/.local/bin/xdbg
 make install                   # same, see install.md
