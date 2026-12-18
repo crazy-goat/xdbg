@@ -99,6 +99,26 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 	t.Fatal("tools/list has no set_breakpoint tool")
 }
 
+func TestToolDescriptions_RequestMentionsBreakpoints(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, tool := range m.tools {
+		if tool.Name != "request" {
+			continue
+		}
+		desc := tool.Description
+		if strings.Contains(desc, "Does NOT pause") {
+			t.Fatalf("request description still says it never pauses: %q", desc)
+		}
+		for _, want := range []string{"no breakpoints", "runs to completion", "breakpoints are set", "pauses at script start", "run/step", "stop/detach"} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("request description missing %q: %q", want, desc)
+			}
+		}
+		return
+	}
+	t.Fatal("tools/list has no request tool")
+}
+
 func TestPropertyGetToolSchema(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
 	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
