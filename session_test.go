@@ -492,7 +492,7 @@ func TestSetBreakpointEncodesPath(t *testing.T) {
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 				tx := 1
 				if queued {
-					tx = 5
+					tx = 7
 					if _, err := s.SetBreakpoint(bp{file: tc.file, line: 3}); err != nil {
 						t.Fatal(err)
 					}
@@ -505,6 +505,8 @@ func TestSetBreakpointEncodesPath(t *testing.T) {
 					if queued {
 						eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
 						eng.respond(
+							`<response command="feature_set" success="1"/>`,
+							`<response command="feature_set" success="1"/>`,
 							`<response command="feature_set" success="1"/>`,
 							`<response command="feature_set" success="1"/>`,
 							`<response command="feature_set" success="1"/>`,
@@ -589,6 +591,8 @@ func TestBreakpointListWithSessionMergesQueued(t *testing.T) {
 	go func() {
 		eng.send(xmlProlog + `<init fileuri="file:///var/www/app/index.php"/>`)
 		eng.respond(
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
 			`<response command="feature_set" success="1"/>`,
 			`<response command="feature_set" success="1"/>`,
 			`<response command="feature_set" success="1"/>`,
@@ -764,6 +768,8 @@ func TestBreakpointRemoveEngineErrorKeepsState(t *testing.T) {
 					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_set" success="1"/>`,
+					`<response command="feature_set" success="1"/>`,
+					`<response command="feature_set" success="1"/>`,
 					featureAsyncResponse,
 					`<response command="breakpoint_set" id="1001"/>`,
 				)
@@ -791,7 +797,7 @@ func TestBreakpointRemoveEngineErrorKeepsState(t *testing.T) {
 			}
 			select {
 			case line := <-command:
-				if line != "breakpoint_remove -i 6 -d "+engineID+"\x00" {
+				if line != "breakpoint_remove -i 8 -d "+engineID+"\x00" {
 					t.Fatalf("engine command = %q; want engine id %s", line, engineID)
 				}
 			default:
@@ -954,6 +960,8 @@ func TestBreakpointHandleAcrossSessions(t *testing.T) {
 				`<response command="feature_set" success="1"/>`,
 				`<response command="feature_set" success="1"/>`,
 				`<response command="feature_set" success="1"/>`,
+				`<response command="feature_set" success="1"/>`,
+				`<response command="feature_set" success="1"/>`,
 				featureAsyncResponse,
 				`<response command="breakpoint_set" id="`+id+`"/>`,
 			)
@@ -990,7 +998,7 @@ func TestBreakpointHandleAcrossSessions(t *testing.T) {
 		}
 		select {
 		case line := <-command:
-			if line != "breakpoint_remove -i 6 -d 2001\x00" {
+			if line != "breakpoint_remove -i 8 -d 2001\x00" {
 				t.Fatalf("engine command = %q; want the current engine id 2001", line)
 			}
 		default:
@@ -1368,6 +1376,8 @@ func TestAdoptRejectedPendingBreakpoint(t *testing.T) {
 				`<response command="feature_set" success="1"/>`,
 				`<response command="feature_set"><error code="3"><message>invalid arguments</message></error></response>`,
 				`<response command="feature_set" success="1"/>`,
+				`<response command="feature_set" success="1"/>`,
+				`<response command="feature_set" success="1"/>`,
 				featureAsyncResponse,
 				`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`,
 			}
@@ -1581,7 +1591,7 @@ func TestOpenOnceClosesListenerAfterFirstAccept(t *testing.T) {
 	eng := &fakeEngine{t: t, conn: conn}
 
 	eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 5; i++ {
 		line, err := r.ReadString(0)
 		if err != nil {
 			t.Fatalf("read feature_set: %v", err)
@@ -1660,6 +1670,8 @@ func slowEngine(t *testing.T, addr string, delay time.Duration, breakpoints int)
 	eng := &fakeEngine{t: t, conn: conn}
 	eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
 	responses := []string{
+		`<response command="feature_set" success="1"/>`,
+		`<response command="feature_set" success="1"/>`,
 		`<response command="feature_set" success="1"/>`,
 		`<response command="feature_set" success="1"/>`,
 		`<response command="feature_set" success="1"/>`,
@@ -1791,8 +1803,8 @@ func TestAdoptWellFormedInit(t *testing.T) {
 	s.pending = []bp{{file: "/d/a.php", line: 3}}
 	go func() {
 		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
-		// Answer every command (3x feature_set, feature_get, breakpoint_set) with a generic response.
-		for i := 0; i < 5; i++ {
+		// Answer every command (5x feature_set, feature_get, breakpoint_set) with a generic response.
+		for i := 0; i < 7; i++ {
 			_, tx := eng.readCmd()
 			eng.send(xmlProlog + `<response command="x" transaction_id="` + tx + `" id="7"/>`)
 		}
@@ -1959,7 +1971,7 @@ func TestAdoptBreakpointWithEmptyDockerRoot(t *testing.T) {
 	go func() {
 		eng.send(xmlProlog + `<init fileuri="file:///home/dev/app/index.php"/>`)
 		r := bufio.NewReader(eng.conn)
-		for i := 0; i < 5; i++ {
+		for i := 0; i < 7; i++ {
 			line, err := r.ReadString(0)
 			if err != nil {
 				t.Errorf("engine read: %v", err)
@@ -1976,7 +1988,7 @@ func TestAdoptBreakpointWithEmptyDockerRoot(t *testing.T) {
 
 	select {
 	case line := <-command:
-		if line != "breakpoint_set -i 5 -t line -f \"file:///home/dev/app/src/Foo.php\" -n 10\x00" {
+		if line != "breakpoint_set -i 7 -t line -f \"file:///home/dev/app/src/Foo.php\" -n 10\x00" {
 			t.Fatalf("breakpoint command = %q, want a quoted absolute file URI", line)
 		}
 	default:
@@ -2530,6 +2542,8 @@ func TestAdoptNegotiatesAsyncBreak(t *testing.T) {
 					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_set" success="1"/>`,
+					`<response command="feature_set" success="1"/>`,
+					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_get"><property name="supports_async" type="int" encoding="none">`+tc.value+`</property></response>`,
 					`<response command="breakpoint_set" id="7"/>`,
 				)
@@ -2682,7 +2696,7 @@ func TestAdoptReplaysConditionalBreakpoint(t *testing.T) {
 	wantCmd := `breakpoint_set -t conditional -f "file:///d/a.php" -n 3 -h 2 -o == -- JGkgPiA1`
 	go func() {
 		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
-		for i := 0; i < 5; i++ {
+		for i := 0; i < 7; i++ {
 			cmd, tx := eng.readCmd()
 			switch {
 			case strings.HasPrefix(cmd, "breakpoint_set"):
@@ -3354,7 +3368,7 @@ func TestAdoptReplaysExceptionBreakpoint(t *testing.T) {
 	wantCmd := `breakpoint_set -t exception -x "Fatal error"`
 	go func() {
 		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
-		for i := 0; i < 5; i++ {
+		for i := 0; i < 7; i++ {
 			cmd, tx := eng.readCmd()
 			switch {
 			case strings.HasPrefix(cmd, "breakpoint_set"):
@@ -3622,5 +3636,212 @@ func TestContextGuardWaitsForRunningStep(t *testing.T) {
 		t.Fatal("Context sent a command after shutdown flipped while it waited")
 	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
 		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestBreakpointArgsCall(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		b    bp
+		want string
+	}{
+		{"method", bp{kind: "call", function: "bar", class: "Foo"}, `-t call -a "Foo" -m "bar"`},
+		{"function", bp{kind: "call", function: "strlen"}, `-t call -m "strlen"`},
+		{"namespaced class", bp{kind: "call", function: "bar", class: `App\\Svc\\Foo`}, `-t call -a "App\\\\Svc\\\\Foo" -m "bar"`},
+	} {
+		if got := tc.b.setArgs(); got != tc.want {
+			t.Errorf("%s: setArgs() = %q; want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestBreakpointArgsReturnWithHit(t *testing.T) {
+	got := bp{kind: "return", function: "f", hitValue: 3, hitCond: "=="}.setArgs()
+	want := `-t return -m "f" -h 3 -o ==`
+	if got != want {
+		t.Fatalf("setArgs() = %q; want %q", got, want)
+	}
+}
+
+func TestSetFunctionBreakpointSplitsClass(t *testing.T) {
+	s := newSession("/l", "/d")
+	out, err := s.SetFunctionBreakpoint("Foo::bar", "", "", 0, "")
+	if err != nil {
+		t.Fatalf("SetFunctionBreakpoint() error = %v", err)
+	}
+	if out != "function breakpoint queued call Foo::bar (applied on next session)" {
+		t.Fatalf("SetFunctionBreakpoint() = %q; want queued call Foo::bar", out)
+	}
+	if len(s.pending) != 1 || s.pending[0].class != "Foo" || s.pending[0].function != "bar" || s.pending[0].kind != "call" {
+		t.Fatalf("pending = %+v; want class Foo, function bar, kind call", s.pending)
+	}
+}
+
+func TestSetFunctionBreakpointValidation(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	if out, err := s.SetFunctionBreakpoint("  ", "", "", 0, ""); err == nil || err.Error() != "function required" || out != "" {
+		t.Fatalf("empty function = %q, %v; want function required", out, err)
+	}
+	if _, err := s.SetFunctionBreakpoint("f", "", "exit", 0, ""); err == nil || err.Error() != "on must be call or return" {
+		t.Fatalf("bad on error = %v", err)
+	}
+	if _, err := s.SetFunctionBreakpoint("f", "", "call", -1, ""); err == nil || err.Error() != "hit_value must be >= 1" {
+		t.Fatalf("negative hit_value error = %v", err)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if buf := make([]byte, 1); func() bool {
+		_, err := eng.conn.Read(buf)
+		return err == nil
+	}() {
+		t.Fatal("validation failure must not send a command")
+	}
+}
+
+func TestSetFunctionBreakpointLive(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	wantCmd := `breakpoint_set -t return -a "Foo" -m "bar" -h 3 -o ==`
+	go func() {
+		cmd, tx := eng.readCmd()
+		if cmd != wantCmd {
+			t.Errorf("engine got %q; want %q", cmd, wantCmd)
+		}
+		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `" id="10004"/>`)
+	}()
+	out, err := s.SetFunctionBreakpoint("bar", "Foo", "return", 3, "==")
+	if err != nil {
+		t.Fatalf("SetFunctionBreakpoint() error = %v", err)
+	}
+	if out != "function breakpoint set id=10004 return Foo::bar hit==3" {
+		t.Fatalf("SetFunctionBreakpoint() = %q; want function breakpoint set id=10004 return Foo::bar hit==3", out)
+	}
+	if len(s.pending) != 1 || s.pending[0].id != "10004" {
+		t.Fatalf("pending = %+v; want applied function breakpoint", s.pending)
+	}
+}
+
+func TestSetFunctionBreakpointEngineError(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	go func() {
+		_, tx := eng.readCmd()
+		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `"><error code="3"><message>invalid or missing options</message></error></response>`)
+	}()
+	out, err := s.SetFunctionBreakpoint("f", "", "call", 0, "")
+	if err == nil || err.Error() != "breakpoint_set error 3: invalid or missing options" || out != "" {
+		t.Fatalf("SetFunctionBreakpoint() = %q, %v; want the engine error", out, err)
+	}
+	if len(s.pending) != 0 {
+		t.Fatalf("a rejected live function breakpoint must not be stored, got %+v", s.pending)
+	}
+}
+
+func TestAdoptEnablesBreakpointFeatures(t *testing.T) {
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	if _, err := s.SetFunctionBreakpoint("bar", "Foo", "call", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	got := make(chan []string, 1)
+	go func() {
+		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
+		var cmds []string
+		for i := 0; i < 7; i++ {
+			cmd, tx := eng.readCmd()
+			cmds = append(cmds, cmd)
+			resp := `<response command="feature_set" success="1"/>`
+			switch {
+			case strings.HasPrefix(cmd, "feature_get"):
+				resp = featureAsyncResponse
+			case strings.HasPrefix(cmd, "breakpoint_set"):
+				resp = `<response command="breakpoint_set" id="7"/>`
+			}
+			eng.send(xmlProlog + withTx(resp, tx))
+		}
+		got <- cmds
+	}()
+	s.adopt(conn)
+	cmds := <-got
+	joined := strings.Join(cmds, "\n")
+	for _, want := range []string{
+		"feature_set -n breakpoint_details -v 1",
+		"feature_set -n breakpoint_include_return_value -v 1",
+		`breakpoint_set -t call -a "Foo" -m "bar"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("adopt commands = %q; missing %q", cmds, want)
+		}
+	}
+	if len(s.pending) != 1 || s.pending[0].id != "7" {
+		t.Fatalf("pending = %+v; want replayed call breakpoint applied with id 7", s.pending)
+	}
+}
+
+func TestStepShowsReturnValue(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><xdebug:message filename="file:///d/t.php" lineno="6"></xdebug:message><xdebug:return_value><property type="int"><![CDATA[3]]></property></xdebug:return_value><breakpoint type="return" function="f" state="enabled" hit_count="3" hit_condition="==" hit_value="3" id="10004"></breakpoint></response>`)
+	out, err := s.step("run", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	if !strings.Contains(out, "return_value=(int) 3") || !strings.Contains(out, "breakpoint=id=10004 return f") {
+		t.Fatalf("step output = %q; want return value and fired breakpoint", out)
+	}
+}
+
+func TestStepNoReturnValue(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><xdebug:message filename="file:///d/t.php" lineno="6"></xdebug:message><breakpoint type="return" function="f" state="enabled" hit_count="1" hit_value="0" id="10004"></breakpoint></response>`)
+	out, err := s.step("run", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	if strings.Contains(out, "return_value=") {
+		t.Fatalf("step output = %q; want no return_value line", out)
+	}
+	if !strings.Contains(out, "breakpoint=id=10004 return f") {
+		t.Fatalf("step output = %q; want fired breakpoint line", out)
+	}
+}
+
+func TestBreakpointListFunctionBreakpoints(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.mu.Lock()
+	s.pending = append(s.pending,
+		bp{kind: "call", function: "bar", class: "Foo", id: "10001", qid: "q1"},
+		bp{kind: "return", function: "f", id: "10002", qid: "q2"},
+	)
+	s.mu.Unlock()
+	go func() {
+		cmd, tx := eng.readCmd()
+		if cmd != "breakpoint_list" {
+			t.Errorf("engine got %q; want breakpoint_list", cmd)
+		}
+		eng.send(xmlProlog + `<response command="breakpoint_list" transaction_id="` + tx + `">` +
+			`<breakpoint type="call" function="bar" class="Foo" state="enabled" hit_count="1" hit_value="0" id="10001"></breakpoint>` +
+			`<breakpoint type="return" function="f" state="enabled" hit_count="0" hit_value="0" id="10002"></breakpoint>` +
+			`</response>`)
+	}()
+	text, err := s.BreakpointList()
+	if err != nil {
+		t.Fatalf("BreakpointList() error = %v", err)
+	}
+	if !strings.Contains(text, "id=10001 enabled call Foo::bar hits=1") ||
+		!strings.Contains(text, "id=10002 enabled return f hits=0") {
+		t.Fatalf("BreakpointList() = %q; want call and return engine breakpoints", text)
+	}
+	if strings.Contains(text, ":0") {
+		t.Fatalf("BreakpointList() = %q; must not print :0 for function breakpoints", text)
+	}
+	text, err = func() (string, error) {
+		s2 := newSession("/l", "/d")
+		if _, err := s2.SetFunctionBreakpoint("bar", "Foo", "call", 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		return s2.BreakpointList()
+	}()
+	if err != nil || text != "queued q1 call Foo::bar\n" {
+		t.Fatalf("BreakpointList queued = %q, %v; want queued call Foo::bar", text, err)
 	}
 }

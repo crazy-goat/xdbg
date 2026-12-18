@@ -786,3 +786,67 @@ func TestSetExceptionBreakpointToolCall(t *testing.T) {
 		t.Fatalf("set_exception_breakpoint content = %q; want %q", got, want)
 	}
 }
+
+func TestSetFunctionBreakpointSchemaRequiresFunction(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res := resp.Result.(map[string]any)
+	tools := res["tools"].([]mcpTool)
+	for _, tool := range tools {
+		if tool.Name != "set_function_breakpoint" {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("set_function_breakpoint schema has no properties")
+		}
+		for _, name := range []string{"function", "class", "on", "hit_value", "hit_condition"} {
+			if _, ok := props[name]; !ok {
+				t.Errorf("set_function_breakpoint schema is missing %q", name)
+			}
+		}
+		if _, ok := props["condition"]; ok {
+			t.Error("set_function_breakpoint schema must not have a condition parameter")
+		}
+		required, ok := tool.InputSchema["required"].([]string)
+		if !ok || !slices.Equal(required, []string{"function"}) {
+			t.Errorf("set_function_breakpoint required = %v; want [function]", tool.InputSchema["required"])
+		}
+		on, ok := props["on"].(map[string]any)
+		if !ok {
+			t.Fatalf("on schema = %T", props["on"])
+		}
+		enum, ok := on["enum"].([]string)
+		if !ok || len(enum) != 2 || enum[0] != "call" || enum[1] != "return" {
+			t.Errorf("on enum = %v; want call, return", on["enum"])
+		}
+		if !strings.Contains(tool.Description, "conditions are ignored") {
+			t.Errorf("description must explain that conditions are ignored: %q", tool.Description)
+		}
+		if !strings.Contains(tool.Description, "caller line") {
+			t.Errorf("description must explain the return caller-line quirk: %q", tool.Description)
+		}
+		return
+	}
+	t.Fatal("tools/list has no set_function_breakpoint tool")
+}
+
+func TestSetFunctionBreakpointToolCall(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call",
+		Params: json.RawMessage(`{"name":"set_function_breakpoint","arguments":{"function":"Foo::bar","on":"return"}}`)})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("set_function_breakpoint call failed: %+v", resp)
+	}
+	res := resp.Result.(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("set_function_breakpoint returned an error: %v", res)
+	}
+	want := "function breakpoint queued return Foo::bar (applied on next session)"
+	if got := fmt.Sprint(res["content"]); !strings.Contains(got, want) {
+		t.Fatalf("set_function_breakpoint content = %q; want %q", got, want)
+	}
+}
