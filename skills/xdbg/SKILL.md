@@ -59,7 +59,7 @@ User says: *"The `/api/orders` endpoint returns 500 when I send a JSON payload. 
      "body": "{\"product_id\": 123, \"quantity\": 2}"
    }
    ```
-5. The tool returns with `break` at `OrderController.php:42`.
+5. The tool returns `request fired; session paused at script start — call run/step to drive`. Call `run` → `break` at `OrderController.php:42`.
 6. `stack` → see the call stack
 7. `context` → inspect `$request`, `$orderService`, local variables
    `context {context: 1}` → check `$_SERVER`, `$_POST`
@@ -71,7 +71,7 @@ User says: *"The `/api/orders` endpoint returns 500 when I send a JSON payload. 
 
 ### When the breakpoint is NOT hit
 
-If `request` returns `(script finished)` without breaking:
+If the first `run` after `request` returns `(script finished)` without a break:
 
 - **Wrong line number** — the code at that line may not be executable (blank line, comment, brace). Try `set_breakpoint` with a different line, or `breakpoint_list` to confirm.
 - **Wrong file path** — `set_breakpoint` uses host paths. Ensure it matches the project root. Try an absolute path if relative fails.
@@ -115,7 +115,7 @@ User says: *"`bin/console app:process-queue --queue=orders` fails silently. I th
    ```json
    {"command": "bin/console app:process-queue --queue=orders"}
    ```
-5. The tool returns with `break` at `QueueProcessor.php:87`.
+5. The tool returns `command fired; session paused at script start — call run/step to drive`. Call `run` → `break` at `QueueProcessor.php:87`.
 6. `context` → inspect `$queue`, `$orders`
 7. `eval('$this->logger->getLogs()')` → check what was logged before the breakpoint
 8. `step_into` → descend into the function call on the next line
@@ -242,8 +242,8 @@ hit, use `eval` during a break to test the expression.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Conditional breakpoint never hits | Invalid expression or undefined variable; Xdebug does not validate conditions | Check the expression with `eval` during a break, or check `breakpoint_list` to confirm the condition. |
-| `request` returns `(script finished)` immediately | Breakpoint not hit | Wrong line, wrong file, Xdebug off, or route mismatch. Check `breakpoint_list` and `container_status`. |
-| `run_command` returns `(script finished)` | Breakpoint not hit, or command has no Xdebug trigger | Same as above. Try `listen` + manual launch to verify the command actually runs the code. |
+| The first `run` after `request` returns `(script finished)` | Breakpoint not hit | Wrong line, wrong file, Xdebug off, or route mismatch. Check `breakpoint_list` and `container_status`. |
+| The first `run` after `run_command` returns `(script finished)` | Breakpoint not hit, or command has no Xdebug trigger | Same as above. Try `listen` + manual launch to verify the command actually runs the code. |
 | `listen` returns `no engine connected` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |
 | `request` / `run_command` error: "debug session already active — call detach or stop first" | Stale session from previous run | `detach` or `stop` first. Always check `status` before starting a new session. |
 | `step_into` behaves like `step_over` | No function call on current line, or function is internal/native | Normal. Use `step_over` or `run` instead. |
