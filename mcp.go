@@ -64,7 +64,7 @@ func newMCP(s *session) *mcpServer {
 			"file":          prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line":          prop("integer", "1-based line"),
 			"condition":     prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
-			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_value":     map[string]any{"type": "integer", "minimum": 1, "description": "hit count to compare with (>= 1)"},
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
