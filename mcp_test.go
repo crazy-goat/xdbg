@@ -59,6 +59,46 @@ func TestToolsCallValidParams(t *testing.T) {
 	}
 }
 
+func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result = %T", resp.Result)
+	}
+	tools, ok := res["tools"].([]mcpTool)
+	if !ok {
+		t.Fatalf("tools/list tools = %T", res["tools"])
+	}
+	for _, tool := range tools {
+		if tool.Name != "set_breakpoint" {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("set_breakpoint schema has no properties")
+		}
+		for _, name := range []string{"condition", "hit_value", "hit_condition"} {
+			if _, ok := props[name]; !ok {
+				t.Errorf("set_breakpoint schema is missing %q", name)
+			}
+		}
+		hc, ok := props["hit_condition"].(map[string]any)
+		if !ok {
+			t.Fatalf("hit_condition schema = %T", props["hit_condition"])
+		}
+		enum, ok := hc["enum"].([]string)
+		if !ok || len(enum) != 3 || enum[0] != ">=" || enum[1] != "==" || enum[2] != "%" {
+			t.Errorf("hit_condition enum = %v; want >=, ==, %%", hc["enum"])
+		}
+		return
+	}
+	t.Fatal("tools/list has no set_breakpoint tool")
+}
+
 func TestToolsCallSetBreakpointEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`)
@@ -105,7 +145,7 @@ func TestToolsCallBreakpointRemoveEngineError(t *testing.T) {
 func TestToolsCallBreakpointRemoveEmptyID(t *testing.T) {
 	s := newSession("/l", "/d")
 	for _, file := range []string{"a.php", "b.php"} {
-		if _, err := s.SetBreakpoint(file, 3); err != nil {
+		if _, err := s.SetBreakpoint(bp{file: file, line: 3}); err != nil {
 			t.Fatal(err)
 		}
 	}

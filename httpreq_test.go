@@ -459,7 +459,7 @@ func TestDoRequest_ClientErrorFailsFast(t *testing.T) {
 
 func TestDoAndWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newRequestTestSession(t)
-	if _, err := s.SetBreakpoint("/index.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "/index.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	// The engine connects at once but finishes the handshake after the accept
@@ -730,7 +730,7 @@ func (tr requestTestTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 func TestDoRequest_PausedSessionSurvivesClientError(t *testing.T) {
 	s := newRequestTestSession(t)
-	if _, err := s.SetBreakpoint("/index.php", 3); err != nil {
+	if _, err := s.SetBreakpoint(bp{file: "/index.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	ready := s.ready

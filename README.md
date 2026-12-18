@@ -252,7 +252,7 @@ after firing a request or running a command to see whether the session was
 adopted and where the engine stopped. It's safe to call any time, with or
 without an active session. It does not advance execution or mutate state.
 
-### `xdbg_set_breakpoint(string file, int line)`
+### `xdbg_set_breakpoint(string file, int line, string? condition, int? hit_value, string? hit_condition)`
 `file` is a host path (absolute or project-relative, auto-translated to the
 container path); `line` is 1-based. Sets a line breakpoint. If a session is
 already active, the breakpoint is applied immediately and its engine-assigned
@@ -266,12 +266,32 @@ The handle stays the same across sessions and xdbg does not reuse it in the same
 If the engine rejects a live breakpoint, the tool returns an error and does not store it.
 If the engine rejects a queued breakpoint, xdbg logs the rejection to stderr and marks it as `rejected`.
 
+Optional filters:
+
+- `condition` is a PHP expression; the engine stops only when it is true, for
+  example `$i == 5`. Xdebug does not report condition syntax errors or
+  undefined variables: an invalid condition is accepted and never stops. Test
+  the expression with `xdbg_eval` during a break instead. xdbg adds a warning
+  line to the reply when a condition is set.
+- `hit_value` is a hit count to compare with (at least 1). `hit_condition` is
+  `>=`, `==`, or `%`; the default is `>=` when `hit_value` is set. With a
+  condition, only the hits where the condition is true count. A
+  `hit_condition` without `hit_value` is rejected.
+
+Example: `{file:"src/Service/Importer.php", line:6, condition:"$i == 5"}`
+returns `breakpoint set id=10001 /app/src/Service/Importer.php:6 if $i == 5`.
+Example: `{file:"src/Service/Importer.php", line:6, hit_value:3, hit_condition:"=="}`
+queues `breakpoint queued q1 /app/src/Service/Importer.php:6 hit==3 (applied on next session)`.
+
 ### `xdbg_breakpoint_list()`
 Lists all breakpoints known to the engine, with their ids, state
-(`enabled`/`disabled`), host path, and line.
+(`enabled`/`disabled`), host path, line, condition, hit filter, and hit count.
+Engine entries look like `id=10002 enabled src/Service/Importer.php:4 hit>=3 hits=4`
+or `id=10001 enabled src/Service/Importer.php:6 if $i == 5 hits=0`.
 With an active session, it also lists queued breakpoints that have no engine id.
 When no session is active, it lists the local queue instead.
-Queued entries appear as `queued <handle> <file>:<line>`, for example `queued q1 /home/dev/app/src/Foo.php:10`.
+Queued entries appear as `queued <handle> <file>:<line>`, followed by ` if <condition>`
+and ` hit<cond><value>` when set, for example `queued q1 /home/dev/app/src/Foo.php:10 hit==3`.
 An empty list returns `(none)`.
 Use it to check breakpoints before a request. Safe to call any time.
 Rejected queued breakpoints appear as `rejected <handle> <file>:<line>: <error>` with or without an active session.

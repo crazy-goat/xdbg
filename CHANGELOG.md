@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `set_breakpoint` accepts optional `condition`, `hit_value` and `hit_condition` parameters for conditional and hit-count breakpoints. Live and queued breakpoints share one `bp.setArgs()` builder, `breakpoint_list` shows conditions, hit filters and hit counts, and the tool warns that Xdebug does not validate conditions (#38)
 - `--listen-addr` chooses the address the DBGp listener binds to, `0.0.0.0` by default, so a laptop can keep the debug port off the network with `--listen-addr 127.0.0.1`. It takes an IP literal, so a name such as `localhost` is rejected instead of binding whichever address it resolves to first (#46)
 
 ### Changed
