@@ -709,8 +709,9 @@ func (s *session) cmdWithin(name, args string, timeout time.Duration) (*xResp, s
 	return s.cmdLocked(name, args, timeout)
 }
 
-// cmdLocked is cmdWithin without taking seqMu, so a multi-command sequence can
-// hold the write lock across its commands. Caller holds seqMu (read or write).
+// cmdLocked sends one DBGp command without taking seqMu. Callers hold seqMu
+// (read for cmd, write for PropertyGet) or are control commands (cmdWithin);
+// the function itself does not take seqMu.
 func (s *session) cmdLocked(name, args string, timeout time.Duration) (*xResp, string, error) {
 	// Read conn under mu so adopt (which holds mu for the whole handshake)
 	// cannot race with a command issued mid-handshake.
