@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 - `set_function_breakpoint` sets a breakpoint on a function or method call or return (`on: "call"` or `"return"`). It works live and queued, splits `Foo::bar` into class and method, rejects an empty `function` or bad `on`, validates hit counts, quotes class and function names, reports DBGp errors, and has no `condition` parameter because Xdebug ignores conditions on these breakpoints. `adopt` enables `breakpoint_details` and `breakpoint_include_return_value` (best-effort). `run` and `step_*` show `breakpoint=id=<id> <describe>` when one breakpoint fired and `return_value=(<type>) <value>` when Xdebug sends it; `breakpoint_list` shows call and return breakpoints, engine and queued (#49)
 - `set_exception_breakpoint` sets an exception breakpoint for a class (subclasses match), `*` for all exceptions and PHP errors, or a PHP error type such as `Warning` or `Fatal error`. It works live and queued, shares hit-count validation with `set_breakpoint`, quotes names such as `Fatal error`, and reports DBGp errors. `run` and `step_*` show an `exception=` line with the class, code when present, and message cut at 500 bytes. After a `Fatal error` break, the reply adds a shutdown note, `stack` returns a shutdown no-stack message, and `context`, `property_get` and step locals return an error without sending `context_get` or `property_get` (Xdebug 3.5 crashes there); `eval` still works. `breakpoint_list` shows engine and queued exception breakpoints (#39)
