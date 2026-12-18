@@ -188,7 +188,7 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 | `--dbg-port` | `9003` | Port Xdebug dials into (the listener binds `<listen-addr>:<port>`) |
 | `--listen-addr` | `0.0.0.0` | Address the DBGp listener binds to, as an IP literal (e.g. `127.0.0.1`, `172.17.0.1`, `::1`) |
 | `--local-root` | current directory | Host project root (for path translation); a relative value resolves against the current directory. xdbg also runs the `--container-exec` commands in this directory, so `docker compose` must find your compose file from here |
-| `--docker-root` | — | Container project root (for path translation). Set it; without it, relative breakpoint paths are not translated (see #23) |
+| `--docker-root` | `""` (empty) | Container project root (for path translation). Empty keeps host and container paths the same and resolves relative breakpoint paths under `--local-root` (see #23) |
 | `--xdebug-enable-cmd` | — | Command that enables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-on`) |
 | `--xdebug-disable-cmd` | — | Command that disables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-off`) |
 | `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
