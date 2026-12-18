@@ -41,8 +41,11 @@ func (r *xResp) err(cmd string) error {
 }
 
 type xMsg struct {
-	Filename string `xml:"filename,attr"`
-	Lineno   int    `xml:"lineno,attr"`
+	Filename  string `xml:"filename,attr"`
+	Lineno    int    `xml:"lineno,attr"`
+	Exception string `xml:"exception,attr"`
+	Code      string `xml:"code,attr"`
+	Text      string `xml:",chardata"`
 }
 
 type xStk struct {
@@ -141,6 +144,7 @@ type xBkpt struct {
 	HitValue   int    `xml:"hit_value,attr"`
 	HitCond    string `xml:"hit_condition,attr"`
 	Expression string `xml:"expression"`
+	Exception  string `xml:"exception,attr"`
 }
 
 type xErr struct {

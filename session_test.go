@@ -3247,3 +3247,380 @@ func TestOpenOnceBindsListenAddr(t *testing.T) {
 		t.Errorf("listener bound %s, want 127.0.0.1", got)
 	}
 }
+func TestBreakpointArgsException(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		b    bp
+		want string
+	}{
+		{"class", bp{kind: "exception", exception: "MyEx"}, `-t exception -x "MyEx"`},
+		{"fatal error", bp{kind: "exception", exception: "Fatal error"}, `-t exception -x "Fatal error"`},
+		{"hit count", bp{kind: "exception", exception: "MyEx", hitValue: 2, hitCond: "=="}, `-t exception -x "MyEx" -h 2 -o ==`},
+		{"namespaced", bp{kind: "exception", exception: `App\Svc\MyEx`}, `-t exception -x "App\\Svc\\MyEx"`},
+	} {
+		if got := tc.b.setArgs(); got != tc.want {
+			t.Errorf("%s: setArgs() = %q; want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDescribeExceptionBreakpoint(t *testing.T) {
+	b := bp{kind: "exception", exception: "RuntimeException", hitValue: 2, hitCond: ">="}
+	identity := func(p string) string { return p }
+	if got, want := b.describe(identity), "exception RuntimeException hit>=2"; got != want {
+		t.Fatalf("describe() = %q; want %q", got, want)
+	}
+	b = bp{kind: "exception", exception: "Fatal error"}
+	if got, want := b.describe(identity), "exception Fatal error"; got != want {
+		t.Fatalf("describe() = %q; want %q", got, want)
+	}
+}
+
+func TestSetExceptionBreakpointQueued(t *testing.T) {
+	s := newSession("/l", "/d")
+	out, err := s.SetExceptionBreakpoint("Fatal error", 0, "")
+	if err != nil {
+		t.Fatalf("SetExceptionBreakpoint() error = %v", err)
+	}
+	want := `exception breakpoint queued "Fatal error" (applied on next session)`
+	if out != want {
+		t.Fatalf("SetExceptionBreakpoint() = %q; want %q", out, want)
+	}
+	if len(s.pending) != 1 || s.pending[0].kind != "exception" || s.pending[0].exception != "Fatal error" ||
+		s.pending[0].qid != "q1" {
+		t.Fatalf("pending = %+v; want one queued exception breakpoint", s.pending)
+	}
+}
+
+func TestSetExceptionBreakpointValidation(t *testing.T) {
+	s := newSession("/l", "/d")
+	if out, err := s.SetExceptionBreakpoint("  ", 0, ""); err == nil || err.Error() != "exception required" || out != "" {
+		t.Fatalf("empty exception = %q, %v; want exception required", out, err)
+	}
+	if _, err := s.SetExceptionBreakpoint("MyEx", -1, ""); err == nil || err.Error() != "hit_value must be >= 1" {
+		t.Fatalf("negative hit_value error = %v", err)
+	}
+	if _, err := s.SetExceptionBreakpoint("MyEx", 0, "=="); err == nil || err.Error() != "hit_condition needs hit_value" {
+		t.Fatalf("hit_condition without hit_value error = %v", err)
+	}
+	if _, err := s.SetExceptionBreakpoint("MyEx", 1, "!="); err == nil || err.Error() != "hit_condition must be one of >=, ==, %" {
+		t.Fatalf("bad hit_condition error = %v", err)
+	}
+}
+
+func TestSetExceptionBreakpointLive(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	wantCmd := `breakpoint_set -t exception -x "RuntimeException" -h 2 -o >=`
+	go func() {
+		cmd, tx := eng.readCmd()
+		if cmd != wantCmd {
+			t.Errorf("engine got %q; want %q", cmd, wantCmd)
+		}
+		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `" id="10003"/>`)
+	}()
+	out, err := s.SetExceptionBreakpoint("RuntimeException", 2, "")
+	if err != nil {
+		t.Fatalf("SetExceptionBreakpoint() error = %v", err)
+	}
+	want := "exception breakpoint set id=10003 RuntimeException (subclasses match; caught and uncaught both stop at the throw point)"
+	if out != want {
+		t.Fatalf("SetExceptionBreakpoint() = %q; want %q", out, want)
+	}
+	if len(s.pending) != 1 || s.pending[0].id != "10003" || s.pending[0].kind != "exception" {
+		t.Fatalf("pending = %+v; want applied exception breakpoint", s.pending)
+	}
+}
+
+func TestSetExceptionBreakpointEngineError(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	go func() {
+		_, tx := eng.readCmd()
+		eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `"><error code="1"><message>parse error in command</message></error></response>`)
+	}()
+	out, err := s.SetExceptionBreakpoint("Fatal error", 0, "")
+	if err == nil || err.Error() != "breakpoint_set error 1: parse error in command" || out != "" {
+		t.Fatalf("SetExceptionBreakpoint() = %q, %v; want the engine error", out, err)
+	}
+	if len(s.pending) != 0 {
+		t.Fatalf("a rejected live exception breakpoint must not be stored, got %+v", s.pending)
+	}
+}
+
+func TestAdoptReplaysExceptionBreakpoint(t *testing.T) {
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	s.pending = []bp{{kind: "exception", exception: "Fatal error", qid: "q1"}}
+	wantCmd := `breakpoint_set -t exception -x "Fatal error"`
+	go func() {
+		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
+		for i := 0; i < 5; i++ {
+			cmd, tx := eng.readCmd()
+			switch {
+			case strings.HasPrefix(cmd, "breakpoint_set"):
+				if cmd != wantCmd {
+					t.Errorf("replayed command = %q; want %q", cmd, wantCmd)
+				}
+				eng.send(xmlProlog + `<response command="breakpoint_set" transaction_id="` + tx + `" id="7"/>`)
+				return
+			case strings.HasPrefix(cmd, "feature_get"):
+				eng.send(xmlProlog + withTx(featureAsyncResponse, tx))
+			default:
+				eng.send(xmlProlog + withTx(`<response command="feature_set" success="1"/>`, tx))
+			}
+		}
+	}()
+
+	s.adopt(conn)
+	if len(s.pending) != 1 || s.pending[0].id != "7" {
+		t.Fatalf("pending = %+v; want replayed exception breakpoint applied with id 7", s.pending)
+	}
+}
+
+func TestStepReportsException(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><xdebug:message filename="file:///d/a.php" lineno="11" exception="MyEx"><![CDATA[caught one]]></xdebug:message></response>`)
+
+	out, err := s.step("run", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	for _, want := range []string{"state=break reason=ok", "location=/l/a.php:11", "exception=MyEx: caught one"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("step output = %q; missing %q", out, want)
+		}
+	}
+	if strings.Contains(out, "note: script is in shutdown") {
+		t.Errorf("step output = %q; want no shutdown note for a normal exception", out)
+	}
+}
+
+func TestStepReportsFatalErrorShutdown(t *testing.T) {
+	s, eng := newActivePipe(t)
+	fatalXML := `<response command="run" status="break" reason="ok"><xdebug:message filename="file:///d/a.php" lineno="14" exception="Fatal error" code="1"><![CDATA[Uncaught MyEx: uncaught boom in /app/t.php:14` + "\n" +
+		`Stack trace:` + "\n" + `#0 {main}` + "\n" + `  thrown]]></xdebug:message></response>`
+	go eng.respondTo("run -i 1\x00", fatalXML)
+
+	out, err := s.step("run", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	for _, want := range []string{
+		"location=/l/a.php:14",
+		"exception=Fatal error (code 1): Uncaught MyEx: uncaught boom in /app/t.php:14",
+		"note: script is in shutdown; stack and context are not available, eval still works",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("step output = %q; missing %q", out, want)
+		}
+	}
+	go eng.respondTo("stack_get -i 2\x00", `<response command="stack_get"/>`)
+	stack, err := s.Stack()
+	if err != nil || stack != "(no stack: script is in shutdown after a fatal error)" {
+		t.Fatalf("Stack() = %q, %v; want the shutdown no-stack text", stack, err)
+	}
+	go eng.respondTo("eval -i 3 -- "+base64.StdEncoding.EncodeToString([]byte("10"))+"\x00",
+		`<response command="eval"><property type="int">10</property></response>`)
+	if got, err := s.Eval("10"); err != nil || got != "10" {
+		t.Fatalf("Eval() = %q, %v; want 10 during shutdown", got, err)
+	}
+}
+
+func TestStepReportsLongExceptionMessageTruncated(t *testing.T) {
+	s, eng := newActivePipe(t)
+	long := strings.Repeat("x", 600)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="2" exception="Warning" code="2"><![CDATA[`+long+`]]></message></response>`)
+	out, err := s.step("run", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	wantLine := "exception=Warning (code 2): " + strings.Repeat("x", 500) + "…"
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("step output = %q; want exception message cut at 500 bytes plus ellipsis", out)
+	}
+}
+
+func TestContextGuardAfterFatalError(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.mu.Lock()
+	s.shutdown = true
+	s.mu.Unlock()
+	got := make(chan string, 1)
+	go func() {
+		_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 1024)
+		n, err := eng.conn.Read(buf)
+		if err != nil {
+			got <- ""
+			return
+		}
+		got <- string(buf[:n])
+		eng.send(xmlProlog + `<response command="context_get" transaction_id="1"/>`)
+	}()
+	text, err := s.Context(0, 0)
+	if err == nil || err.Error() != fatalContextErr || text != "" {
+		t.Fatalf("Context() = %q, %v; want guard error %q", text, err, fatalContextErr)
+	}
+	if sent := <-got; sent != "" {
+		t.Fatalf("Context sent %q during shutdown; want no command", sent)
+	}
+}
+
+func TestPropertyGetGuardAfterFatalError(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.mu.Lock()
+	s.shutdown = true
+	s.mu.Unlock()
+	got := make(chan string, 1)
+	go func() {
+		_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 1024)
+		n, err := eng.conn.Read(buf)
+		if err != nil {
+			got <- ""
+			return
+		}
+		got <- string(buf[:n])
+		eng.send(xmlProlog + `<response command="property_get" transaction_id="1"/>`)
+	}()
+	text, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth, 4096, 0)
+	if err == nil || err.Error() != fatalContextErr || text != "" {
+		t.Fatalf("PropertyGet() = %q, %v; want guard error %q", text, err, fatalContextErr)
+	}
+	if sent := <-got; sent != "" {
+		t.Fatalf("PropertyGet sent %q during shutdown; want no command", sent)
+	}
+}
+
+func TestStepLocalsGuardAfterFatalError(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="14" exception="Fatal error" code="1"><![CDATA[Uncaught MyEx]]></message></response>`)
+	out, err := s.step("run", true)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	if !strings.Contains(out, "locals: (error: "+fatalContextErr+")") {
+		t.Fatalf("step output = %q; want a guarded locals error", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got a command after a fatal error step with locals")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestExceptionStateResetOnNextStep(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="11" exception="MyEx"><![CDATA[caught one]]></message></response>`)
+	out, err := s.step("run", false)
+	if err != nil || !strings.Contains(out, "exception=MyEx: caught one") {
+		t.Fatalf("first step = %q, %v; want exception line", out, err)
+	}
+	go eng.respondTo("step_over -i 2\x00",
+		`<response command="step_over" status="break" reason="ok"><message filename="file:///d/a.php" lineno="12"/></response>`)
+	out, err = s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("second step error = %v", err)
+	}
+	if strings.Contains(out, "exception=") || strings.Contains(out, "note: script is in shutdown") {
+		t.Fatalf("second step = %q; want no exception line or shutdown note", out)
+	}
+	go eng.respondTo("context_get -i 3 -d 0\x00",
+		`<response command="context_get"><property name="$z" fullname="$z" type="int">1</property></response>`)
+	if got, err := s.Context(0, 0); err != nil || !strings.Contains(got, "$z (int) = 1") {
+		t.Fatalf("Context after reset = %q, %v; want it to work again", got, err)
+	}
+}
+
+func TestFatalShutdownStateResetOnNextStep(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("run -i 1\x00",
+		`<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="14" exception="Fatal error" code="1"><![CDATA[Uncaught MyEx]]></message></response>`)
+	out, err := s.step("run", false)
+	if err != nil || !strings.Contains(out, "note: script is in shutdown") {
+		t.Fatalf("first step = %q, %v; want shutdown note", out, err)
+	}
+	go eng.respondTo("step_over -i 2\x00",
+		`<response command="step_over" status="break" reason="ok"><message filename="file:///d/a.php" lineno="15"/></response>`)
+	out, err = s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("second step error = %v", err)
+	}
+	if strings.Contains(out, "exception=") || strings.Contains(out, "note: script is in shutdown") {
+		t.Fatalf("second step = %q; want exception and shutdown state cleared", out)
+	}
+	go eng.respondTo("context_get -i 3 -d 0\x00",
+		`<response command="context_get"><property name="$z" fullname="$z" type="int">2</property></response>`)
+	if got, err := s.Context(0, 0); err != nil || !strings.Contains(got, "$z (int) = 2") {
+		t.Fatalf("Context after fatal reset = %q, %v; want it to work again", got, err)
+	}
+}
+
+func TestBreakpointListExceptionBreakpoints(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.mu.Lock()
+	s.pending = append(s.pending, bp{kind: "exception", exception: "Fatal error", qid: "q1"})
+	s.mu.Unlock()
+	go func() {
+		cmd, tx := eng.readCmd()
+		if cmd != "breakpoint_list" {
+			t.Errorf("engine got %q; want breakpoint_list", cmd)
+		}
+		eng.send(xmlProlog + `<response command="breakpoint_list" transaction_id="` + tx + `">` +
+			`<breakpoint type="exception" exception="RuntimeException" state="enabled" hit_count="0" hit_value="0" id="10003"></breakpoint>` +
+			`</response>`)
+	}()
+	text, err := s.BreakpointList()
+	if err != nil {
+		t.Fatalf("BreakpointList() error = %v", err)
+	}
+	if !strings.Contains(text, "id=10003 enabled exception RuntimeException hits=0\n") ||
+		!strings.Contains(text, "queued q1 exception Fatal error\n") {
+		t.Fatalf("BreakpointList() = %q; want engine and queued exception lines", text)
+	}
+}
+
+func TestBreakpointListNoSessionExceptionQueued(t *testing.T) {
+	s := newSession("/l", "/d")
+	if _, err := s.SetExceptionBreakpoint("RuntimeException", 2, "=="); err != nil {
+		t.Fatal(err)
+	}
+	text, err := s.BreakpointList()
+	if err != nil || text != "queued q1 exception RuntimeException hit==2\n" {
+		t.Fatalf("BreakpointList() = %q, %v; want queued exception describe line", text, err)
+	}
+}
+
+func TestContextGuardWaitsForRunningStep(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.seqMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Context(0, 0)
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	s.mu.Lock()
+	s.shutdown = true
+	s.mu.Unlock()
+	s.seqMu.Unlock()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != fatalContextErr {
+			t.Fatalf("Context error = %v; want guard error %q", err, fatalContextErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Context did not return")
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("Context sent a command after shutdown flipped while it waited")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}

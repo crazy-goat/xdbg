@@ -94,8 +94,8 @@ func TestHandleToolsList(t *testing.T) {
 	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	res, _ := resp.Result.(map[string]any)
 	tools, _ := res["tools"].([]mcpTool)
-	if len(tools) != 26 {
-		t.Fatalf("got %d tools, want 26", len(tools))
+	if len(tools) != 27 {
+		t.Fatalf("got %d tools, want 27", len(tools))
 	}
 	seen := map[string]bool{}
 	for _, tl := range tools {

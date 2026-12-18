@@ -729,3 +729,60 @@ func TestStepToolsHaveLocals(t *testing.T) {
 		}
 	}
 }
+func TestSetExceptionBreakpointSchemaRequiresException(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res := resp.Result.(map[string]any)
+	tools := res["tools"].([]mcpTool)
+	for _, tool := range tools {
+		if tool.Name != "set_exception_breakpoint" {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("set_exception_breakpoint schema has no properties")
+		}
+		for _, name := range []string{"exception", "hit_value", "hit_condition"} {
+			if _, ok := props[name]; !ok {
+				t.Errorf("set_exception_breakpoint schema is missing %q", name)
+			}
+		}
+		if _, ok := props["condition"]; ok {
+			t.Error("set_exception_breakpoint schema must not have a condition parameter")
+		}
+		required, ok := tool.InputSchema["required"].([]string)
+		if !ok || !slices.Equal(required, []string{"exception"}) {
+			t.Errorf("set_exception_breakpoint required = %v; want [exception]", tool.InputSchema["required"])
+		}
+		hc, ok := props["hit_condition"].(map[string]any)
+		if !ok {
+			t.Fatalf("hit_condition schema = %T", props["hit_condition"])
+		}
+		enum, ok := hc["enum"].([]string)
+		if !ok || len(enum) != 3 || enum[0] != ">=" || enum[1] != "==" || enum[2] != "%" {
+			t.Errorf("hit_condition enum = %v; want >=, ==, %%", hc["enum"])
+		}
+		return
+	}
+	t.Fatal("tools/list has no set_exception_breakpoint tool")
+}
+
+func TestSetExceptionBreakpointToolCall(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call",
+		Params: json.RawMessage(`{"name":"set_exception_breakpoint","arguments":{"exception":"RuntimeException"}}`)})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("set_exception_breakpoint call failed: %+v", resp)
+	}
+	res := resp.Result.(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("set_exception_breakpoint returned an error: %v", res)
+	}
+	want := `exception breakpoint queued "RuntimeException" (applied on next session)`
+	if got := fmt.Sprint(res["content"]); !strings.Contains(got, want) {
+		t.Fatalf("set_exception_breakpoint content = %q; want %q", got, want)
+	}
+}

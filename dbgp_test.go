@@ -500,3 +500,21 @@ func TestUnmarshalMalformedNumChildrenNested(t *testing.T) {
 		t.Fatalf("inner summarize = %q, want %q", got, want)
 	}
 }
+func TestXMsgParsesException(t *testing.T) {
+	const xml = xmlProlog + `<response command="run" transaction_id="2" status="break" reason="ok">` +
+		`<xdebug:message filename="file:///app/t.php" lineno="14" exception="Fatal error" code="1"><![CDATA[Uncaught MyEx: uncaught boom]]></xdebug:message></response>`
+	var r xResp
+	if err := unmarshal(xml, &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if r.Message == nil {
+		t.Fatal("Message is nil; want the parsed xdebug:message")
+	}
+	if r.Message.Exception != "Fatal error" || r.Message.Code != "1" ||
+		strings.TrimSpace(r.Message.Text) != "Uncaught MyEx: uncaught boom" {
+		t.Fatalf("Message = %+v; want exception, code and text", *r.Message)
+	}
+	if r.Message.Filename != "file:///app/t.php" || r.Message.Lineno != 14 {
+		t.Fatalf("Message location = %s:%d; want file:///app/t.php:14", r.Message.Filename, r.Message.Lineno)
+	}
+}
