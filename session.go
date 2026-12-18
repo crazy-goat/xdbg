@@ -1208,10 +1208,18 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 			return "", fmt.Errorf("engine does not support async break (supports_async=0)")
 		}
 	}
-	// Keep the step command a single command (read lock only) so pause can
-	// still interrupt a pending run. The locals sequence below takes the write
-	// lock for its three commands.
-	r, _, err := s.cmd(cmd, "")
+	// Hold the write lock across the step and the optional locals lookup, so
+	// another command cannot run between them. Pause (break) is a control
+	// command that bypasses seqMu, so it can still interrupt a pending run.
+	var r *xResp
+	var err error
+	if cmd == "break" {
+		r, _, err = s.cmdWithin("break", "", 0)
+	} else {
+		s.seqMu.Lock()
+		defer s.seqMu.Unlock()
+		r, _, err = s.cmdLocked(cmd, "", 0)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1222,18 +1230,16 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 		out += "\n(script finished)"
 	}
 	if withLocals && r.Status == "break" {
-		out += "\n" + s.stepLocals()
+		out += "\n" + s.stepLocalsLocked()
 	}
 	return out, nil
 }
 
-// stepLocals lists frame-0 locals with max_depth 0 and always restores the
-// session default depth. It holds seqMu for writing so no other command can
-// run while the depth is changed. It does not return an error: the step itself
-// succeeded, so a locals failure becomes an output line.
-func (s *session) stepLocals() string {
-	s.seqMu.Lock()
-	defer s.seqMu.Unlock()
+// stepLocalsLocked lists frame-0 locals with max_depth 0 and always restores
+// the session default depth. The caller holds seqMu for writing. It does not
+// return an error: the step itself succeeded, so a locals failure becomes an
+// output line.
+func (s *session) stepLocalsLocked() string {
 	restore := func() {
 		_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
 	}
@@ -1652,20 +1658,6 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 	return s.Status(), nil
 }
 
-// ListenFireForget opens the DBGp port and returns immediately — the listener
-// stays open and the next Xdebug connection will be adopted. Use when the
-// caller wants to arm the listener and then trigger the command separately
-// (e.g. via run_command) without blocking on listen. Check status
-// later to see if a session was adopted.
-func (s *session) ListenFireForget() (string, error) {
-	// We don't know the accept timeout here — use a long default (1h) so the
-	// listener stays open. It is closed right after the first accept, before adopt() runs.
-	if _, err := s.openOnce(time.Hour, 10*time.Second); err != nil {
-		return "", err
-	}
-	return "listener armed (fire-and-forget); check status to see if a session was adopted", nil
-}
-
 // RunCommand executes a command inside the container (e.g. a Symfony console
 // command) and waits for the resulting Xdebug connection. Like doAndWait but
 // for CLI commands instead of HTTP requests. When no breakpoints are set, the
@@ -1707,7 +1699,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		}
 	}()
 
-	if err := s.waitForCommand(ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (docker compose exec php set-xdebug-on)"); err != nil {
+	if err := s.waitForCommand(ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
 		return "", err
 	}
 	s.mu.Lock()

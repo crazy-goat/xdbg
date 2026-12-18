@@ -75,7 +75,7 @@ func newMCP(s *session) *mcpServer {
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
 		{"breakpoint_clear", "Clear ALL breakpoints (queued and applied). Safe with or without an active session.", obj(nil)},
-		{"request", "Fire an HTTP request at the app (any method, headers, body) and run to completion. Does NOT pause at breakpoints — use listen first, then trigger the request separately to debug interactively.", obj(map[string]any{
+		{"request", "Fire an HTTP request at the app (any method, headers, body) and wait for the Xdebug connection. When no breakpoints are set, the script runs to completion. When breakpoints are set, the session pauses at script start with breakpoints applied — call run/step to drive, and stop/detach when done so the HTTP request can finish.", obj(map[string]any{
 			"url":       prop("string", "full URL, e.g. http://127.0.0.1:8090/api/foo"),
 			"method":    prop("string", "HTTP method (default GET)"),
 			"headers":   strMap,
@@ -89,7 +89,7 @@ func newMCP(s *session) *mcpServer {
 			"body_file":    prop("string", "path to body file (raw bytes)"),
 			"timeoutMs":    prop("integer", "max wait for the Xdebug connection (default 15000)"),
 		}, "url")},
-		{"listen", "Arm the listener and wait for the NEXT engine connection — use for CLI/Symfony commands launched separately.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
+		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
 		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned. When breakpoints are set, the session pauses — call run/step to drive.", obj(map[string]any{
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),

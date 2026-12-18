@@ -32,7 +32,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
 |---|---|---|
 | **AI can't debug POST/PUT/PATCH** | PhpStorm MCP = GET only | `xdbg_request` takes `method`, `headers`, `body` |
 | **Auth / cookies / JWT** | Nowhere to put the header | Pass `headers: {"Authorization": "Bearer …"}` (or read from a file to keep secrets out of the chat) |
-| **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"` pauses at the breakpoint |
+| **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"`, then `xdbg_run` stops at the breakpoint |
 | **Host ↔ container paths** | Breakpoints need container paths; stacks show container paths | Set breakpoints with host paths; stacks come back as host paths |
 | **Port conflicts** | Two debuggers fight over 9003 | Detects a holder on the same address (lsof), waits up to 10 s for its turn, then tells you who's blocking |
 | **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`); releases as soon as Xdebug connects — PhpStorm, browser Xdebug, and other tools work freely between calls |
@@ -84,16 +84,23 @@ For the full request round-trip with step-by-step sequence, see the
 >
 > Full guide: [install.md](install.md)
 
-### `go install` (recommended — one line, no clone)
+### Prebuilt binary (recommended)
+
+Download the binary for your OS and architecture from the
+[latest release](https://github.com/crazy-goat/xdbg/releases/latest) and put it
+on your `PATH`. For asset names, checksum verification and full steps, see
+[install.md](install.md#option-a--prebuilt-binary-recommended).
+
+### `go install` (one line, no clone)
 
 ```bash
 go install github.com/crazy-goat/xdbg@latest
 ```
 
-> **Note:** `proxy.golang.org` caches versions for a few minutes. If the
-> command fails with a module-path mismatch, install the latest commit directly:
+> **Note:** `@latest` installs the latest release tag. Fixes that are not
+> released yet (see `CHANGELOG.md`, `[Unreleased]`) are only on `main`:
 > ```bash
-> GOPROXY=direct go install github.com/crazy-goat/xdbg@main
+> go install github.com/crazy-goat/xdbg@main
 > ```
 
 This puts `xdbg` in `$(go env GOPATH)/bin` (default `~/go/bin`).
@@ -110,10 +117,10 @@ Verify: `xdbg --help`.
 ```bash
 git clone https://github.com/crazy-goat/xdbg.git
 cd xdbg
-make install          # builds and copies to ~/.local/bin/xdbg
+make install          # builds into ~/.local/bin/xdbg (same as make build)
 ```
 
-(`make build` produces `./xdbg` without installing.)
+To build `./xdbg` in the clone without installing, run `go build -o xdbg .`.
 
 ### Prerequisites
 
@@ -143,9 +150,9 @@ project's `opencode.json`):
         "--dbg-port", "9003",
         "--local-root",  "/Users/you/work/your-app",
         "--docker-root", "/var/www/your-app",
-        "--xdebug-enable-cmd",  "docker compose exec -T php set-xdebug-on",
-        "--xdebug-disable-cmd", "docker compose exec -T php set-xdebug-off",
-        "--xdebug-status-cmd",  "docker compose exec -T php get-xdebug-status",
+        "--xdebug-enable-cmd",  "xdebug-on",
+        "--xdebug-disable-cmd", "xdebug-off",
+        "--xdebug-status-cmd",  "xdebug-status",
         "--container-exec",      "docker compose exec -T php"
       ]
     }
@@ -169,9 +176,9 @@ Drop a `.mcp.json` in your project root (or `~/.claude.json` for global):
         "--dbg-port", "9003",
         "--local-root",  "/Users/you/work/your-app",
         "--docker-root", "/var/www/your-app",
-        "--xdebug-enable-cmd",  "docker compose exec -T php set-xdebug-on",
-        "--xdebug-disable-cmd", "docker compose exec -T php set-xdebug-off",
-        "--xdebug-status-cmd",  "docker compose exec -T php get-xdebug-status",
+        "--xdebug-enable-cmd",  "xdebug-on",
+        "--xdebug-disable-cmd", "xdebug-off",
+        "--xdebug-status-cmd",  "xdebug-status",
         "--container-exec",      "docker compose exec -T php"
       ]
     }
@@ -187,12 +194,12 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 |---|---|---|
 | `--dbg-port` | `9003` | Port Xdebug dials into (the listener binds `<listen-addr>:<port>`) |
 | `--listen-addr` | `0.0.0.0` | Address the DBGp listener binds to, as an IP literal (e.g. `127.0.0.1`, `172.17.0.1`, `::1`) |
-| `--local-root` | current directory | Host project root (for path translation); a relative value resolves against the current directory |
-| `--docker-root` | `""` (empty) | Container project root, as an absolute container path; empty disables path translation (host and container paths are the same) |
-| `--xdebug-enable-cmd` | — | Shell command to enable Xdebug in the container |
-| `--xdebug-disable-cmd` | — | Shell command to disable Xdebug in the container |
-| `--xdebug-status-cmd` | — | Shell command to check Xdebug status in the container |
-| `--container-exec` | `docker compose exec -T php` | Prefix for running CLI commands inside the container |
+| `--local-root` | current directory | Host project root (for path translation); a relative value resolves against the current directory. xdbg also runs the `--container-exec` commands in this directory, so `docker compose` must find your compose file from here |
+| `--docker-root` | `""` (empty) | Container project root (for path translation). Empty keeps host and container paths the same and resolves relative breakpoint paths under `--local-root` (see #23) |
+| `--xdebug-enable-cmd` | — | Command that enables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-on`) |
+| `--xdebug-disable-cmd` | — | Command that disables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-off`) |
+| `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
+| `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
 
 `--listen-addr 127.0.0.1` keeps the debug port off the network. It works with Colima on macOS, where
 the container reaches the host's loopback (Docker Desktop was not tested). It does **not** work with
@@ -236,6 +243,12 @@ and `xdbg_container_status` — and can turn Xdebug on only for the debug
 session, then off again when it's done. No shell access, no manual steps —
 the agent handles the full lifecycle itself.
 
+xdbg runs each of these commands after the `--container-exec` prefix, in the
+`--local-root` directory. With the default prefix, `--xdebug-enable-cmd xdebug-on`
+runs `docker compose exec -T php xdebug-on`. Pass only the part that runs inside
+the container. The demo image in `example/docker/php/` has `xdebug-on`,
+`xdebug-off` and `xdebug-status` scripts that you can copy into your own image.
+
 ## Tools (`xdbg_*`)
 
 The server registers short tool names (`status`, `set_breakpoint`, …). The MCP
@@ -257,9 +270,9 @@ without an active session. It does not advance execution or mutate state.
 container path); `line` is 1-based. Sets a line breakpoint. If a session is
 already active, the breakpoint is applied immediately and its engine-assigned
 id is returned. If no session is active, the breakpoint is queued and applied
-automatically on the next session (the next `xdbg_request` or
-`xdbg_run_command`). Multiple breakpoints can be set before triggering the
-request; xdbg sends them to the engine when it connects.
+automatically on the next session (the next `xdbg_request`,
+`xdbg_request_from_files`, `xdbg_run_command` or `xdbg_listen`). Multiple
+breakpoints can be set before triggering the request; xdbg sends them to the engine when it connects.
 The queued reply includes a stable local handle, such as `q1`, `q2`, or `q3`.
 Use this handle to remove the breakpoint without an active session.
 The handle stays the same across sessions and xdbg does not reuse it in the same process.
@@ -319,11 +332,14 @@ An invalid engine id returns an error before xdbg clears the local queue.
 string→string; `body` is a raw string; `timeoutMs` defaults to 15000. Fires
 an HTTP request at the app with full control over method, headers, and body.
 Because the container has `xdebug.start_with_request=yes`, the request makes
-php-fpm dial the DBGp port; xdbg adopts the connection, applies queued
-breakpoints, and pauses at the first break. When no breakpoints are set, the
-script runs to completion and the request returns. To debug interactively,
-set breakpoints first, then call `xdbg_request` — the tool returns once the
-session is paused, and you drive it with `xdbg_run` / `xdbg_step_*` / etc.
+php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
+breakpoints. When no breakpoints are set, the script runs to completion and
+the tool returns `request fired; script ran to completion`. When breakpoints
+are set, the tool returns `request fired; session paused at script start —
+call run/step to drive`: the engine waits at the first line of the script.
+Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
+`xdbg_stack`, `xdbg_context`, `xdbg_eval`. When you are done, call
+`xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
 HTTP client errors return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
 
@@ -334,30 +350,35 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names return an error with the line number.
 `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
+With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
 
 ### `xdbg_listen(int? timeoutMs)`
 `timeoutMs` defaults to 30000. Arms the DBGp listener and blocks until the
-next engine connection is adopted, then returns. Use it for CLI / Symfony
-command debugging: call `xdbg_listen` first, then launch the command
-separately (e.g. `docker compose exec -T php php bin/console app:cmd`). Once
-the tool returns, the session is paused at the script start with breakpoints
-applied — drive it with `xdbg_run` / `xdbg_step_*` / etc. If no engine
-connects within the timeout, returns an error. Once Xdebug connects, the DBGp
-handshake has its own 10s deadline; if it does not finish, the connection is
-dropped and the session is left with no session, so a later `xdbg_listen`
-works instead of failing with "debug session already active".
+next engine connection is adopted or the timeout ends. Use it for CLI / Symfony
+command debugging: call `xdbg_listen` and, while it waits, launch the command
+separately (e.g. `docker compose exec -T php php bin/console app:cmd`) in
+another terminal or a separate shell call. With breakpoints set, the tool
+returns with `state=started`: the script is paused at its start with
+breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
+to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
+With no breakpoints set, the script runs to completion and the tool returns
+`state=no session`. If no engine connects within the timeout, it returns the
+error `no engine connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
+own 10s deadline; if it does not finish, the connection is dropped and the
+session is left with no session, so a later `xdbg_listen` works instead of
+failing with "debug session already active".
 
 ### `xdbg_run_command(string command, int? timeoutMs)`
 `command` is required (e.g. `"bin/console app:my-command --option=value"`);
 `timeoutMs` defaults to 30000. Runs the command inside the container (prefixed
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
-is returned. When breakpoints are set, the session pauses at the first break
-and the caller drives it with `xdbg_run` / `xdbg_step_*` — the command output
-is not available until the script finishes. If the command exits before Xdebug
-connects (a bad service, a typo, or Xdebug off in the container), it returns
+is returned. When breakpoints are set, the tool returns `command fired; session
+paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
+first breakpoint. The command output is not available until the script
+finishes. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 
@@ -365,8 +386,10 @@ promptly with the command output and exit status instead of waiting for
 Resumes execution after a break — the engine runs until the next breakpoint
 or until the script finishes. Returns the new state (`break`/`stopping`) and
 the current location. When the script finishes, the state becomes `stopping`
-and the response notes `(script finished)`. Call it repeatedly to step
-through breakpoints.
+and the response notes `(script finished)`. The session stays open
+(`state=stopping`) until you call `xdbg_detach` or `xdbg_stop`; until then
+`xdbg_request` and `xdbg_run_command` fail with `debug session already active
+— call detach or stop first`. Call it repeatedly to step through breakpoints.
 Every step tool returns the location as `location=<host path>:<line>` (or `-`
 when there is no location). Set `locals` to `true` to also list the top-level
 local variables of frame 0 in the same reply. The list has at most 30 lines,
@@ -509,7 +532,7 @@ shell access.
 1. `xdbg_container_status` — check Xdebug is enabled in the container
 2. `xdbg_container_enable` — turn it on if it's off
 3. `xdbg_set_breakpoint` `{file:"src/.../FooController.php", line:42}`
-4. `xdbg_request` `{url:"http://127.0.0.1:8090/api/foo", method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer …"}, body:"{…}"}` → breaks at `FooController:42`
+4. `xdbg_request` `{url:"http://127.0.0.1:8090/api/foo", method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer …"}, body:"{…}"}` → `session paused at script start`; then `xdbg_run` → breaks at `FooController:42`
 5. `xdbg_stack` / `_context` / `_eval` / `_step_*` / `_run` — inspect and step
 6. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
 7. `xdbg_container_disable` — turn Xdebug off (restore container performance)
@@ -519,18 +542,19 @@ shell access.
 1. `xdbg_container_status` — check Xdebug is enabled in the container
 2. `xdbg_container_enable` — turn it on if it's off
 3. `xdbg_set_breakpoint` …
-4. `xdbg_listen` (arms; returns when the engine connects)
-5. launch separately: `docker compose exec -T php php bin/console app:cmd`
-6. drive with `_run` / `_step_*` / `_stack` / `_context` / `_eval`
-7. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
-8. `xdbg_container_disable` — turn Xdebug off (restore container performance)
+4. `xdbg_listen` — blocks until Xdebug connects (or the timeout ends)
+5. while `xdbg_listen` waits, launch the command in a separate terminal or shell call: `docker compose exec -T php php bin/console app:cmd`
+6. `xdbg_run` — continue from the script start to the first breakpoint
+7. drive with `_run` / `_step_*` / `_stack` / `_context` / `_eval`
+8. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
+9. `xdbg_container_disable` — turn Xdebug off (restore container performance)
 
 **CLI / Symfony command (agent-driven):**
 
 1. `xdbg_container_status` — check Xdebug is enabled in the container
 2. `xdbg_container_enable` — turn it on if it's off
 3. `xdbg_set_breakpoint` …
-4. `xdbg_run_command` `{command:"bin/console app:my-command --option=value"}` → pauses at the breakpoint
+4. `xdbg_run_command` `{command:"bin/console app:my-command --option=value"}` → `session paused at script start`; then `xdbg_run` → pauses at the breakpoint
 5. `xdbg_stack` / `_context` / `_eval` / `_step_*` / `_run` — inspect and step
 6. `xdbg_detach` or `xdbg_stop` — end the session and free port 9003
 7. `xdbg_container_disable` — turn Xdebug off (restore container performance)

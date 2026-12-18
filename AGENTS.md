@@ -19,6 +19,7 @@ stdio server. It is a single Go module, `github.com/crazy-goat/xdbg`, with one
 | `session.go` | DBGp session: listener, commands, breakpoints, path translation, container commands |
 | `dbgp.go` | DBGp XML response structs and decoding helpers |
 | `httpreq.go` | HTTP request sender used by the `request` tools |
+| `*_test.go` | Unit tests (package `main`, run with `go test`) |
 | `example/` | Demo PHP project with Docker Compose (nginx + PHP with Xdebug) |
 | `skills/xdbg/` | Agent skill that explains how to use the tools |
 | `docs/` | Architecture diagrams and the example preview; process docs |
@@ -32,9 +33,9 @@ Go version: from `go.mod` (CI uses `go-version-file: go.mod`).
 
 ```bash
 go build ./...                 # compile everything
-bin/lint.sh                    # gofmt, go vet, golangci-lint (.golangci.yml, v2), shellcheck; check only
+bin/lint.sh                    # go vet, golangci-lint (.golangci.yml, v2, includes the gofmt check), shellcheck; check only
 bin/lint.sh --fix              # golangci-lint fmt first, then the same checks
-go test -race -count=1 ./...   # there are no test files yet
+go test -race -count=1 ./...   # unit tests (*_test.go)
 
 make build                     # builds to ~/.local/bin/xdbg
 make install                   # same, see install.md
@@ -52,7 +53,13 @@ Example stack (needs Docker):
 
 ```bash
 cd example && docker compose up -d --build    # http://localhost:8888
+docker compose exec -T php composer install   # once: installs vendor/ (Slim); run it while Xdebug is off
+docker compose exec -T php xdebug-on          # turn Xdebug on (also: xdebug-off, xdebug-status)
 ```
+
+The demo app returns HTTP 500 until `composer install` has run. Xdebug in the demo
+always connects to port 9003 (`example/docker/php/xdebug.ini`), so start xdbg with
+`--dbg-port 9003`, as in `example/opencode.json`.
 
 The host port is `XDBG_EXAMPLE_PORT` (default `8888`). `bin/worktree.sh` writes a free
 port to `.env.worktree`; load it with `set -a && . ./.env.worktree && set +a`.
