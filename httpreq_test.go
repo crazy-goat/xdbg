@@ -807,7 +807,7 @@ func TestDoRequest_PausedSessionSurvivesClientError(t *testing.T) {
 		t.Fatal("the HTTP client did not report the late error")
 	}
 
-	text, err = s.step("run")
+	text, err = s.step("run", false)
 	if err != nil || !strings.Contains(text, "state=break") {
 		t.Fatalf("run after client error = %q, %v; want a usable paused session", text, err)
 	}

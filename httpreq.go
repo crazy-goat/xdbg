@@ -13,9 +13,10 @@ import (
 )
 
 // doAndWait fires a pre-built HTTP request in a goroutine, then waits for the
-// Xdebug engine connection on the listener. The debugger is immediately detached
-// so the script runs to completion — no follow-up run/step call needed.
-// To debug interactively, use listen before triggering the request.
+// Xdebug engine connection on the listener. When no breakpoints are set, the
+// script runs to completion. When breakpoints are set, the session pauses at
+// script start with breakpoints applied — call run/step to drive, and
+// stop/detach when done so the HTTP request can finish.
 func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, error) {
 	s.mu.Lock()
 	ready := s.ready
@@ -44,7 +45,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
 	}()
 
-	if err := s.waitForSession(ready, acceptResult, reqErr, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (docker compose exec php set-xdebug-on)"); err != nil {
+	if err := s.waitForSession(ready, acceptResult, reqErr, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
 		return "", err
 	}
 	// A client error may have raced a handshake failure on the interrupt path.
@@ -91,8 +92,9 @@ func (s *session) requestErrorUnlessReady(ready <-chan struct{}, acceptResult <-
 }
 
 // DoRequest fires an arbitrary HTTP request (method/headers/body) at the app,
-// then waits for the resulting Xdebug engine connection, applies breakpoints
-// (done in adopt) and runs to the first break.
+// then waits for the resulting Xdebug engine connection and applies breakpoints
+// (done in adopt). With no breakpoints, the script runs to completion. With
+// breakpoints, the session pauses at script start until the caller drives it.
 //
 // Because the container has xdebug.start_with_request=yes, any request makes
 // php-fpm dial the DBGp port. The request is sent in a goroutine — it blocks at

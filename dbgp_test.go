@@ -339,6 +339,65 @@ func TestFormatTreeTruncatedString(t *testing.T) {
 	}
 }
 
+func TestUnmarshalPropertyDecodeError(t *testing.T) {
+	// An error while decoding a property's own fields must surface from UnmarshalXML.
+	var r xResp
+	xml := xmlProlog + `<response command="context_get" status="break">` +
+		`<property name="$arr" type="array" children="1">` +
+		`<property name="bad" type="int" size="not-a-number">1</property>` +
+		`</property></response>`
+	if err := unmarshal(xml, &r); err == nil {
+		t.Fatal("unmarshal = nil error, want a property decode error")
+	}
+}
+
+func TestFormatTreeNoChildrenOnPage(t *testing.T) {
+	var r xResp
+	xml := `<property name="$big" type="array" children="0" numchildren="100" page="2" pagesize="50"></property>`
+	if err := unmarshal(xmlProlog+`<response command="property_get" status="break">`+xml+`</response>`, &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	out := formatTree(r.Props[0], 1)
+	if !strings.Contains(out, "page 2 of 2 (50 per page)") || !strings.Contains(out, "(no children on this page)") {
+		t.Fatalf("formatTree = %q; want the empty last-page note", out)
+	}
+	if strings.Contains(out, "more:") {
+		t.Fatalf("formatTree = %q; last page must not show a more hint", out)
+	}
+}
+
+func TestFormatTreeNestedChildAndTruncatedString(t *testing.T) {
+	var r xResp
+	enc := base64.StdEncoding.EncodeToString([]byte("0123456789"))
+	xml := `<property name="$outer" type="array" children="2" numchildren="2">` +
+		`<property name="node" fullname="$outer['node']" type="object" classname="Node" facet="public" children="1" numchildren="1">` +
+		`<property name="s" fullname="$outer['node']-&gt;s" type="string" encoding="base64" size="500">` + enc + `</property>` +
+		`</property>` +
+		`<property name="n" type="int">7</property>` +
+		`</property>`
+	if err := unmarshal(xmlProlog+`<response command="property_get" status="break">`+xml+`</response>`, &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	out := formatTree(r.Props[0], 3)
+	for _, want := range []string{
+		"$outer (array) 2 children",
+		"  $outer['node'] (object Node, public) {1 children}",
+		`    $outer['node']->s (string) = "0123456789" (500 bytes, showing 10; use maxData=0 for all)`,
+		"  n (int) = 7",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("formatTree = %q; want line %q", out, want)
+		}
+	}
+	shallow := formatTree(r.Props[0], 1)
+	if !strings.Contains(shallow, "  $outer['node'] (object Node, public) {1 children}") {
+		t.Fatalf("formatTree(levels=1) = %q; want the container child line", shallow)
+	}
+	if strings.Contains(shallow, "->s") {
+		t.Fatalf("formatTree(levels=1) = %q; must not descend past the depth limit", shallow)
+	}
+}
+
 func TestSummarizeShortValue(t *testing.T) {
 	if got := summarize(xProp{Type: "int", Value: "42"}); got != "42" {
 		t.Fatalf("summarize = %q, want 42", got)

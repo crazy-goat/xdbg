@@ -99,6 +99,43 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 	t.Fatal("tools/list has no set_breakpoint tool")
 }
 
+func TestToolDescriptions_RequestMentionsBreakpoints(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, tool := range m.tools {
+		if tool.Name != "request" {
+			continue
+		}
+		desc := tool.Description
+		if strings.Contains(desc, "Does NOT pause") {
+			t.Fatalf("request description still says it never pauses: %q", desc)
+		}
+		for _, want := range []string{"no breakpoints", "runs to completion", "breakpoints are set", "pauses at script start", "run/step", "stop/detach"} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("request description missing %q: %q", want, desc)
+			}
+		}
+		return
+	}
+	t.Fatal("tools/list has no request tool")
+}
+
+func TestToolDescriptions_ListenBlocks(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, tool := range m.tools {
+		if tool.Name != "listen" {
+			continue
+		}
+		desc := tool.Description
+		for _, want := range []string{"block until", "state=started", "state=no session", "paused at its start", "not the first breakpoint", "run/step"} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("listen description missing %q: %q", want, desc)
+			}
+		}
+		return
+	}
+	t.Fatal("tools/list has no listen tool")
+}
+
 func TestPropertyGetToolSchema(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
 	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
@@ -525,5 +562,139 @@ func TestServeIOConcurrentCalls(t *testing.T) {
 	case <-serveDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("serveIO did not return after the run was released")
+	}
+}
+
+func TestWatchToolsListed(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result = %T", resp.Result)
+	}
+	tools, ok := res["tools"].([]mcpTool)
+	if !ok {
+		t.Fatalf("tools/list tools = %T", res["tools"])
+	}
+	want := map[string]bool{"watch_add": false, "watch_remove": false, "watch_list": false, "watch_clear": false}
+	for _, tool := range tools {
+		if _, relevant := want[tool.Name]; relevant {
+			want[tool.Name] = true
+		}
+	}
+	for name, found := range want {
+		if !found {
+			t.Errorf("tools/list has no %s tool", name)
+		}
+	}
+}
+
+func TestWatchToolDescriptionsWarnSideEffectsAndFrame0(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, tool := range m.tools {
+		switch tool.Name {
+		case "watch_add":
+			for _, want := range []string{"side effect", "frame 0"} {
+				if !strings.Contains(strings.ToLower(tool.Description), want) {
+					t.Errorf("watch_add description missing %q: %q", want, tool.Description)
+				}
+			}
+		case "watch_list":
+			if !strings.Contains(strings.ToLower(tool.Description), "frame 0") {
+				t.Errorf("watch_list description missing frame 0 warning: %q", tool.Description)
+			}
+		case "eval":
+			for _, want := range []string{"side effect", "frame 0"} {
+				if !strings.Contains(strings.ToLower(tool.Description), want) {
+					t.Errorf("eval description missing %q: %q", want, tool.Description)
+				}
+			}
+		}
+	}
+}
+
+func TestToolsCallWatchAddAndList(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_add","arguments":{"expression":"$i"}}`)})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("watch_add call failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("watch_add result = %T", resp.Result)
+	}
+	content, ok := res["content"].([]any)
+	if !ok || len(content) != 1 {
+		t.Fatalf("watch_add content = %v", res["content"])
+	}
+	text, ok := content[0].(map[string]any)["text"].(string)
+	if !ok || text != "watch 1 added: $i" {
+		t.Fatalf("watch_add text = %q; want watch 1 added: $i", text)
+	}
+
+	resp = m.handle(rpcReq{ID: json.RawMessage(`2`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_list","arguments":{}}`)})
+	res, _ = resp.Result.(map[string]any)
+	content, _ = res["content"].([]any)
+	text, _ = content[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "[1] $i") || !strings.Contains(text, "not paused") {
+		t.Fatalf("watch_list text = %q; want the watch and not paused note", text)
+	}
+
+	resp = m.handle(rpcReq{ID: json.RawMessage(`3`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_remove","arguments":{"id":1}}`)})
+	res, _ = resp.Result.(map[string]any)
+	content, _ = res["content"].([]any)
+	text, _ = content[0].(map[string]any)["text"].(string)
+	if text != "watch 1 removed" {
+		t.Fatalf("watch_remove text = %q; want watch 1 removed", text)
+	}
+
+	resp = m.handle(rpcReq{ID: json.RawMessage(`4`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_clear","arguments":{}}`)})
+	res, _ = resp.Result.(map[string]any)
+	content, _ = res["content"].([]any)
+	text, _ = content[0].(map[string]any)["text"].(string)
+	if text != "cleared 0 watch(es)" {
+		t.Fatalf("watch_clear text = %q; want cleared 0 watch(es)", text)
+	}
+}
+
+func TestStepToolsHaveLocals(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result = %T", resp.Result)
+	}
+	tools, ok := res["tools"].([]mcpTool)
+	if !ok {
+		t.Fatalf("tools/list tools = %T", res["tools"])
+	}
+	wantLocals := map[string]bool{"run": true, "step_into": true, "step_over": true, "step_out": true, "pause": false}
+	for _, tool := range tools {
+		want, relevant := wantLocals[tool.Name]
+		if !relevant {
+			continue
+		}
+		props, ok := tool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s schema has no properties", tool.Name)
+		}
+		locals, hasLocals := props["locals"]
+		if hasLocals != want {
+			t.Errorf("%s schema locals present = %v; want %v", tool.Name, hasLocals, want)
+			continue
+		}
+		if !want {
+			continue
+		}
+		prop, ok := locals.(map[string]any)
+		if !ok || prop["type"] != "boolean" {
+			t.Errorf("%s schema locals = %v; want a boolean property", tool.Name, locals)
+		}
 	}
 }

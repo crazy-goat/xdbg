@@ -126,10 +126,10 @@ func newRootCmd() *cobra.Command {
 	f.StringVar(&listenAddr, "listen-addr", "0.0.0.0", "address the DBGp listener binds to, as an IP literal")
 	f.StringVar(&localRoot, "local-root", getwdDefault(), "host project root (defaults to CWD)")
 	f.StringVar(&dockerRoot, "docker-root", "", "container project root (default empty: no path translation; relative paths use local-root)")
-	f.StringVar(&xdebugEnableCmd, "xdebug-enable-cmd", "", `shell command to enable Xdebug in the container, e.g. "docker compose exec -T php set-xdebug-on"`)
-	f.StringVar(&xdebugDisableCmd, "xdebug-disable-cmd", "", `shell command to disable Xdebug in the container`)
-	f.StringVar(&xdebugStatusCmd, "xdebug-status-cmd", "", `shell command to check Xdebug status in the container`)
-	f.StringVar(&containerExec, "container-exec", "docker compose exec -T php", "prefix for running commands in the container")
+	f.StringVar(&xdebugEnableCmd, "xdebug-enable-cmd", "", `command run inside the container (after --container-exec) to enable Xdebug, e.g. "xdebug-on"`)
+	f.StringVar(&xdebugDisableCmd, "xdebug-disable-cmd", "", `command run inside the container (after --container-exec) to disable Xdebug, e.g. "xdebug-off"`)
+	f.StringVar(&xdebugStatusCmd, "xdebug-status-cmd", "", `command run inside the container (after --container-exec) to print the Xdebug status, e.g. "xdebug-status"`)
+	f.StringVar(&containerExec, "container-exec", "docker compose exec -T php", "prefix for run_command and the --xdebug-*-cmd commands (they run in --local-root)")
 
 	return root
 }
