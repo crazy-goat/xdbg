@@ -72,6 +72,11 @@ func newMCP(s *session) *mcpServer {
 			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
+		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet.", obj(map[string]any{
+			"exception":     prop("string", "exception class name (subclasses match), * for all exceptions and PHP errors, or a PHP error type such as Warning, Notice, Deprecated or Fatal error"),
+			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
+		}, "exception")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
 		{"breakpoint_clear", "Clear ALL breakpoints (queued and applied). Safe with or without an active session.", obj(nil)},
@@ -242,6 +247,8 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "set_breakpoint":
 		b := bp{file: getStr(a, "file"), line: getInt(a, "line"), condition: getStr(a, "condition"), hitValue: getInt(a, "hit_value"), hitCond: getStr(a, "hit_condition")}
 		return s.SetBreakpoint(b)
+	case "set_exception_breakpoint":
+		return s.SetExceptionBreakpoint(getStr(a, "exception"), getInt(a, "hit_value"), getStr(a, "hit_condition"))
 	case "breakpoint_list":
 		return s.BreakpointList()
 	case "breakpoint_remove":
