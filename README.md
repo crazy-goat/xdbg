@@ -327,6 +327,36 @@ the engine). Safe to call with or without an active session. Use it to reset
 state between debugging scenarios. Returns the number of breakpoints cleared.
 An invalid engine id returns an error before xdbg clears the local queue.
 
+### `xdbg_watch_add(string expression)`
+Adds a watch expression and returns `watch <id> added: <expr>`. xdbg evaluates
+each watch with the DBGp `eval` command in the current frame after every
+`xdbg_run` or `xdbg_step_*` that stops with `status=break`. Watches persist
+across sessions until removed, and there can be at most 20. The expression is
+trimmed; an empty expression returns `expression required`, a NUL byte returns
+`expression must not contain NUL`, and a full list returns `too many watches (max 20)`.
+WARNING: expressions with side effects (`$i++`, method calls that change state)
+run on every step and change the debugged program. A watch runs in frame 0
+(the current frame) only; Xdebug `eval` ignores a depth argument, so a watch
+on a caller variable shows `null` after `xdbg_step_into`. An undefined
+variable also shows `null` with no error; to tell them apart use
+`isset($x) ? $x : '<undefined>'`. Only expressions are allowed: `echo`,
+`return` and statements return error 206. Warnings from the expression are
+silent.
+
+### `xdbg_watch_remove(int id)`
+Removes one watch expression by its id from `xdbg_watch_list` and returns
+`watch <id> removed`. An unknown id returns `no watch with id <id>`.
+
+### `xdbg_watch_list()`
+Lists watch expressions with their ids, one per line as `[<id>] <expr>`.
+When a session is paused (`state=break`), it evaluates the watches now in
+frame 0 only and returns the `watches:` block with values. Otherwise it adds
+`(not paused; values are shown after the next run/step)`. With no watches it
+returns `(no watches)`.
+
+### `xdbg_watch_clear()`
+Removes all watch expressions and returns `cleared <N> watch(es)`.
+
 ### `xdbg_request(string url, string? method, map<string,string>? headers, string? body, int? timeoutMs)`
 `url` is required; `method` defaults to `GET`; `headers` is an object of
 string→string; `body` is a raw string; `timeoutMs` defaults to 15000. Fires
@@ -407,6 +437,23 @@ locals:
   $local (uninitialized)
   $x (int) = 1
 ```
+When watches are registered, every `xdbg_run` and `xdbg_step_*` that stops
+with `status=break` adds a `watches:` block after the location and any
+`locals:` block. Each line is `  [<id>] <expr> = <value>`. A watch error
+shows in its line (for example `eval error 206: ...`) and does not stop the
+other watches or fail the step. A null or undefined result shows `null`; a
+result without a property shows `(no result)`; a long value is cut at 200
+bytes plus `…`. CR and LF in expressions and values show as literal `\r`
+and `\n` sequences, so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
+status other than `break`. With no watches, the output is identical to the
+output without this feature.
+```
+state=break reason=ok
+location=/home/me/app/src/Loop.php:14
+watches:
+  [1] $i = 3
+  [2] count($items) = 10
+```
 
 ### `xdbg_step_into(bool? locals)`
 Steps into the next line — if the next line is a function call, execution
@@ -414,12 +461,14 @@ pauses at the first line inside the called function. Returns the new state
 and location. Use it to follow execution into callees. When there's nothing
 to step into, behaves like `xdbg_step_over`. Set `locals` to `true` to also
 list the top-level local variables. See `xdbg_run` for the format and limits.
+Watches, if any, are evaluated and shown in a `watches:` block after a break.
 
 ### `xdbg_step_over(bool? locals)`
 Steps over the next line — if the line is a function call, the function runs
 to completion and execution pauses on the next line of the caller. Returns
 the new state and location. Use it to advance without descending into
 callees. Set `locals` to `true` to also list the top-level local variables.
+Watches, if any, are evaluated and shown in a `watches:` block after a break.
 Use it while stepping through short functions, and use `xdbg_context` when
 you need full detail. See `xdbg_run` for the format and limits.
 
@@ -427,8 +476,9 @@ you need full detail. See `xdbg_run` for the format and limits.
 Steps out of the current function — execution runs until the current
 function returns, then pauses at the caller. Returns the new state and
 location. Use it to escape a function you stepped into by mistake. Set
-`locals` to `true` to also list the top-level local variables. See `xdbg_run`
-for the format and limits.
+`locals` to `true` to also list the top-level local variables. Watches, if
+any, are evaluated and shown in a `watches:` block after a break. See
+`xdbg_run` for the format and limits.
 
 ### `xdbg_pause()`
 Breaks (pauses) execution immediately, as if a breakpoint were hit at the
@@ -467,6 +517,15 @@ Evaluates the expression in the current scope and returns the result. Use it
 to test hypotheses, call methods, inspect computed values, or probe framework
 state. The expression is base64-encoded and sent via the DBGp `eval` command.
 Returns an error if the expression throws.
+The expression runs in the current frame only (frame 0); Xdebug ignores a
+depth argument for `eval`. Side effects are real: `$counter++`, a method call
+that changes state, or a new variable assignment changes the debugged program.
+An undefined variable returns `null` with no error; use
+`isset($x) ? $x : '<undefined>'` to tell undefined from a real null. Only
+expressions are allowed: `echo`, `return` and statements return error 206,
+`$a; $b` evaluates only `$a`, and warnings from the expression are silent.
+Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full
+names are not usable.
 
 ### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData, int? context)`
 `name` is a variable name or a full name as xdbg prints it (e.g. `$foo` or

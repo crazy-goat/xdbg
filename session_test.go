@@ -2727,6 +2727,351 @@ func TestStepLocalsErrorDoesNotFailStep(t *testing.T) {
 	}
 }
 
+func TestWatchAddListRemove(t *testing.T) {
+	s := newSession("/l", "/d")
+	out, err := s.WatchAdd("$i")
+	if err != nil || out != "watch 1 added: $i" {
+		t.Fatalf("WatchAdd = %q, %v; want watch 1 added: $i", out, err)
+	}
+	out, err = s.WatchAdd("count($items)")
+	if err != nil || out != "watch 2 added: count($items)" {
+		t.Fatalf("WatchAdd = %q, %v; want watch 2 added: count($items)", out, err)
+	}
+	out, err = s.WatchList()
+	want := "[1] $i\n[2] count($items)\n(not paused; values are shown after the next run/step)"
+	if err != nil || out != want {
+		t.Fatalf("WatchList = %q, %v; want %q", out, err, want)
+	}
+	out, err = s.WatchRemove(1)
+	if err != nil || out != "watch 1 removed" {
+		t.Fatalf("WatchRemove(1) = %q, %v; want watch 1 removed", out, err)
+	}
+	out, err = s.WatchList()
+	want = "[2] count($items)\n(not paused; values are shown after the next run/step)"
+	if err != nil || out != want {
+		t.Fatalf("WatchList after remove = %q, %v; want %q", out, err, want)
+	}
+	if _, err := s.WatchRemove(99); err == nil || !strings.Contains(err.Error(), "no watch with id 99") {
+		t.Fatalf("WatchRemove(99) = %v; want no watch with id 99", err)
+	}
+	out, err = s.WatchClear()
+	if err != nil || out != "cleared 1 watch(es)" {
+		t.Fatalf("WatchClear = %q, %v; want cleared 1 watch(es)", out, err)
+	}
+	if out, err := s.WatchList(); err != nil || out != "(no watches)" {
+		t.Fatalf("WatchList after clear = %q, %v; want (no watches)", out, err)
+	}
+}
+
+func TestWatchAddRejectsEmpty(t *testing.T) {
+	s := newSession("/l", "/d")
+	for _, expr := range []string{"", "  "} {
+		if _, err := s.WatchAdd(expr); err == nil || err.Error() != "expression required" {
+			t.Fatalf("WatchAdd(%q) = %v; want expression required", expr, err)
+		}
+	}
+	if _, err := s.WatchAdd("$a\x00b"); err == nil || err.Error() != "expression must not contain NUL" {
+		t.Fatalf("WatchAdd with NUL = %v; want expression must not contain NUL", err)
+	}
+}
+
+func TestWatchAddLimit(t *testing.T) {
+	s := newSession("/l", "/d")
+	for i := 1; i <= maxWatches; i++ {
+		if _, err := s.WatchAdd(fmt.Sprintf("$v%d", i)); err != nil {
+			t.Fatalf("WatchAdd %d: %v", i, err)
+		}
+	}
+	if _, err := s.WatchAdd("$one_too_many"); err == nil || err.Error() != "too many watches (max 20)" {
+		t.Fatalf("21st WatchAdd = %v; want too many watches (max 20)", err)
+	}
+}
+
+func TestStepEvaluatesWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("count($items)"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok">` +
+				`<message filename="file:///d/a.php" lineno="5"/></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$i")):
+			return `<response command="eval" status="break"><property type="int">3</property></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("count($items)")):
+			return `<response command="eval" status="break"><property type="int">10</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	got := collectStepCommands(t, cmds, 3)
+	want := []string{
+		"step_over",
+		"eval -- " + base64.StdEncoding.EncodeToString([]byte("$i")),
+		"eval -- " + base64.StdEncoding.EncodeToString([]byte("count($items)")),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("engine commands = %q; want %q", got, want)
+	}
+	for _, line := range []string{"state=break reason=ok", "location=/l/a.php:5", "watches:", "  [1] $i = 3", "  [2] count($items) = 10"} {
+		if !strings.Contains(out, line) {
+			t.Errorf("step output = %q; missing %q", out, line)
+		}
+	}
+}
+
+func TestStepWithLocalsAndWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch {
+		case cmd == "step_over":
+			return `<response command="step_over" status="break" reason="ok">` +
+				`<message filename="file:///d/a.php" lineno="5"/></response>`
+		case cmd == "context_get -d 0 -c 0":
+			return `<response command="context_get" status="break"><property name="$x" fullname="$x" type="int">1</property></response>`
+		case strings.HasPrefix(cmd, "eval -- "):
+			return `<response command="eval" status="break"><property type="int">3</property></response>`
+		default:
+			return `<response command="feature_set" status="break"/>`
+		}
+	}, 5)
+
+	out, err := s.step("step_over", true)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 5)
+	localsAt := strings.Index(out, "locals:")
+	watchesAt := strings.Index(out, "watches:")
+	if localsAt < 0 || watchesAt < 0 || watchesAt < localsAt {
+		t.Fatalf("step output = %q; want the watches block after the locals block", out)
+	}
+	if !strings.Contains(out, "  [1] $i = 3") {
+		t.Fatalf("step output = %q; want the watch value", out)
+	}
+}
+
+func TestStepWatchErrorContinues(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("$b"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$a")):
+			return `<response command="eval"><error code="206"><message><![CDATA[Call to undefined function]]></message></error></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$b")):
+			return `<response command="eval" status="break"><property type="int">2</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v; want the step to succeed", err)
+	}
+	collectStepCommands(t, cmds, 3)
+	if !strings.Contains(out, "  [1] $a = eval error 206: Call to undefined function") ||
+		!strings.Contains(out, "  [2] $b = 2") {
+		t.Fatalf("step output = %q; want the error for [1] and the value for [2]", out)
+	}
+}
+
+func TestStepWatchMultiline(t *testing.T) {
+	s, eng := newActivePipe(t)
+	expr := "$a\n$b"
+	if _, err := s.WatchAdd(expr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WatchAdd("$s"); err != nil {
+		t.Fatal(err)
+	}
+	val := "line1\nline2\rline3"
+	b64Val := base64.StdEncoding.EncodeToString([]byte(val))
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte(expr)):
+			return `<response command="eval" status="break"><property type="int">2</property></response>`
+		case "eval -- " + base64.StdEncoding.EncodeToString([]byte("$s")):
+			return `<response command="eval" status="break"><property type="string" encoding="base64">` + b64Val + `</property></response>`
+		default:
+			t.Errorf("unexpected engine command %q", cmd)
+			return `<response status="break"/>`
+		}
+	}, 3)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 3)
+	idx := strings.Index(out, "watches:")
+	if idx < 0 {
+		t.Fatalf("step output = %q; want a watches block", out)
+	}
+	lines := strings.Split(out[idx:], "\n")
+	want := []string{
+		"watches:",
+		`  [1] $a\n$b = 2`,
+		`  [2] $s = line1\nline2\rline3`,
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("watches lines = %q; want %q", lines, want)
+	}
+}
+
+func TestStepWatchNull(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$nope"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		default:
+			return `<response command="eval" status="break"><property type="null"/></response>`
+		}
+	}, 2)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 2)
+	if !strings.Contains(out, "  [1] $nope = null") {
+		t.Fatalf("step output = %q; want the null watch line", out)
+	}
+}
+
+func TestStepStoppingSkipsWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	go eng.respondTo("step_over -i 1\x00", `<response command="step_over" status="stopping" reason="ok"/>`)
+
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	if strings.Contains(out, "watches:") {
+		t.Fatalf("step output = %q; want no watches block for status=stopping", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got an eval command after status=stopping")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestPauseSkipsWatches(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	go eng.respondTo("break -i 1\x00", `<response command="break" status="break" reason="ok"/>`)
+
+	out, err := s.step("break", false)
+	if err != nil {
+		t.Fatalf("pause error = %v", err)
+	}
+	if strings.Contains(out, "watches:") {
+		t.Fatalf("pause output = %q; want no watches block", out)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := eng.conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("engine got an eval command after pause")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("engine read error = %v; want a read timeout", err)
+	}
+}
+
+func TestWatchesPersistAcrossSessions(t *testing.T) {
+	s, _ := newActivePipe(t)
+	if _, err := s.WatchAdd("$i"); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.dropLocked()
+	s.mu.Unlock()
+	out, err := s.WatchList()
+	want := "[1] $i\n(not paused; values are shown after the next run/step)"
+	if err != nil || out != want {
+		t.Fatalf("WatchList after session drop = %q, %v; want %q", out, err, want)
+	}
+}
+
+func TestWatchListPausedEvaluates(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	if _, err := s.WatchAdd("$a"); err != nil {
+		t.Fatal(err)
+	}
+	cmds := answerSequence(eng, func(cmd string) string {
+		if cmd != "eval -- "+base64.StdEncoding.EncodeToString([]byte("$a")) {
+			t.Errorf("engine command = %q; want eval of $a", cmd)
+		}
+		return `<response command="eval" status="break"><property type="int">7</property></response>`
+	}, 1)
+	out, err := s.WatchList()
+	if err != nil {
+		t.Fatalf("WatchList() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 1)
+	if !strings.Contains(out, "watches:") || !strings.Contains(out, "  [1] $a = 7") {
+		t.Fatalf("WatchList = %q; want evaluated watch", out)
+	}
+}
+
+func TestWatchValueTruncated(t *testing.T) {
+	s, eng := newActivePipe(t)
+	if _, err := s.WatchAdd("$s"); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", maxWatchValueBytes+50)
+	b64 := base64.StdEncoding.EncodeToString([]byte(long))
+	cmds := answerSequence(eng, func(cmd string) string {
+		switch cmd {
+		case "step_over":
+			return `<response command="step_over" status="break" reason="ok"/>`
+		default:
+			return `<response command="eval" status="break"><property type="string" encoding="base64">` + b64 + `</property></response>`
+		}
+	}, 2)
+	out, err := s.step("step_over", false)
+	if err != nil {
+		t.Fatalf("step() error = %v", err)
+	}
+	collectStepCommands(t, cmds, 2)
+	want := "  [1] $s = " + strings.Repeat("x", maxWatchValueBytes) + "…"
+	if !strings.Contains(out, want) {
+		t.Fatalf("step output = %q; want the watch value cut at %d bytes with an ellipsis", out, maxWatchValueBytes)
+	}
+}
+
 func TestTruncateLocalsKeepsUTF8(t *testing.T) {
 	long := strings.Repeat("é", maxLocalsValueBytes)
 	got := truncateLocals(long)
