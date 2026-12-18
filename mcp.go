@@ -95,14 +95,18 @@ func newMCP(s *session) *mcpServer {
 		{"step_out", "Step out.", obj(nil)},
 		{"pause", "Break/pause execution.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
-		{"context", "Variables in scope.", obj(map[string]any{"stackDepth": prop("integer", "stack frame, default 0")})},
+		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
+			"stackDepth": prop("integer", "stack frame, default 0"),
+			"context":    prop("integer", "0 = locals (default), 1 = superglobals ($_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_ENV, $_REQUEST, $argv, $argc), 2 = user-defined constants"),
+		})},
 		{"eval", "Evaluate a PHP expression in the current scope.", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
-		{"property_get", "Get one variable/property by name. Children are listed with their full names: pass a full name back to drill in. Large arrays are paged (100 per page).", obj(map[string]any{
+		{"property_get", "Get one variable/property by name. Children are listed with their full names: pass a full name back to drill in. Large arrays are paged (100 per page). Use context=1 for superglobals ($_SERVER[...]) and context=2 for constants.", obj(map[string]any{
 			"name":       prop("string", "variable name or fullname as xdbg prints it, e.g. $order->items[0][\"sku\"]. xdbg quotes it."),
 			"stackDepth": prop("integer", "stack frame, default 0 (0 = current function)"),
 			"page":       prop("integer", "page of children, default 0. Page size is 100."),
 			"depth":      prop("integer", "levels of children to show, default 1, max 5"),
 			"maxData":    prop("integer", "max bytes of a string value, default 4096, 0 = no limit"),
+			"context":    prop("integer", "0 = locals (default), 1 = superglobals, 2 = user-defined constants"),
 		}, "name")},
 		{"property_set", "Set a variable to a PHP literal value.", obj(map[string]any{"name": prop("string", "variable name"), "value": prop("string", "PHP value")}, "name", "value")},
 		{"detach", "Detach: let the script finish, drop the session.", obj(nil)},
@@ -260,7 +264,7 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "stack":
 		return s.Stack()
 	case "context":
-		return s.Context(getInt(a, "stackDepth"))
+		return s.Context(getInt(a, "stackDepth"), getInt(a, "context"))
 	case "eval":
 		return s.Eval(getStr(a, "expression"))
 	case "property_get":
@@ -285,7 +289,7 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		if maxData < 0 {
 			maxData = 0
 		}
-		return s.PropertyGet(getStr(a, "name"), getInt(a, "stackDepth"), page, depth, maxData)
+		return s.PropertyGet(getStr(a, "name"), getInt(a, "stackDepth"), page, depth, maxData, getInt(a, "context"))
 	case "property_set":
 		return s.PropertySet(getStr(a, "name"), getStr(a, "value"))
 	case "detach":

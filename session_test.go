@@ -1043,7 +1043,7 @@ func TestPropertyNamesRejectNUL(t *testing.T) {
 			var text string
 			var err error
 			if method == "get" {
-				text, err = s.PropertyGet("$x\x00stop", 0, 0, defaultMaxDepth, 4096)
+				text, err = s.PropertyGet("$x\x00stop", 0, 0, defaultMaxDepth, 4096, 0)
 			} else {
 				text, err = s.PropertySet("$x\x00stop", "99")
 			}
@@ -1101,7 +1101,7 @@ func TestPropertyGetQuotesName(t *testing.T) {
 			s, eng := newActivePipe(t)
 			go eng.respondTo("property_get -i 1 -d 2 -p 0 -m 4096 -n "+tc.arg+"\x00", `<response command="property_get"><property name="$x" fullname="$x" type="int">5</property></response>`)
 
-			text, err := s.PropertyGet(tc.name, 2, 0, defaultMaxDepth, 4096)
+			text, err := s.PropertyGet(tc.name, 2, 0, defaultMaxDepth, 4096, 0)
 			if err != nil || text != "$x (int) = 5" {
 				t.Fatalf("PropertyGet = %q, %v; want the property value", text, err)
 			}
@@ -1118,7 +1118,7 @@ func TestPropertyGetQuotesNameAndSendsPage(t *testing.T) {
 		return `<response command="feature_set" success="1"/>`
 	}, 3)
 
-	out, err := s.PropertyGet(`$weird["a b"]`, 1, 2, 1, 4096)
+	out, err := s.PropertyGet(`$weird["a b"]`, 1, 2, 1, 4096, 0)
 	if err != nil {
 		t.Fatalf("PropertyGet: %v", err)
 	}
@@ -1147,7 +1147,7 @@ func TestPropertyGetOutputCut(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respondTo("property_get -i 1 -d 0 -p 0 -m 4096 -n \"$big\"\x00", `<response command="property_get"><property name="$big" fullname="$big" type="string" encoding="base64">`+enc+`</property></response>`)
 
-	out, err := s.PropertyGet("$big", 0, 0, defaultMaxDepth, 4096)
+	out, err := s.PropertyGet("$big", 0, 0, defaultMaxDepth, 4096, 0)
 	if err != nil {
 		t.Fatalf("PropertyGet: %v", err)
 	}
@@ -1178,7 +1178,7 @@ func TestPropertyGetDepthRestoresMaxDepth(t *testing.T) {
 				return `<response command="feature_set" success="1"/>`
 			}, 3)
 
-			_, err := s.PropertyGet("$x", 0, 0, 5, 4096)
+			_, err := s.PropertyGet("$x", 0, 0, 5, 4096, 0)
 			if tc.want && (err == nil || !strings.Contains(err.Error(), "300")) {
 				t.Fatalf("PropertyGet error = %v; want an error with code 300", err)
 			}
@@ -1203,7 +1203,7 @@ func TestPropertyGetEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="property_get"><error code="300"><message>can not get property</message></error></response>`)
 
-	text, err := s.PropertyGet("$missing", 0, 0, defaultMaxDepth, 4096)
+	text, err := s.PropertyGet("$missing", 0, 0, defaultMaxDepth, 4096, 0)
 	if err == nil || err.Error() != "property_get error 300: can not get property" || text != "" {
 		t.Fatalf("PropertyGet = %q, %v; want the engine error, not (not found)", text, err)
 	}
@@ -1213,9 +1213,113 @@ func TestPropertyGetNoProperty(t *testing.T) {
 	s, eng := newActivePipe(t)
 	go eng.respond(`<response command="property_get"/>`)
 
-	text, err := s.PropertyGet("$missing", 0, 0, defaultMaxDepth, 4096)
+	text, err := s.PropertyGet("$missing", 0, 0, defaultMaxDepth, 4096, 0)
 	if err != nil || text != "(not found)" {
 		t.Fatalf("PropertyGet = %q, %v; want (not found) without an engine error", text, err)
+	}
+}
+
+func TestContextSendsContextID(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		context int
+		want    string
+	}{
+		{"locals", 0, "context_get -d 0"},
+		{"superglobals", 1, "context_get -d 0 -c 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, eng := newActivePipe(t)
+			commands := answerSequence(eng, func(string) string {
+				return `<response command="context_get"/>`
+			}, 1)
+
+			if _, err := s.Context(0, tc.context); err != nil {
+				t.Fatalf("Context: %v", err)
+			}
+			if got := <-commands; got != tc.want {
+				t.Fatalf("engine command = %q; want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestContextRejectsBadID(t *testing.T) {
+	const want = "context must be 0 (locals), 1 (superglobals) or 2 (constants)"
+	for _, id := range []int{5, -1} {
+		s := newSession("/l", "/d")
+		text, err := s.Context(0, id)
+		if err == nil || err.Error() != want || text != "" {
+			t.Fatalf("Context(0, %d) = %q, %v; want %q", id, text, err, want)
+		}
+	}
+}
+
+func TestPropertyGetRejectsBadID(t *testing.T) {
+	const want = "context must be 0 (locals), 1 (superglobals) or 2 (constants)"
+	for _, id := range []int{5, -1} {
+		s := newSession("/l", "/d")
+		text, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth, 4096, id)
+		if err == nil || err.Error() != want || text != "" {
+			t.Fatalf("PropertyGet(..., %d) = %q, %v; want %q", id, text, err, want)
+		}
+	}
+}
+
+func TestContextConstants(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("context_get -i 1 -d 0 -c 2\x00",
+		`<response command="context_get">`+
+			`<property name="MY_CONST" fullname="MY_CONST" type="string" size="5" facet="constant" encoding="base64"><![CDATA[aGVsbG8=]]></property>`+
+			`<property name="MY_DEF" fullname="MY_DEF" type="int" facet="constant"><![CDATA[42]]></property>`+
+			`</response>`)
+
+	out, err := s.Context(0, 2)
+	if err != nil {
+		t.Fatalf("Context: %v", err)
+	}
+	for _, want := range []string{"MY_CONST (string) = hello", "MY_DEF (int) = 42"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("Context output = %q; want it to contain %q", out, want)
+		}
+	}
+}
+
+func TestContextConstantsEmpty(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respondTo("context_get -i 1 -d 0 -c 2\x00", `<response command="context_get"/>`)
+
+	out, err := s.Context(0, 2)
+	if err != nil || out != "(no user constants)" {
+		t.Fatalf("Context(0, 2) = %q, %v; want (no user constants)", out, err)
+	}
+}
+
+func TestPropertyGetSendsContextID(t *testing.T) {
+	s, eng := newActivePipe(t)
+	commands := answerSequence(eng, func(cmd string) string {
+		if strings.HasPrefix(cmd, "property_get") {
+			return `<response command="property_get"><property name="MY_CONST" fullname="MY_CONST" type="string" facet="constant"><![CDATA[hello]]></property></response>`
+		}
+		return `<response command="feature_set" success="1"/>`
+	}, 3)
+
+	out, err := s.PropertyGet("MY_CONST", 0, 0, 1, 4096, 2)
+	if err != nil {
+		t.Fatalf("PropertyGet: %v", err)
+	}
+	if !strings.Contains(out, "MY_CONST (string, constant)") || !strings.Contains(out, "hello") {
+		t.Fatalf("PropertyGet = %q", out)
+	}
+	want := []string{
+		"feature_set -n max_depth -v 1",
+		`property_get -d 0 -c 2 -p 0 -m 4096 -n "MY_CONST"`,
+		"feature_set -n max_depth -v 3",
+	}
+	for i, w := range want {
+		if got := <-commands; got != w {
+			t.Fatalf("command %d = %q; want %q", i, got, w)
+		}
 	}
 }
 
@@ -2138,7 +2242,7 @@ func TestControlCommandsBypassPendingPropertyGet(t *testing.T) {
 			s, eng := newActivePipe(t)
 			procErr := make(chan error, 1)
 			go func() {
-				_, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth, 4096)
+				_, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth, 4096, 0)
 				procErr <- err
 			}()
 			if cmd, _ := eng.readCmd(); !strings.HasPrefix(cmd, "property_get ") {

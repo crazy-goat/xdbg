@@ -43,7 +43,7 @@ func TestContextFormatsVariables(t *testing.T) {
 		`<property name="$u" type="uninitialized"></property>` +
 		`</response>`)
 
-	out, err := s.Context(1)
+	out, err := s.Context(1, 0)
 	if command := <-response; command != "context_get -i 1 -d 1" {
 		t.Fatalf("engine got %q", command)
 	}
@@ -57,7 +57,7 @@ func TestContextEmpty(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	response := eng.answer(xmlProlog + `<response command="context_get" transaction_id="1"/>`)
 
-	out, err := s.Context(0)
+	out, err := s.Context(0, 0)
 	<-response
 	if err != nil || out != "(no variables)" {
 		t.Fatalf("Context() = %q, %v", out, err)
@@ -96,7 +96,7 @@ func TestPropertyGetValue(t *testing.T) {
 	response := eng.answer(xmlProlog + `<response command="property_get" transaction_id="1">` +
 		`<property name="$x" fullname="$x" type="int"><![CDATA[42]]></property></response>`)
 
-	out, err := s.PropertyGet("$x", 2, 0, defaultMaxDepth, 4096)
+	out, err := s.PropertyGet("$x", 2, 0, defaultMaxDepth, 4096, 0)
 	if command := <-response; command != `property_get -i 1 -d 2 -p 0 -m 4096 -n "$x"` {
 		t.Fatalf("engine got %q", command)
 	}
@@ -109,7 +109,7 @@ func TestPropertyGetNotFound(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	response := eng.answer(xmlProlog + `<response command="property_get" transaction_id="1"/>`)
 
-	out, err := s.PropertyGet("$nope", 0, 0, defaultMaxDepth, 4096)
+	out, err := s.PropertyGet("$nope", 0, 0, defaultMaxDepth, 4096, 0)
 	if command := <-response; command != `property_get -i 1 -d 0 -p 0 -m 4096 -n "$nope"` {
 		t.Fatalf("engine got %q", command)
 	}

@@ -401,12 +401,20 @@ function name, file (translated to a host path) and line. Returns the error `no 
 how you got to the current location. Safe to call any time, but only
 meaningful while paused.
 
-### `xdbg_context(int? stackDepth)`
-`stackDepth` defaults to 0 (the top frame). Returns the variables in scope
-at the given stack frame, with their full names, types, and a summarized value.
-Use it to inspect the local state at the current pause point. For nested
-values, the summary shows the type, the class name for objects, and the child
-count (e.g. `object Node {3 children}`) — use `xdbg_property_get` to drill in.
+### `xdbg_context(int? stackDepth, int? context)`
+`stackDepth` defaults to 0 (the top frame). `context` defaults to 0 and selects
+what to list: 0 = locals, 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`,
+`$_COOKIE`, `$_FILES`, `$_ENV`, `$_REQUEST`, `$argv`, `$argc`), 2 = user-defined
+constants. `$GLOBALS` is not in any context. Context 2 lists only user
+constants, not built-in constants such as `PHP_VERSION`; use `xdbg_eval` for
+those.
+Returns the variables in the given context and stack frame, with their full
+names, types, and a summarized value. Use it to inspect the local state at the
+current pause point. For nested values, the summary shows the type, the class
+name for objects, and the child count (e.g. `object Node {3 children}`) — use
+`xdbg_property_get` to drill in. An empty result is `(no variables)` for
+contexts 0 and 1, and `(no user constants)` for context 2. Any other context
+value returns an error without sending an engine command.
 
 ### `xdbg_eval(string expression)`
 `expression` is a PHP expression (e.g. `$foo->bar()` or `count($items)`).
@@ -415,12 +423,15 @@ to test hypotheses, call methods, inspect computed values, or probe framework
 state. The expression is base64-encoded and sent via the DBGp `eval` command.
 Returns an error if the expression throws.
 
-### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData)`
+### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData, int? context)`
 `name` is a variable name or a full name as xdbg prints it (e.g. `$foo` or
 `$order->items[0]["sku"]`); `stackDepth` defaults to 0. `page` defaults to
 0 and shows one page of 100 children. `depth` defaults to 1 and sets the
 number of child levels to show (0 to 5). `maxData` defaults to 4096 and sets
-the maximum bytes of a string value; 0 means no limit.
+the maximum bytes of a string value; 0 means no limit. `context` defaults to 0
+and has the same values as `xdbg_context`. Use `context=1` for superglobals
+(for example `$_SERVER["argv"]`) and `context=2` for user constants. `$GLOBALS`
+is not in any context.
 
 Returns one variable or property in the given stack frame. The header shows
 the name, type, class name for objects, child count, and page information.
