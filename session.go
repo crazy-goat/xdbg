@@ -59,8 +59,13 @@ type bp struct {
 	file      string // container path
 	line      int
 	condition string // PHP expression, raw (not base64); "" = none
+	kind      string // "" = line or conditional; "exception"; "call" or "return" for function breakpoints
+	exception string // exception class or PHP error name, for kind "exception"
+	function  string // function or method name, for kind "call" or "return"
+	class     string // class name for a method, optional, for kind "call" or "return"
 	hitValue  int    // 0 = no hit filter
 	hitCond   string // ">=", "==", "%"; set when hitValue > 0
+	temporary bool   // one-shot breakpoint (breakpoint_set -r 1)
 	id        string // assigned by the engine on apply
 	qid       string // stable local handle
 	err       string // why the last apply failed
@@ -68,6 +73,24 @@ type bp struct {
 
 // setArgs returns the breakpoint_set arguments (without -i) for b.
 func (b bp) setArgs() string {
+	if b.kind == "exception" {
+		parts := []string{"-t", "exception", "-x", quoteArg(b.exception)}
+		if b.hitValue > 0 {
+			parts = append(parts, "-h", strconv.Itoa(b.hitValue), "-o", b.hitCond)
+		}
+		return strings.Join(parts, " ")
+	}
+	if b.kind == "call" || b.kind == "return" {
+		parts := []string{"-t", b.kind}
+		if b.class != "" {
+			parts = append(parts, "-a", quoteArg(b.class))
+		}
+		parts = append(parts, "-m", quoteArg(b.function))
+		if b.hitValue > 0 {
+			parts = append(parts, "-h", strconv.Itoa(b.hitValue), "-o", b.hitCond)
+		}
+		return strings.Join(parts, " ")
+	}
 	parts := []string{"-t"}
 	if b.condition != "" {
 		parts = append(parts, "conditional")
@@ -78,6 +101,9 @@ func (b bp) setArgs() string {
 	if b.hitValue > 0 {
 		parts = append(parts, "-h", strconv.Itoa(b.hitValue), "-o", b.hitCond)
 	}
+	if b.temporary {
+		parts = append(parts, "-r", "1")
+	}
 	if b.condition != "" {
 		parts = append(parts, "--", base64.StdEncoding.EncodeToString([]byte(b.condition)))
 	}
@@ -86,9 +112,20 @@ func (b bp) setArgs() string {
 
 // describe renders the breakpoint location and filters with host paths.
 func (b bp) describe(toHost func(string) string) string {
-	s := fmt.Sprintf("%s:%d", toHost(b.file), b.line)
-	if b.condition != "" {
-		s += " if " + b.condition
+	var s string
+	switch b.kind {
+	case "exception":
+		s = "exception " + b.exception
+	case "call", "return":
+		s = b.kind + " " + b.function
+		if b.class != "" {
+			s = b.kind + " " + b.class + "::" + b.function
+		}
+	default:
+		s = fmt.Sprintf("%s:%d", toHost(b.file), b.line)
+		if b.condition != "" {
+			s += " if " + b.condition
+		}
 	}
 	if b.hitValue > 0 {
 		s += fmt.Sprintf(" hit%s%d", b.hitCond, b.hitValue)
@@ -127,6 +164,10 @@ type session struct {
 	state       string // "no session" | "started" | "break" | "stopping"
 	file        string // current location, host path
 	line        int
+	excClass    string // exception class or PHP error from the last break, "" otherwise
+	excCode     string // DBGp error code of the exception or PHP error, if any
+	excMsg      string // exception or PHP error message
+	shutdown    bool   // stopped on "Fatal error"; stack and context are unavailable
 	pending     []bp
 	nextQID     int           // never reset when breakpoints are removed or cleared
 	watches     []watch       // persists across sessions, like pending
@@ -494,6 +535,8 @@ func (s *session) adoptLocked(conn net.Conn) {
 	s.tx = 0
 	s.wmu.Unlock()
 	s.file, s.line = "", 0
+	s.excClass, s.excCode, s.excMsg = "", "", ""
+	s.shutdown = false
 	s.adoptErr = nil
 	// A stuck or half-connected engine must not hold s.mu forever: the deadline
 	// turns it into a read/write error, which failHandshakeLocked reports.
@@ -522,6 +565,8 @@ func (s *session) adoptLocked(conn net.Conn) {
 	s.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
 	s.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
 	s.rawLocked("feature_set", "-n max_data -v 4096")                            //nolint:errcheck // best-effort feature negotiation
+	s.rawLocked("feature_set", "-n breakpoint_details -v 1")                     //nolint:errcheck // best-effort, Xdebug >= 3.3
+	s.rawLocked("feature_set", "-n breakpoint_include_return_value -v 1")        //nolint:errcheck // best-effort, Xdebug >= 3.3
 	s.negotiateAsyncBreakLocked()
 	for i := range s.pending {
 		p := &s.pending[i]
@@ -529,7 +574,14 @@ func (s *session) adoptLocked(conn net.Conn) {
 		r, _, err := s.rawLocked("breakpoint_set", p.setArgs())
 		if err != nil {
 			p.err = err.Error()
-			log.Printf("breakpoint %s:%d rejected: %v", p.file, p.line, err)
+			switch p.kind {
+			case "exception":
+				log.Printf("breakpoint exception %s rejected: %v", p.exception, err)
+			case "call", "return":
+				log.Printf("breakpoint %s rejected: %v", p.describe(s.toHost), err)
+			default:
+				log.Printf("breakpoint %s:%d rejected: %v", p.file, p.line, err)
+			}
 			continue
 		}
 		p.id = r.ID
@@ -580,6 +632,8 @@ func (s *session) dropLocked() {
 	}
 	s.state = "no session"
 	s.clearLocationLocked()
+	s.excClass, s.excCode, s.excMsg = "", "", ""
+	s.shutdown = false
 }
 
 // failHandshakeLocked drops the connection after a failed DBGp handshake and
@@ -680,15 +734,7 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 		}
 		log.Printf("dropping DBGp packet while waiting for %s (tx %s): <%s transaction_id=%q>", name, want, r.XMLName.Local, r.TransactionID)
 	}
-	if r.Status != "" {
-		s.state = r.Status
-		if r.Status != "break" {
-			s.clearLocationLocked()
-		}
-	}
-	if r.Message != nil && r.Message.Filename != "" {
-		s.file, s.line = s.toHost(r.Message.Filename), r.Message.Lineno
-	}
+	s.applyRespLocked(&r)
 	return &r, xmlStr, r.err(name)
 }
 
@@ -800,11 +846,25 @@ func (s *session) finishRead(name, wantTx string, res readResult) (*xResp, strin
 func (s *session) applyResp(r *xResp) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.applyRespLocked(r)
+}
+
+// applyRespLocked records the state, location and exception details carried by
+// a response. Caller holds s.mu (or is adopt before the reader starts).
+func (s *session) applyRespLocked(r *xResp) {
 	if r.Status != "" {
 		s.state = r.Status
 		if r.Status != "break" {
 			s.clearLocationLocked()
 		}
+		if r.Message != nil {
+			s.excClass = r.Message.Exception
+			s.excCode = r.Message.Code
+			s.excMsg = strings.TrimSpace(r.Message.Text)
+		} else {
+			s.excClass, s.excCode, s.excMsg = "", "", ""
+		}
+		s.shutdown = s.excClass == "Fatal error"
 	}
 	if r.Message != nil && r.Message.Filename != "" {
 		s.file, s.line = s.toHost(r.Message.Filename), r.Message.Lineno
@@ -1031,22 +1091,33 @@ func (s *session) Status() string {
 	return fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.state, s.location(), len(s.pending))
 }
 
+// validateHit checks the hit_value and hit_condition pair shared by line and
+// exception breakpoints and returns the final hit_condition.
+func validateHit(hitValue int, hitCond string) (string, error) {
+	if hitValue < 0 {
+		return "", fmt.Errorf("hit_value must be >= 1")
+	}
+	if hitCond != "" && hitCond != ">=" && hitCond != "==" && hitCond != "%" {
+		return "", fmt.Errorf("hit_condition must be one of >=, ==, %%")
+	}
+	if hitCond != "" && hitValue == 0 {
+		return "", fmt.Errorf("hit_condition needs hit_value")
+	}
+	if hitValue > 0 && hitCond == "" {
+		hitCond = ">="
+	}
+	return hitCond, nil
+}
+
 func (s *session) SetBreakpoint(b bp) (string, error) {
 	if b.file == "" || b.line <= 0 {
 		return "", fmt.Errorf("file and line>0 required")
 	}
-	if b.hitValue < 0 {
-		return "", fmt.Errorf("hit_value must be >= 1")
+	hitCond, err := validateHit(b.hitValue, b.hitCond)
+	if err != nil {
+		return "", err
 	}
-	if b.hitCond != "" && b.hitCond != ">=" && b.hitCond != "==" && b.hitCond != "%" {
-		return "", fmt.Errorf("hit_condition must be one of >=, ==, %%")
-	}
-	if b.hitCond != "" && b.hitValue == 0 {
-		return "", fmt.Errorf("hit_condition needs hit_value")
-	}
-	if b.hitValue > 0 && b.hitCond == "" {
-		b.hitCond = ">="
-	}
+	b.hitCond = hitCond
 	const condNote = "\nnote: Xdebug does not validate conditions; if it never stops, test the expression with eval during a break"
 	note := ""
 	if b.condition != "" {
@@ -1077,6 +1148,101 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 	return fmt.Sprintf("breakpoint set id=%s %s%s", b.id, b.describe(identity), note), nil
 }
 
+// SetExceptionBreakpoint sets an exception breakpoint for name, which is an
+// exception class (subclasses match), "*", or a PHP error type such as
+// "Warning" or "Fatal error". Like SetBreakpoint, it applies live when the
+// session is active, otherwise it queues the breakpoint.
+func (s *session) SetExceptionBreakpoint(name string, hitValue int, hitCond string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("exception required")
+	}
+	if strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("exception must not contain NUL")
+	}
+	finalCond, err := validateHit(hitValue, hitCond)
+	if err != nil {
+		return "", err
+	}
+	b := bp{kind: "exception", exception: name, hitValue: hitValue, hitCond: finalCond}
+	s.mu.Lock()
+	s.nextQID++
+	b.qid = "q" + strconv.Itoa(s.nextQID)
+	live := s.conn != nil && (s.state == "started" || s.state == "break")
+	s.mu.Unlock()
+	if !live {
+		s.mu.Lock()
+		s.pending = append(s.pending, b)
+		s.mu.Unlock()
+		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)", name), nil
+	}
+	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	if err != nil {
+		return "", err
+	}
+	b.id = r.ID
+	s.mu.Lock()
+	s.pending = append(s.pending, b)
+	s.mu.Unlock()
+	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)", b.id, name), nil
+}
+
+// SetFunctionBreakpoint sets a breakpoint on a function or method call or
+// return. on is "call" (default for "") or "return". Like SetBreakpoint, it
+// applies live when the session is active, otherwise it queues the breakpoint.
+// When class is empty, "Class::method" in function is split at the last "::".
+func (s *session) SetFunctionBreakpoint(function, class, on string, hitValue int, hitCond string) (string, error) {
+	function = strings.TrimSpace(function)
+	class = strings.TrimSpace(class)
+	if function == "" {
+		return "", fmt.Errorf("function required")
+	}
+	if strings.ContainsRune(function, 0) || strings.ContainsRune(class, 0) {
+		return "", fmt.Errorf("function and class must not contain NUL")
+	}
+	switch on {
+	case "":
+		on = "call"
+	case "call", "return":
+	default:
+		return "", fmt.Errorf("on must be call or return")
+	}
+	finalCond, err := validateHit(hitValue, hitCond)
+	if err != nil {
+		return "", err
+	}
+	if class == "" {
+		if i := strings.LastIndex(function, "::"); i >= 0 {
+			class, function = strings.TrimSpace(function[:i]), strings.TrimSpace(function[i+2:])
+			if function == "" {
+				return "", fmt.Errorf("function required")
+			}
+		}
+	}
+	b := bp{kind: on, function: function, class: class, hitValue: hitValue, hitCond: finalCond}
+	s.mu.Lock()
+	s.nextQID++
+	b.qid = "q" + strconv.Itoa(s.nextQID)
+	live := s.conn != nil && (s.state == "started" || s.state == "break")
+	s.mu.Unlock()
+	identity := func(p string) string { return p }
+	if !live {
+		s.mu.Lock()
+		s.pending = append(s.pending, b)
+		s.mu.Unlock()
+		return fmt.Sprintf("function breakpoint queued %s (applied on next session)", b.describe(identity)), nil
+	}
+	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	if err != nil {
+		return "", err
+	}
+	b.id = r.ID
+	s.mu.Lock()
+	s.pending = append(s.pending, b)
+	s.mu.Unlock()
+	return fmt.Sprintf("function breakpoint set id=%s %s", b.id, b.describe(identity)), nil
+}
+
 func (s *session) BreakpointList() (string, error) {
 	s.mu.Lock()
 	hasConn := s.conn != nil
@@ -1089,21 +1255,7 @@ func (s *session) BreakpointList() (string, error) {
 		}
 		s.mu.Lock()
 		for _, e := range r.Breakpoints {
-			fmt.Fprintf(&b, "id=%s %s %s:%d", e.ID, e.State, s.toHost(e.Filename), e.Lineno)
-			if e.Expression != "" {
-				expr := strings.TrimSpace(e.Expression)
-				dec, err := base64.StdEncoding.DecodeString(expr)
-				if err != nil {
-					log.Printf("breakpoint %s: condition is not valid base64: %v", e.ID, err)
-					fmt.Fprintf(&b, " if (raw: %s)", expr)
-				} else {
-					fmt.Fprintf(&b, " if %s", dec)
-				}
-			}
-			if e.HitValue > 0 {
-				fmt.Fprintf(&b, " hit%s%d", e.HitCond, e.HitValue)
-			}
-			fmt.Fprintf(&b, " hits=%d\n", e.HitCount)
+			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", e.ID, e.State, describeEngineBkpt(e, s.toHost), e.HitCount)
 		}
 		s.mu.Unlock()
 	}
@@ -1343,11 +1495,8 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 		return "", err
 	}
 	s.mu.Lock()
-	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, s.location())
+	out := s.stepOutputLocked(r)
 	s.mu.Unlock()
-	if r.Status == "stopping" {
-		out += "\n(script finished)"
-	}
 	if withLocals && r.Status == "break" {
 		out += "\n" + s.stepLocalsLocked()
 	}
@@ -1364,11 +1513,136 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	return out, nil
 }
 
+// describeEngineBkpt renders one engine breakpoint without id, state and hit
+// count. It is used by breakpoint_list and by stepOutputLocked when exactly one
+// breakpoint fired.
+func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
+	var s string
+	switch e.Type {
+	case "exception":
+		s = "exception " + e.Exception
+	case "call", "return":
+		s = e.Type + " " + e.Function
+		if e.Class != "" {
+			s = e.Type + " " + e.Class + "::" + e.Function
+		}
+	default:
+		s = fmt.Sprintf("%s:%d", toHost(e.Filename), e.Lineno)
+		if e.Expression != "" {
+			expr := strings.TrimSpace(e.Expression)
+			if dec, err := base64.StdEncoding.DecodeString(expr); err == nil {
+				s += " if " + string(dec)
+			} else {
+				log.Printf("breakpoint %s: condition is not valid base64: %v", e.ID, err)
+				s += " if (raw: " + expr + ")"
+			}
+		}
+	}
+	if e.Type != "exception" && e.HitValue > 0 {
+		s += fmt.Sprintf(" hit%s%d", e.HitCond, e.HitValue)
+	}
+	return s
+}
+
+// stepOutputLocked renders the state, reason, location, exception details,
+// fired breakpoint, return value and script-finished marker of a step/run
+// response. The caller holds s.mu.
+func (s *session) stepOutputLocked(r *xResp) string {
+	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, s.location())
+	if s.excClass != "" {
+		out += "\nexception=" + s.excClass
+		if s.excCode != "" {
+			out += " (code " + s.excCode + ")"
+		}
+		if s.excMsg != "" {
+			out += ": " + truncateBytes(s.excMsg, 500)
+		}
+	}
+	if len(r.Breakpoints) == 1 {
+		out += "\nbreakpoint=id=" + r.Breakpoints[0].ID + " " + describeEngineBkpt(r.Breakpoints[0], s.toHost)
+	}
+	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
+		p := r.ReturnValue.Props[0]
+		out += "\nreturn_value=(" + p.Type + ") " + summarize(p)
+	}
+	if s.shutdown {
+		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
+	}
+	if r.Status == "stopping" {
+		out += "\n(script finished)"
+	}
+	return out
+}
+
+// RunToLine continues a paused session until line in file or another
+// breakpoint, using a temporary DBGp breakpoint that is always removed.
+func (s *session) RunToLine(file string, line int) (string, error) {
+	if file == "" || line <= 0 {
+		return "", fmt.Errorf("file and line>0 required")
+	}
+	// Hold the write lock across breakpoint_set, run and breakpoint_remove so
+	// no other command runs between them. Pause (break) bypasses seqMu and can
+	// still interrupt the pending run.
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	s.mu.Lock()
+	if s.conn == nil || (s.state != "started" && s.state != "break") {
+		state := s.state
+		s.mu.Unlock()
+		return "", fmt.Errorf("run_to_line needs a paused session (state=%s)", state)
+	}
+	cpath := s.toContainer(file)
+	s.mu.Unlock()
+	b := bp{file: cpath, line: line, temporary: true}
+	r, _, err := s.cmdLocked("breakpoint_set", b.setArgs(), 0)
+	if err != nil {
+		return "", err
+	}
+	id := r.ID
+	r, _, err = s.cmdLocked("run", "", 0)
+	// Remove the temporary breakpoint whenever the session is still paused,
+	// also when run returned an error: Xdebug leaves it disabled after a hit
+	// and still armed when another breakpoint stopped first.
+	if id != "" {
+		s.mu.Lock()
+		paused := s.conn != nil && (s.state == "break" || s.state == "started")
+		s.mu.Unlock()
+		if paused {
+			_, _, _ = s.cmdLocked("breakpoint_remove", "-d "+id, 0)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	out := s.stepOutputLocked(r)
+	state, curFile, curLine := s.state, s.file, s.line
+	s.mu.Unlock()
+	if r.Status == "stopping" {
+		out += fmt.Sprintf("\nnote: the script finished before line %d", line)
+	}
+	if state == "break" && (curFile != s.toHost(b.file) || curLine != line) {
+		out += fmt.Sprintf("\nnote: stopped at another breakpoint before line %d; the temporary breakpoint was removed", line)
+	}
+	return out, nil
+}
+
+// fatalContextErr is returned by Context and PropertyGet, and reported for
+// step locals, after a Fatal error break. Xdebug 3.5 crashes on context_get in
+// this state, so no command is sent.
+const fatalContextErr = "context not available: script is in shutdown after a fatal error (Xdebug 3.5 crashes on context_get here); use eval"
+
 // stepLocalsLocked lists frame-0 locals with max_depth 0 and always restores
 // the session default depth. The caller holds seqMu for writing. It does not
 // return an error: the step itself succeeded, so a locals failure becomes an
 // output line.
 func (s *session) stepLocalsLocked() string {
+	s.mu.Lock()
+	shutdown := s.shutdown
+	s.mu.Unlock()
+	if shutdown {
+		return "locals: (error: " + fatalContextErr + ")"
+	}
 	restore := func() {
 		_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
 	}
@@ -1434,6 +1708,9 @@ func (s *session) Stack() (string, error) {
 		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, st.Where, s.toHost(st.Filename), st.Lineno)
 	}
 	if b.Len() == 0 {
+		if s.shutdown {
+			return "(no stack: script is in shutdown after a fatal error)", nil
+		}
 		return "(no stack — not paused?)", nil
 	}
 	return b.String(), nil
@@ -1452,11 +1729,21 @@ func (s *session) Context(stackDepth, context int) (string, error) {
 	if err := validateContext(context); err != nil {
 		return "", err
 	}
+	// Hold the read lock across the shutdown check and context_get, so a
+	// concurrent step cannot reach a Fatal error break in between.
+	s.seqMu.RLock()
+	defer s.seqMu.RUnlock()
+	s.mu.Lock()
+	shutdown := s.shutdown
+	s.mu.Unlock()
+	if shutdown {
+		return "", errors.New(fatalContextErr)
+	}
 	args := "-d " + strconv.Itoa(stackDepth)
 	if context != 0 {
 		args += " -c " + strconv.Itoa(context)
 	}
-	r, _, err := s.cmd("context_get", args)
+	r, _, err := s.cmdLocked("context_get", args, 0)
 	if err != nil {
 		return "", err
 	}
@@ -1511,6 +1798,12 @@ func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, con
 	}
 	s.seqMu.Lock()
 	defer s.seqMu.Unlock()
+	s.mu.Lock()
+	shutdown := s.shutdown
+	s.mu.Unlock()
+	if shutdown {
+		return "", errors.New(fatalContextErr)
+	}
 	if depth != defaultMaxDepth {
 		if _, _, err := s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(depth), 0); err != nil {
 			return "", err
