@@ -619,6 +619,20 @@ func TestBreakpointListWithSessionMergesQueued(t *testing.T) {
 	}
 }
 
+func TestBreakpointListUndecodableCondition(t *testing.T) {
+	s, eng := newActivePipe(t)
+	go eng.respond(`<response command="breakpoint_list">` +
+		`<breakpoint id="1" state="enabled" filename="file:///d/a.php" lineno="3"><expression>not base64!</expression></breakpoint>` +
+		`<breakpoint id="2" state="enabled" filename="file:///d/b.php" lineno="4"><expression>JGkgPT0gNQ==</expression></breakpoint>` +
+		`</response>`)
+
+	text, err := s.BreakpointList()
+	want := "id=1 enabled /l/a.php:3 if (raw: not base64!) hits=0\nid=2 enabled /l/b.php:4 if $i == 5 hits=0\n"
+	if err != nil || text != want {
+		t.Fatalf("BreakpointList = %q, %v; want %q", text, err, want)
+	}
+}
+
 func TestBreakpointListWithSessionEmpty(t *testing.T) {
 	for _, pending := range [][]bp{nil, {{file: "/d/a.php", line: 3, id: "1"}}} {
 		s, eng := newActivePipe(t)

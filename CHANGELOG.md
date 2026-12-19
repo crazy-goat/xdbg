@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `breakpoint_list` no longer prints an undecodable condition as if it were the condition. When the engine returns an `<expression>` that is not valid base64, the raw text is shown as `if (raw: ...)` and the decode error is logged to stderr (#132)
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
