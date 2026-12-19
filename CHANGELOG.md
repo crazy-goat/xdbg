@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- A malformed, negative or out-of-range `size`, `page` or `pagesize` attribute in a DBGp `property` element no longer fails the whole `property_get` response with `parse <cmd> response`. Surrounding spaces are still accepted, and an invalid value is read as 0 (#134)
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
