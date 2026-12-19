@@ -296,15 +296,67 @@ returns `breakpoint set id=10001 /app/src/Service/Importer.php:6 if $i == 5`.
 Example: `{file:"src/Service/Importer.php", line:6, hit_value:3, hit_condition:"=="}`
 queues `breakpoint queued q1 /app/src/Service/Importer.php:6 hit==3 (applied on next session)`.
 
+### `xdbg_set_exception_breakpoint(string exception, int? hit_value, string? hit_condition)`
+`exception` is required. It is an exception class name without a leading
+backslash, `*` for all exceptions and PHP errors, or a PHP error type such as
+`Warning`, `Notice`, `Deprecated` or `Fatal error`. Subclasses match too: for
+example `RuntimeException` also stops on `MyEx extends RuntimeException`. Use
+`Fatal error` to stop only on uncaught exceptions. Caught and uncaught
+exceptions look the same and both stop at the throw point. There is no
+condition filter. `hit_value` and `hit_condition` work like in
+`xdbg_set_breakpoint`.
+The tool works live and queued like `xdbg_set_breakpoint`. An empty
+`exception` returns `exception required`. A live breakpoint returns
+`exception breakpoint set id=<id> <name> (subclasses match; caught and uncaught both stop at the throw point)`.
+A queued breakpoint returns `exception breakpoint queued "<name>" (applied on next session)`.
+An engine `<error>` reply, for example a parse error, returns an error and does
+not store the breakpoint. The name is quoted in DBGp, so `Fatal error` is sent
+as `-x "Fatal error"`. `*` also stops on PHP warnings, notices and the fatal
+error of an uncaught exception, so it can be noisy.
+Example: `{exception:"RuntimeException"}` or `{exception:"Fatal error"}`.
+
+### `xdbg_set_function_breakpoint(string function, string? class, string? on, int? hit_value, string? hit_condition)`
+Sets a breakpoint on a function or method call or return. Use it when you know
+the function or method name from a stack trace or a log, but not the file and
+line. `function` is required. It is a function or method name, for example
+`f` or `bar`. When `class` is empty, `Foo::bar` is split at the last `::`
+into class `Foo` and method `bar`. Use `class` for an instance or static
+method. `on` is `call` (default) or `return`. A `call` stop is inside the
+callee, so its arguments and `$this` are in the context. A `return` stop is
+at the end of the function; Xdebug shows the return value on a
+`return_value=(<type>) <value>` line only when the caller uses the result.
+When the caller discards the result, there is no `return_value=` line.
+`hit_value` and `hit_condition` work like in `xdbg_set_breakpoint`.
+There is no `condition` parameter: Xdebug ignores conditions on call and
+return breakpoints. Use `hit_value`, or a conditional line breakpoint inside
+the function. Function and method names are not validated: a typo gives a
+breakpoint that never stops. At a return stop, `location` is the caller line
+while stack frame 0 is the function. This is Xdebug behaviour.
+The tool works live and queued like `xdbg_set_breakpoint`. An empty `function`
+returns `function required`; an `on` other than `call` or `return`
+returns `on must be call or return`. A live breakpoint returns
+`function breakpoint set id=<id> <describe>`, for example
+`function breakpoint set id=10002 call Foo::bar`. A queued breakpoint returns
+`function breakpoint queued <describe> (applied on next session)`.
+An engine `<error>` reply returns an error and does not store the breakpoint.
+The class and function are quoted in DBGp, so namespaced classes work.
+Example: `{function:"bar", class:"Foo"}` or
+`{function:"App\\Service\\Importer::import", on:"return"}`.
+
 ### `xdbg_breakpoint_list()`
 Lists all breakpoints known to the engine, with their ids, state
 (`enabled`/`disabled`), host path, line, condition, hit filter, and hit count.
 Engine entries look like `id=10002 enabled src/Service/Importer.php:4 hit>=3 hits=4`
 or `id=10001 enabled src/Service/Importer.php:6 if $i == 5 hits=0`.
+Exception breakpoints look like `id=10003 enabled exception RuntimeException hits=0`.
+Function breakpoints look like `id=10002 enabled call Foo::bar hits=1` or
+`id=10004 enabled return f hits=0`.
 With an active session, it also lists queued breakpoints that have no engine id.
 When no session is active, it lists the local queue instead.
 Queued entries appear as `queued <handle> <file>:<line>`, followed by ` if <condition>`
 and ` hit<cond><value>` when set, for example `queued q1 /home/dev/app/src/Foo.php:10 hit==3`.
+A queued exception breakpoint appears as `queued q1 exception RuntimeException`, with ` hit<cond><value>` when set.
+A queued function breakpoint appears as `queued q1 call Foo::bar` or `queued q1 return f`.
 An empty list returns `(none)`.
 Use it to check breakpoints before a request. Safe to call any time.
 Rejected queued breakpoints appear as `rejected <handle> <file>:<line>: <error>` with or without an active session.
@@ -421,7 +473,22 @@ and the response notes `(script finished)`. The session stays open
 `xdbg_request` and `xdbg_run_command` fail with `debug session already active
 — call detach or stop first`. Call it repeatedly to step through breakpoints.
 Every step tool returns the location as `location=<host path>:<line>` (or `-`
-when there is no location). Set `locals` to `true` to also list the top-level
+when there is no location). When one breakpoint caused the stop, the reply adds
+`breakpoint=id=<id> <describe>` after the location, for example
+`breakpoint=id=10004 return f` or `breakpoint=id=10002 call Foo::bar`.
+At a return breakpoint stop, a `return_value=(<type>) <value>` line follows
+when Xdebug sends the return value (only when the caller uses the result), for
+example `return_value=(int) 3`. At a return stop, `location` is the caller
+line while stack frame 0 is the function. When the engine stops on an exception or PHP
+error, the reply adds `exception=<class>: <message>` after the location; a PHP
+error code adds ` (code <code>)` before the colon, for example
+`exception=Warning (code 2): Undefined array key "missing"`. Long messages are
+cut at 500 bytes plus `…`. A `Fatal error` break also adds
+`note: script is in shutdown; stack and context are not available, eval still works`.
+At that break, `xdbg_stack` returns `(no stack: script is in shutdown after a fatal error)`,
+and `xdbg_context` and `xdbg_property_get` return an error, and step locals shows
+a `locals: (error: ...)` line, without sending `context_get` or `property_get`
+(Xdebug 3.5 crashes there); `xdbg_eval` still works. Set `locals` to `true` to also list the top-level
 local variables of frame 0 in the same reply. The list has at most 30 lines,
 and each value is cut at 120 bytes. Arrays and objects show only their child
 count, for example `$big (array) = array {300 children}`. More variables add
@@ -436,6 +503,26 @@ location=/home/me/app/t.php:19
 locals:
   $local (uninitialized)
   $x (int) = 1
+```
+Example when stopped on an exception:
+```
+state=break reason=ok
+location=src/Service/Importer.php:11
+exception=MyEx: caught one
+```
+Example when stopped on a fatal error:
+```
+state=break reason=ok
+location=src/Service/Importer.php:14
+exception=Fatal error (code 1): Uncaught MyEx: uncaught boom in /app/t.php:14 ...
+note: script is in shutdown; stack and context are not available, eval still works
+```
+Example at a return breakpoint stop:
+```
+state=break reason=ok
+location=src/t.php:6
+breakpoint=id=10004 return f
+return_value=(int) 3
 ```
 When watches are registered, every `xdbg_run` and `xdbg_step_*` that stops
 with `status=break` adds a `watches:` block after the location and any
@@ -455,10 +542,28 @@ watches:
   [2] count($items) = 10
 ```
 
+### `xdbg_run_to_line(string file, int line)`
+Continues a paused session (`state=started` or `state=break`) until `line`
+of `file`, using a temporary breakpoint and `run`. `file` is a host path
+(absolute or project-relative), translated like `xdbg_set_breakpoint`. The
+temporary breakpoint is removed in every case, so it is never left behind and
+is not added to the queued breakpoints. Other breakpoints still stop first.
+The reply has the same `state` and `location` lines as `xdbg_run`. When
+another breakpoint stops before the line, it adds
+`note: stopped at another breakpoint before line <line>; the temporary breakpoint was removed`.
+When the script ends before the line, it adds
+`note: the script finished before line <line>`. Without a paused session it
+returns `run_to_line needs a paused session (state=<state>)`.
+```
+state=break reason=ok
+location=/home/me/app/src/Service/Importer.php:9
+```
+
 ### `xdbg_step_into(bool? locals)`
 Steps into the next line — if the next line is a function call, execution
 pauses at the first line inside the called function. Returns the new state
-and location. Use it to follow execution into callees. When there's nothing
+and location. When the stop is on an exception or PHP error, it also shows the
+`exception=` line. Use it to follow execution into callees. When there's nothing
 to step into, behaves like `xdbg_step_over`. Set `locals` to `true` to also
 list the top-level local variables. See `xdbg_run` for the format and limits.
 Watches, if any, are evaluated and shown in a `watches:` block after a break.
@@ -466,7 +571,8 @@ Watches, if any, are evaluated and shown in a `watches:` block after a break.
 ### `xdbg_step_over(bool? locals)`
 Steps over the next line — if the line is a function call, the function runs
 to completion and execution pauses on the next line of the caller. Returns
-the new state and location. Use it to advance without descending into
+the new state and location, and the `exception=` line when the stop is on an
+exception or PHP error. Use it to advance without descending into
 callees. Set `locals` to `true` to also list the top-level local variables.
 Watches, if any, are evaluated and shown in a `watches:` block after a break.
 Use it while stepping through short functions, and use `xdbg_context` when
@@ -475,7 +581,8 @@ you need full detail. See `xdbg_run` for the format and limits.
 ### `xdbg_step_out(bool? locals)`
 Steps out of the current function — execution runs until the current
 function returns, then pauses at the caller. Returns the new state and
-location. Use it to escape a function you stepped into by mistake. Set
+location, and the `exception=` line when the stop is on an exception or PHP
+error. Use it to escape a function you stepped into by mistake. Set
 `locals` to `true` to also list the top-level local variables. Watches, if
 any, are evaluated and shown in a `watches:` block after a break. See
 `xdbg_run` for the format and limits.
@@ -492,7 +599,7 @@ returns `engine does not support async break (supports_async=0)`.
 
 ### `xdbg_stack()`
 Returns the call stack at the current pause point, with each frame's depth,
-function name, file (translated to a host path) and line. Returns the error `no active session` when there is no session, and `(no stack — not paused?)` when the session is not at a break (for example right after `xdbg_request` returns at the script start). Use it to understand
+function name, file (translated to a host path) and line. Returns the error `no active session` when there is no session, `(no stack — not paused?)` when the session is not at a break (for example right after `xdbg_request` returns at the script start), and `(no stack: script is in shutdown after a fatal error)` after a `Fatal error` break. Use it to understand
 how you got to the current location. Safe to call any time, but only
 meaningful while paused.
 
@@ -510,6 +617,9 @@ name for objects, and the child count (e.g. `object Node {3 children}`) — use
 `xdbg_property_get` to drill in. An empty result is `(no variables)` for
 contexts 0 and 1, and `(no user constants)` for context 2. Any other context
 value returns an error without sending an engine command.
+After a `Fatal error` break, context is unavailable and the tool returns
+`context not available: script is in shutdown after a fatal error (Xdebug 3.5 crashes on context_get here); use eval`
+without sending a command. Use `xdbg_eval` instead.
 
 ### `xdbg_eval(string expression)`
 `expression` is a PHP expression (e.g. `$foo->bar()` or `count($items)`).
@@ -553,6 +663,7 @@ An engine error, including code 300 for a missing property, returns an error res
 Property names support spaces, quotes, backslashes, and non-ASCII characters, for example `$arr['a b']` or `$arr["k"]`.
 Pass the original name; xdbg quotes and escapes it for DBGp.
 A name with a NUL byte returns `name must not contain NUL` without an engine command.
+After a `Fatal error` break, the tool returns the same shutdown error as `xdbg_context` without sending a command.
 Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full names are not usable.
 
 ### `xdbg_property_set(string name, string value)`
