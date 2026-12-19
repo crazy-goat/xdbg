@@ -70,6 +70,9 @@ User says: *"The `/api/orders` endpoint returns 500 when I send a JSON payload. 
 Use `step_over {locals: true}` or `step_into {locals: true}` while stepping
 through short functions. The reply shows the location and a short locals list
 in one call. Use `context` for full detail, nested values, or superglobals.
+To continue to a line in the same or a later call, prefer `run_to_line` over
+setting a permanent breakpoint and calling `run`. It removes the temporary
+breakpoint afterwards.
 11. `detach` or `stop` → end session
 12. `container_disable` → turn Xdebug off (optional, restores performance)
 
@@ -81,6 +84,37 @@ If the first `run` after `request` returns `(script finished)` without a break:
 - **Wrong file path** — `set_breakpoint` uses host paths. Ensure it matches the project root. Try an absolute path if relative fails.
 - **Xdebug off** — `container_status` shows off. Enable it.
 - **Route doesn't reach this code** — the URL may hit a different controller or a cached response. Verify the route mapping.
+
+### A request returns 500 and you do not know where
+
+If you do not know the throw point, do not guess a line. Set an exception
+breakpoint and run the request:
+
+1. `set_exception_breakpoint {exception: "Fatal error"}` stops only on uncaught
+   exceptions. For a caught exception, use the class from the log, for example
+   `set_exception_breakpoint {exception: "InvalidArgumentException"}`, or
+   `{exception: "*"}` for all exceptions and PHP errors.
+2. `request` the URL again and call `run`. The reply shows the class, code
+   when present, and message on the `exception=` line.
+3. Use `stack` and `context` at the throw point. After a `Fatal error` break,
+   stack and context are not available; use `eval` instead.
+
+Subclasses match: `RuntimeException` also stops on `MyEx extends RuntimeException`.
+Caught and uncaught exceptions both stop at the throw point. PHP error types
+`Warning`, `Notice`, `Deprecated` and `Fatal error` are also valid.
+Exception breakpoints have no condition filter; `hit_value` and `hit_condition`
+work as in `set_breakpoint`.
+
+### You know the method from a stack trace but not the line
+
+Use `set_function_breakpoint` when you know the function or method name but not
+the file and line. For example, `set_function_breakpoint {function: "bar", class: "Foo"}`
+stops when `Foo->bar` is called; `{function: "App\\Service\\Importer::import"}`
+splits the class from the method. To see what a function returns, use
+`on: "return"`: the reply then shows `return_value=(<type>) <value>` when the
+caller uses the result, and `breakpoint=id=<id> return <name>`. Conditions are
+ignored on call and return breakpoints, so use `hit_value` instead. At a return
+stop, `location` is the caller line while stack frame 0 is the function.
 
 ### Handling secrets (JWT, cookies, API keys)
 
@@ -280,6 +314,7 @@ apart). Only expressions are allowed.
 | Variables show `object {3 children}` | Nested values are collapsed | Call `property_get {name: "$variable"}`. Each child line shows its full name. Pass that full name back to `property_get` to drill in. For large arrays, pass `page`. |
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |
 | Watch shows `null` after `step_into` | Watches run in frame 0 only; a caller variable is not in the callee frame | Expected: frame 0 only. Watch callee variables, or step out to see caller variables. |
+| `context` fails after a `Fatal error` break | The script is in shutdown; Xdebug crashes on `context_get` here, so xdbg guards it and returns an error | Use `eval` instead; stack and context are not available in shutdown. |
 | Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
 
@@ -296,11 +331,15 @@ apart). Only expressions are allowed.
 | *"What headers/params arrived?"* | `context {context: 1}` or `property_get {name: "$_SERVER[\"HTTP_AUTHORIZATION\"]", context: 1}` |
 | *"Step into this function"* | `step_into` (add `{locals: true}` to also list top-level locals) |
 | *"Let it run to the next breakpoint"* | `run` (add `{locals: true}` to also list top-level locals) |
+| *"Continue until line N"* | `run_to_line` (`{file, line}`; temporary breakpoint, removed afterwards) |
 | *"Run until this function returns"* | `step_out` |
 | *"Set $limit to 5 and go on"* | `property_set('$limit', '5')` → `run` |
 | *"It is stuck in a loop, stop there"* | `pause` (it cannot interrupt a running `run` yet, see #25) |
 | *"Remove that breakpoint"* | `breakpoint_list` → `breakpoint_remove('<id>')` |
 | *"Remove all breakpoints"* | `breakpoint_clear` |
+| *"A request returns 500 and I do not know where"* | `set_exception_breakpoint {exception: "Fatal error"}` (or the class from the log) → `request` → `run` → inspect `stack`/`context` or `eval` |
+| *"Debug this method, I have only the name"* | `set_function_breakpoint {function: "Foo::bar"}` → `request` → `run` |
+| *"What does this function return?"* | `set_function_breakpoint {function: "f", on: "return"}` → `request` → `run` (check `return_value=`) |
 | *"I'm done debugging"* | `detach` or `stop` → `container_disable` (optional) |
 | *"Why didn't it break?"* | Check `container_status`, `breakpoint_list`, verify file path and line number. Try `listen` + manual launch to test connectivity. |
 | *"The port is busy"* | Ask user to close PhpStorm/browser debugger, or run `lsof -i :9003` and kill the process. |

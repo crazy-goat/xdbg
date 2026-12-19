@@ -72,6 +72,18 @@ func newMCP(s *session) *mcpServer {
 			"hit_value":     map[string]any{"type": "integer", "minimum": 1, "description": "hit count to compare with (>= 1)"},
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
+		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet.", obj(map[string]any{
+			"exception":     prop("string", "exception class name (subclasses match), * for all exceptions and PHP errors, or a PHP error type such as Warning, Notice, Deprecated or Fatal error"),
+			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
+		}, "exception")},
+		{"set_function_breakpoint", "Set a breakpoint on a function or method call or return. Stops when the function is called (on: call, default) or returns (on: return). `function` is a function or method name, for example f or bar; Foo::bar is also accepted and is split into class Foo and method bar. Use `class` for an instance or static method. On a return stop, the return value is shown on a return_value= line only when the caller uses the result. Quirks: conditions are ignored on call and return breakpoints, so there is no condition parameter (use hit_value, or a conditional line breakpoint inside the function); function and method names are not validated, so a typo gives a breakpoint that never stops; at a return stop, location is the caller line while stack frame 0 is the function. Works live and queued like set_breakpoint. Reports DBGp errors.", obj(map[string]any{
+			"function":      prop("string", "function or method name, e.g. f or bar; Foo::bar is also accepted and is split into class Foo and method bar"),
+			"class":         prop("string", "class name for an instance or static method, e.g. Foo"),
+			"on":            map[string]any{"type": "string", "enum": []string{"call", "return"}, "description": "stop on call (default) or on return; on return the return value is shown when the caller uses it"},
+			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
+		}, "function")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
 		{"breakpoint_clear", "Clear ALL breakpoints (queued and applied). Safe with or without an active session.", obj(nil)},
@@ -99,6 +111,10 @@ func newMCP(s *session) *mcpServer {
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
 		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
+		{"run_to_line", "Continue a paused session (state started or break) until the given host file and line. Uses a temporary breakpoint and removes it afterwards, so no permanent breakpoint is left behind. Another breakpoint can stop execution first; the reply then shows that location and a note. Returns the state and location (file:line).", obj(map[string]any{
+			"file": prop("string", "host path, e.g. src/Foo/Bar.php"),
+			"line": prop("integer", "1-based line"),
+		}, "file", "line")},
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
@@ -238,6 +254,10 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "set_breakpoint":
 		b := bp{file: getStr(a, "file"), line: getInt(a, "line"), condition: getStr(a, "condition"), hitValue: getInt(a, "hit_value"), hitCond: getStr(a, "hit_condition")}
 		return s.SetBreakpoint(b)
+	case "set_exception_breakpoint":
+		return s.SetExceptionBreakpoint(getStr(a, "exception"), getInt(a, "hit_value"), getStr(a, "hit_condition"))
+	case "set_function_breakpoint":
+		return s.SetFunctionBreakpoint(getStr(a, "function"), getStr(a, "class"), getStr(a, "on"), getInt(a, "hit_value"), getStr(a, "hit_condition"))
 	case "breakpoint_list":
 		return s.BreakpointList()
 	case "breakpoint_remove":
@@ -270,6 +290,8 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		return s.RunCommand(getStr(a, "command"), time.Duration(t)*time.Millisecond)
 	case "run":
 		return s.step("run", getBool(a, "locals"))
+	case "run_to_line":
+		return s.RunToLine(getStr(a, "file"), getInt(a, "line"))
 	case "step_into":
 		return s.step("step_into", getBool(a, "locals"))
 	case "step_over":
