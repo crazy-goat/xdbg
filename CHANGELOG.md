@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The `set_breakpoint` schema now declares `"minimum": 1` for `hit_value`, so MCP clients that validate arguments locally reject `0` instead of it silently meaning "no hit filter" (#131)
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
@@ -35,7 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The port-conflict check compares the address the DBGp listener binds to with the address lsof reports for the holder, so a debugger listening on another address is no longer reported as holding the port (#46)
 
 ### Fixed
-- The `set_breakpoint` schema now declares `"minimum": 1` for `hit_value`, so MCP clients that validate arguments locally reject `0` instead of it silently meaning "no hit filter" (#131)
 - A base64-encoded string value keeps its leading and trailing whitespace after decoding, so a string such as `"  x  "` or one made only of spaces is no longer shown trimmed or empty in `context`, `eval` and `property_get` (#88)
 - The DBGp handshake only accepts an `<init>` packet as the first packet of a connection. Any other root element now fails the handshake with a `parse init` error and drops the connection, instead of starting the session (#103)
 - A relative or empty `--local-root` is resolved against the working directory and a relative `--docker-root` is rejected before the session starts, so a breakpoint can no longer be sent with a relative `file://` URI that Xdebug never matches (#78)
