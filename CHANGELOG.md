@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The `set_breakpoint` schema now declares `"minimum": 1` for `hit_value`, so MCP clients that validate arguments locally reject `0` instead of it silently meaning "no hit filter" (#131)
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

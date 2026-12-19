@@ -87,6 +87,13 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 				t.Errorf("set_breakpoint schema is missing %q", name)
 			}
 		}
+		hv, ok := props["hit_value"].(map[string]any)
+		if !ok {
+			t.Fatalf("hit_value schema = %T", props["hit_value"])
+		}
+		if hv["type"] != "integer" || hv["minimum"] != 1 {
+			t.Errorf("hit_value schema = %v; want type integer with minimum 1", hv)
+		}
 		hc, ok := props["hit_condition"].(map[string]any)
 		if !ok {
 			t.Fatalf("hit_condition schema = %T", props["hit_condition"])

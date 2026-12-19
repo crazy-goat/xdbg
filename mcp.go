@@ -69,7 +69,7 @@ func newMCP(s *session) *mcpServer {
 			"file":          prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line":          prop("integer", "1-based line"),
 			"condition":     prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
-			"hit_value":     prop("integer", "hit count to compare with (>= 1)"),
+			"hit_value":     map[string]any{"type": "integer", "minimum": 1, "description": "hit count to compare with (>= 1)"},
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
 		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet.", obj(map[string]any{
