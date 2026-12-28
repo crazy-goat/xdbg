@@ -1441,6 +1441,76 @@ func TestAdoptRejectedPendingBreakpoint(t *testing.T) {
 	}
 }
 
+func TestAdoptLengthLineTooLong(t *testing.T) {
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	ready := s.ready
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	go func() {
+		// No NUL: adopt must fail without waiting for the handshake deadline.
+		_, _ = eng.conn.Write([]byte(strings.Repeat("1", maxLengthLine+1)))
+	}()
+
+	s.adopt(conn)
+
+	if s.state != "no session" || s.conn != nil {
+		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	}
+	select {
+	case <-ready:
+	default:
+		t.Fatal("a failed handshake must wake the waiters")
+	}
+	if err := s.handshakeError(); err == nil || !strings.Contains(err.Error(), "read init") || !strings.Contains(err.Error(), "length line longer than 20 bytes") {
+		t.Fatalf("handshakeError = %v, want a read init error for a length line that is too long", err)
+	}
+	_ = eng.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := eng.conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("engine read = %v, want EOF after the debugger closes the connection", err)
+	}
+}
+
+func TestAdoptSessionStartedSanitizesFileuri(t *testing.T) {
+	logs := captureLog(t)
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	s.pending = []bp{{file: "/d/a.php", line: 3}}
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	go func() {
+		eng.send(xmlProlog + `<init fileuri="file:///d/index.php&#10;state=break"/>`)
+		eng.respond(
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			featureAsyncResponse,
+			`<response command="breakpoint_set" id="7"/>`,
+		)
+	}()
+
+	s.adopt(conn)
+
+	if s.state != "started" || s.conn == nil || s.handshakeError() != nil {
+		t.Fatalf("state = %q, conn nil = %v, handshake error = %v", s.state, s.conn == nil, s.handshakeError())
+	}
+	started := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "session started:") {
+			started++
+			if !strings.Contains(line, "session started: /l/index.phpstate=break") {
+				t.Errorf("session started line = %q; want the newline removed", line)
+			}
+		}
+		if strings.HasPrefix(line, "state=break") {
+			t.Errorf("forged log line %q", line)
+		}
+	}
+	if started != 1 {
+		t.Fatalf("log = %q; want one session started line", logs.String())
+	}
+}
+
 func TestAdoptNegativeLengthInit(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")

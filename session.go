@@ -28,6 +28,11 @@ import (
 
 const maxPacketLen = 64 << 20 // 64 MiB
 
+// maxLengthLine is the longest DBGp length prefix, in bytes, without the NUL.
+// A 64 MiB packet needs 8 digits; 20 leaves room for leading zeros and still
+// stops a client that never sends NUL.
+const maxLengthLine = 20
+
 // maxInitLen limits how much is read from a rejected connection. An <init>
 // packet of Xdebug is a few hundred bytes.
 const maxInitLen = 64 << 10
@@ -1215,7 +1220,7 @@ func (s *session) adoptLocked(conn net.Conn) {
 		return
 	}
 	s.state = "started"
-	log.Printf("session started: %s", s.toHost(ir.Fileuri))
+	log.Printf("session started: %s", cleanClientText(s.toHost(ir.Fileuri), 256))
 
 	s.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
 	s.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
@@ -1345,7 +1350,7 @@ func readPacketFrom(r *bufio.Reader) (string, error) { return readPacketMax(r, m
 
 // readPacketMax reads one DBGp packet with a payload of at most maxLen bytes.
 func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
-	lenStr, err := r.ReadString(0)
+	lenStr, err := readLengthLine(r)
 	if err != nil {
 		return "", err
 	}
@@ -1368,6 +1373,26 @@ func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
 		return "", fmt.Errorf("expected NUL after packet, got %q", b)
 	}
 	return string(buf), nil
+}
+
+// readLengthLine reads the DBGp length prefix up to its NUL. It fails after
+// maxLengthLine bytes without a NUL, so a client cannot grow the buffer
+// without bound.
+func readLengthLine(r *bufio.Reader) (string, error) {
+	buf := make([]byte, 0, maxLengthLine+1)
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		buf = append(buf, b)
+		if b == 0 {
+			return string(buf), nil
+		}
+		if len(buf) > maxLengthLine {
+			return "", fmt.Errorf("bad length: length line longer than %d bytes", maxLengthLine)
+		}
+	}
 }
 
 // rawLocked sends one command and reads its reply synchronously. It is used by
