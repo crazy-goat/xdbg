@@ -91,7 +91,7 @@ func TestReadPacketMissingLengthTerminator(t *testing.T) {
 func TestReadPacketLengthLineTooLong(t *testing.T) {
 	// 21 digits and no NUL: reading must fail without waiting for more bytes.
 	s := readerFor(strings.Repeat("1", maxLengthLine+1))
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err == nil || !strings.Contains(err.Error(), "length line longer than 20 bytes") || got != "" {
 		t.Fatalf("readPacket = %q, %v; want a length line error", got, err)
 	}

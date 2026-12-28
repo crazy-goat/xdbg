@@ -1452,8 +1452,8 @@ func TestAdoptLengthLineTooLong(t *testing.T) {
 
 	s.adopt(conn)
 
-	if s.state != "no session" || s.conn != nil {
-		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	if s.cur.state != "no session" || s.cur.live() {
+		t.Fatalf("state = %q, live = %v", s.cur.state, s.cur.live())
 	}
 	select {
 	case <-ready:
@@ -1473,7 +1473,9 @@ func TestAdoptSessionStartedSanitizesFileuri(t *testing.T) {
 	logs := captureLog(t)
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.pending = []bp{{file: "/d/a.php", line: 3}}
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
+		t.Fatal(err)
+	}
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	go func() {
 		eng.send(xmlProlog + `<init fileuri="file:///d/index.php&#10;state=break"/>`)
@@ -1490,8 +1492,8 @@ func TestAdoptSessionStartedSanitizesFileuri(t *testing.T) {
 
 	s.adopt(conn)
 
-	if s.state != "started" || s.conn == nil || s.handshakeError() != nil {
-		t.Fatalf("state = %q, conn nil = %v, handshake error = %v", s.state, s.conn == nil, s.handshakeError())
+	if s.cur.state != "started" || !s.cur.live() || s.handshakeError() != nil {
+		t.Fatalf("state = %q, live = %v, handshake error = %v", s.cur.state, s.cur.live(), s.handshakeError())
 	}
 	started := 0
 	for _, line := range strings.Split(logs.String(), "\n") {
