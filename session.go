@@ -168,6 +168,12 @@ type waiter struct {
 	ch      chan readResult
 	done    chan struct{}
 	skipped int // packets for no command, read while this one waited; guarded by rmu
+	// continuation marks run and step_*: the script runs until the reply.
+	continuation bool
+}
+
+func isContinuation(name string) bool {
+	return name == "run" || strings.HasPrefix(name, "step_")
 }
 
 type session struct {
@@ -175,7 +181,8 @@ type session struct {
 	conn        net.Conn
 	r           *bufio.Reader
 	tx          int
-	state       string // "no session" | "started" | "break" | "stopping"
+	state       string // "no session" | "started" | "break" | "stopping" | "unknown"
+	lostTx      int    // continuation command that failed without a reply; 0 if none
 	file        string // current location, host path
 	line        int
 	excClass    string // exception class or PHP error from the last break, "" otherwise
@@ -766,6 +773,7 @@ func (s *session) dropLocked() {
 		s.conn = nil
 	}
 	s.state = "no session"
+	s.lostTx = 0
 	s.clearLocationLocked()
 	s.excClass, s.excCode, s.excMsg = "", "", ""
 	s.shutdown = false
@@ -868,7 +876,6 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 			break
 		}
 		log.Printf("dropping DBGp packet while waiting for %s (tx %s): <%s transaction_id=%q>", name, want, r.XMLName.Local, r.TransactionID)
-		// A packet kind that must not count towards the limit skips this.
 		skipped++
 	}
 	s.applyRespLocked(&r)
@@ -923,7 +930,7 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 		return nil, "", fmt.Errorf("no active session")
 	}
 
-	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{})}
+	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{}), continuation: isContinuation(name)}
 	s.wmu.Lock()
 	s.rmu.Lock()
 	if s.readerConn != conn {
@@ -968,13 +975,12 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 	}
 	select {
 	case res := <-w.ch:
-		if errors.Is(res.err, errSkippedLimit) && (name == "run" || strings.HasPrefix(name, "step_")) {
-			// The script may still run, so the location before it is stale.
-			s.mu.Lock()
-			if s.conn == conn {
-				s.clearLocationLocked()
+		if errors.Is(res.err, errSkippedLimit) {
+			hint := ""
+			if w.continuation {
+				hint = "; the script may still be running: check status, call pause to interrupt it, or stop or detach to end the session"
 			}
-			s.mu.Unlock()
+			res.err = fmt.Errorf("%s: %w%s", name, res.err, hint)
 		}
 		return s.finishRead(name, strconv.Itoa(tx), res)
 	case <-timeoutCh:
@@ -1097,7 +1103,10 @@ func (s *session) readLoop(conn net.Conn, r *bufio.Reader) {
 			}
 		}
 		log.Printf("dropping DBGp packet while waiting: <%s transaction_id=%q>", resp.XMLName.Local, resp.TransactionID)
-		// A packet kind that must not count towards the limit skips this call.
+		if resp.XMLName.Local == "response" {
+			s.applyLostReply(conn, &resp)
+		}
+		// A delivered response does not reach this line; every dropped packet counts.
 		s.countSkipped(conn)
 	}
 }
@@ -1127,7 +1136,9 @@ func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
 
 // countSkipped counts one dropped packet against every pending command and
 // fails the commands that reached maxSkippedPackets. A later reply for a failed
-// command finds no waiter, so it is dropped too.
+// command finds no waiter, so it is dropped too. For a continuation command the
+// state becomes "unknown" here, in the reader, so that it is set before the
+// reader can see the late reply.
 func (s *session) countSkipped(conn net.Conn) {
 	s.rmu.Lock()
 	if s.readerConn != conn {
@@ -1144,8 +1155,28 @@ func (s *session) countSkipped(conn net.Conn) {
 	}
 	s.rmu.Unlock()
 	for tx, w := range stuck {
+		if w.continuation {
+			s.mu.Lock()
+			if s.conn == conn {
+				s.state, s.lostTx = "unknown", tx
+				s.clearLocationLocked()
+			}
+			s.mu.Unlock()
+		}
 		deliver(w, readResult{err: fmt.Errorf("no response with transaction_id %d %w", tx, errSkippedLimit)})
 	}
+}
+
+// applyLostReply records the state of the late reply to a continuation command
+// that already failed. No command receives the reply.
+func (s *session) applyLostReply(conn net.Conn, r *xResp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn != conn || s.lostTx == 0 || r.TransactionID != strconv.Itoa(s.lostTx) {
+		return
+	}
+	s.lostTx = 0
+	s.applyRespLocked(r)
 }
 
 // failWaiters fails every registered waiter with err and clears the table.
@@ -1818,6 +1849,9 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 		if paused {
 			_, _, _ = s.cmdOnLocked(conn, "breakpoint_remove", "-d "+id, 0)
 		}
+	}
+	if errors.Is(err, errSkippedLimit) && id != "" {
+		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, id)
 	}
 	if err != nil {
 		return "", err

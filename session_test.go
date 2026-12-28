@@ -3899,24 +3899,27 @@ func TestSkippedPacketLimitIsPerCommand(t *testing.T) {
 	_, otherTx := eng.readCmd()
 	eng.flood(maxSkippedPackets - 600)
 
-	want := fmt.Sprintf("no response with transaction_id %s after %d other packets", stuckTx, maxSkippedPackets)
+	want := fmt.Sprintf("run: no response with transaction_id %s after %d other packets; "+
+		"the script may still be running: check status, call pause to interrupt it, or stop or detach to end the session",
+		stuckTx, maxSkippedPackets)
 	select {
 	case err := <-stuck:
 		if err == nil || err.Error() != want {
 			t.Fatalf("stuck command = %v; want %q", err, want)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the stuck command did not fail at the skipped-packet limit")
 	}
 
-	// The late reply of the failed command is skipped, not given to other.
+	// The late reply of the failed command only updates the state; other does
+	// not get it.
 	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, stuckTx))
 	eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, otherTx))
 	if err := <-other; err != nil {
 		t.Fatalf("other command = %v; want its reply", err)
 	}
-	if s.state != "started" {
-		t.Fatalf("state = %q; a late reply must not be applied", s.state)
+	if got := s.Status(); !strings.HasPrefix(got, "state=stopping\n") {
+		t.Fatalf("status = %q; want the state of the late run reply", got)
 	}
 }
 
@@ -3931,35 +3934,82 @@ func TestSkippedPacketLimitAllowsOneLess(t *testing.T) {
 	}
 }
 
-func TestStepGivingUpKeepsSessionConsistent(t *testing.T) {
+func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.state = "break"
 	s.file, s.line = "/l/a.php", 3
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.step("run", false)
+		_, err := s.step("step_over", false)
 		done <- err
 	}()
-	_, runTx := eng.readCmd()
+	_, stepTx := eng.readCmd()
 	eng.flood(maxSkippedPackets)
-	if err := <-done; err == nil {
-		t.Fatal("run = nil error; want the skipped-packet limit error")
+	if err := <-done; err == nil || !strings.HasPrefix(err.Error(), "step_over: no response") {
+		t.Fatalf("step_over = %v; want the skipped-packet limit error", err)
 	}
-	if got := s.Status(); got != "state=break\nlocation=-\nbreakpoints=0" {
-		t.Fatalf("status = %q; the location before run is stale", got)
+	if got := s.Status(); got != "state=unknown\nlocation=-\nbreakpoints=0" {
+		t.Fatalf("status = %q; want an unknown state", got)
+	}
+	// The script may run, so nothing is sent to the engine here.
+	if _, err := s.RunToLine("/l/a.php", 9); err == nil || !strings.Contains(err.Error(), "state=unknown") {
+		t.Fatalf("run_to_line = %v; want it rejected", err)
+	}
+	if out, err := s.SetBreakpoint(bp{file: "/l/a.php", line: 9}); err != nil || !strings.Contains(out, "queued") {
+		t.Fatalf("set_breakpoint = %q, %v; want a queued breakpoint", out, err)
 	}
 
-	// seqMu is free again, and the late run reply reaches no one.
+	// The late reply restores the state; the next command gets its own reply.
 	next := cmdAsync(s, "stack_get")
 	_, tx := eng.readCmd()
-	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, runTx))
+	eng.send(xmlProlog + withTx(`<response command="step_over" status="break"><message filename="file:///d/a.php" lineno="4"/></response>`, stepTx))
 	eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, tx))
 	if err := <-next; err != nil {
 		t.Fatalf("next command = %v; the session must stay usable", err)
+	}
+	if got := s.Status(); got != "state=break\nlocation=/l/a.php:4\nbreakpoints=1" {
+		t.Fatalf("status = %q; want the state of the late reply", got)
 	}
 	if !s.seqMu.TryLock() {
 		t.Fatal("seqMu is still held")
 	}
 	s.seqMu.Unlock()
+}
+
+func TestSkippedPacketLimitOfInspectionKeepsState(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	done := cmdAsync(s, "stack_get")
+	_, tx := eng.readCmd()
+	eng.flood(maxSkippedPackets)
+	want := fmt.Sprintf("stack_get: no response with transaction_id %s after %d other packets", tx, maxSkippedPackets)
+	if err := <-done; err == nil || err.Error() != want {
+		t.Fatalf("stack_get = %v; want %q", err, want)
+	}
+	if got := s.Status(); !strings.HasPrefix(got, "state=break\n") {
+		t.Fatalf("status = %q; only run and step_* make the state unknown", got)
+	}
+}
+
+func TestRunToLineAtSkippedLimitSendsNoRemoval(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.RunToLine("/l/a.php", 9)
+		done <- err
+	}()
+	_, tx := eng.readCmd()
+	eng.send(xmlProlog + withTx(`<response command="breakpoint_set" id="7"/>`, tx))
+	eng.readCmd()
+	eng.flood(maxSkippedPackets)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "temporary breakpoint 7 may still be set") {
+			t.Fatalf("run_to_line = %v; want the limit error with the breakpoint id", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run_to_line blocked on a command to a running script")
+	}
 }
