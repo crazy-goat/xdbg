@@ -465,21 +465,25 @@ func TestDoRequest_ClientErrorFailsFast(t *testing.T) {
 
 func TestDoAndWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newRequestTestSession(t)
+	s.dbgAddr = "127.0.0.1:0"
 	if _, err := s.SetBreakpoint(bp{file: "/index.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	// The engine connects at once but finishes the handshake after the accept
 	// timeout. The caller must keep waiting instead of reporting no connection.
-	go slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
+	requireConnected := slowEngine(t, s, handshakeDelay, 1)
+	// The response stays open: its end would shorten the window.
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
 	}))
 	defer server.Close()
+	defer close(release)
 
-	text, err := s.DoRequest(server.URL, "GET", nil, "", 300*time.Millisecond)
+	text, err := s.DoRequest(server.URL, "GET", nil, "", engineWindow)
+	requireConnected()
 	if err != nil {
-		assertNoOrphan(t, s, err)
-		return
+		t.Fatalf("DoRequest = %v; want it to wait for the handshake", err)
 	}
 	if !strings.Contains(text, "paused") || !strings.Contains(s.Status(), "state=started") {
 		t.Fatalf("DoRequest = %q, status %q; want an adopted paused session", text, s.Status())
@@ -492,22 +496,23 @@ func TestDoAndWaitStuckEngine(t *testing.T) {
 	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
 
 	s := newRequestTestSession(t)
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
-	go stuckEngine(t, s.dbgAddr, hold)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
+	s.dbgAddr = "127.0.0.1:0"
+	requireConnected := stuckEngine(t, s)
+	// The response stays open: its end would shorten the window.
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
 	}))
 	defer server.Close()
+	defer close(release)
 
 	start := time.Now()
-	_, err := s.DoRequest(server.URL, "GET", nil, "", 300*time.Millisecond)
+	_, err := s.DoRequest(server.URL, "GET", nil, "", engineWindow)
 	elapsed := time.Since(start)
 
-	if err == nil {
-		t.Fatal("DoRequest = nil error, want a handshake timeout")
-	}
-	if elapsed > 300*time.Millisecond+handshakeTimeout+2*time.Second {
+	requireConnected()
+	assertHandshakeTimeout(t, err)
+	if elapsed > engineWindow+handshakeTimeout+2*time.Second {
 		t.Fatalf("DoRequest took %s; a stuck engine must not block forever", elapsed)
 	}
 	assertNoOrphan(t, s, err)

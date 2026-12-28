@@ -9,8 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - `request` and `request_from_files` now reject header names that differ only in case, such as `X-A` and `x-a`, and send no request (#83)
 - `request` now rejects a header value that is not a string, instead of dropping the header (#83)
+- The `run_command` output is now limited to its last 64 KiB, also when the command succeeds. Earlier output is dropped and the reply says so (#94)
 
 ### Fixed
+- `run_command` now cancels the command when the Xdebug connection times out or the DBGp handshake fails, and returns the output so far with the error. It kills only the local process that it started; its child processes and the process inside the container can still be running, and the error says so. A command with an established session, such as one paused at a breakpoint, stays alive (#94)
+- A child that keeps the output pipe open no longer blocks the `run_command` reply: xdbg stops reading 1 s after the command exits or is killed (#94)
+- `run_command` now reports the exit status and output of a command that fails just before Xdebug connects, without an extra 5 s wait (#94)
 - Errors for an invalid headers file no longer show file text, which can hold a secret (#83)
 - Binding a free fixed DBGp port no longer runs `lsof`, which took about 0.4-0.8 s on macOS for every `listen`, `request` and `run_command`. xdbg now first tries to listen on each conflicting address, and runs `lsof` only when that finds the port taken (#108)
 - A stalled `lsof` can no longer block the DBGp port check: each `lsof` run stops at the end of the port wait, but always gets at least 2 s and never more than 5 s. When `lsof` is stopped, the port is reported as busy without a holder name (#108)
