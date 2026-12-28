@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -338,9 +339,10 @@ func TestDropOrphanCancelsLateAccept(t *testing.T) {
 	}
 }
 
-// TestDropOrphanKeepsNewerAttempt covers a second tool call that opened its own
-// attempt before the first one gave up.
-func TestDropOrphanKeepsNewerAttempt(t *testing.T) {
+// assertNewerAttemptKept runs giveUp for an old attempt after a second tool
+// call opened its own one, and checks that the second call is not touched.
+func assertNewerAttemptKept(t *testing.T, giveUp func(s *session, first *acceptAttempt, ready <-chan struct{})) {
+	t.Helper()
 	s := newHTTPSession()
 	first := &acceptAttempt{}
 	ready := s.ready
@@ -356,7 +358,7 @@ func TestDropOrphanKeepsNewerAttempt(t *testing.T) {
 	s.acceptedConn = accepted
 	s.mu.Unlock()
 
-	s.dropOrphan(first, ready)
+	giveUp(s, first, ready)
 
 	s.mu.Lock()
 	cancelled, kept := second.cancelled, s.acceptedConn == accepted
@@ -379,4 +381,22 @@ func TestDropOrphanKeepsNewerAttempt(t *testing.T) {
 	if err := s.handshakeError(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestDropOrphanKeepsNewerAttempt covers a second tool call that opened its own
+// attempt before the first one gave up.
+func TestDropOrphanKeepsNewerAttempt(t *testing.T) {
+	assertNewerAttemptKept(t, func(s *session, first *acceptAttempt, ready <-chan struct{}) {
+		s.dropOrphan(first, ready)
+	})
+}
+
+// TestRequestErrorKeepsNewerAttempt is the same case for a late HTTP client error.
+func TestRequestErrorKeepsNewerAttempt(t *testing.T) {
+	assertNewerAttemptKept(t, func(s *session, first *acceptAttempt, ready <-chan struct{}) {
+		err := s.requestErrorUnlessReady(first, ready, nil, io.EOF)
+		if !errors.Is(err, io.EOF) {
+			t.Errorf("requestErrorUnlessReady = %v; want the client error", err)
+		}
+	})
 }

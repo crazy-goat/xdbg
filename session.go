@@ -145,6 +145,7 @@ func (b bp) describe(toHost func(string) string) string {
 // adopted after its caller has already returned an error or started a new
 // request. Guarded by session.mu.
 type acceptAttempt struct {
+	ln        net.Listener // the listener of this attempt
 	cancelled bool
 	reported  bool
 }
@@ -256,7 +257,7 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 	if err != nil {
 		return nil, nil, err
 	}
-	attempt := &acceptAttempt{}
+	attempt := &acceptAttempt{ln: ln}
 	s.mu.Lock()
 	s.ln = ln
 	s.acceptAttempt = attempt
@@ -477,13 +478,14 @@ func (s *session) closeLn() {
 	s.mu.Unlock()
 }
 
-// cancelPendingAccept closes the listener and any accepted connection when a
-// client error wins before Accept has been reported. The attempt flag also
-// covers the gap between Accept returning and acceptConnection acquiring mu.
-// cancelPendingAccept returns true when a connection was already reported or
-// the session became ready. In that case the caller must preserve the handshake
-// result instead of replacing it with the client error.
-func (s *session) cancelPendingAccept(ready <-chan struct{}) bool {
+// cancelPendingAccept closes the listener and any accepted connection of the
+// caller's attempt when a client error wins before Accept has been reported. The
+// attempt flag also covers the gap between Accept returning and acceptConnection
+// acquiring mu. Tool calls run concurrently, so it leaves the session state of a
+// newer attempt alone. cancelPendingAccept returns true when a connection was
+// already reported or the session became ready. In that case the caller must
+// preserve the handshake result instead of replacing it with the client error.
+func (s *session) cancelPendingAccept(attempt *acceptAttempt, ready <-chan struct{}) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
@@ -491,19 +493,19 @@ func (s *session) cancelPendingAccept(ready <-chan struct{}) bool {
 		return true
 	default:
 	}
-	if s.acceptAttempt != nil && s.acceptAttempt.reported {
+	if attempt.reported {
 		return true
 	}
-	if s.acceptAttempt != nil {
-		s.acceptAttempt.cancelled = true
+	attempt.cancelled = true
+	if attempt.ln != nil {
+		attempt.ln.Close() //nolint:errcheck // best-effort cancellation cleanup
+		if s.ln == attempt.ln {
+			s.ln = nil
+		}
 	}
-	if s.acceptedConn != nil {
+	if s.acceptAttempt == attempt && s.acceptedConn != nil {
 		s.acceptedConn.Close() //nolint:errcheck // best-effort cancellation cleanup
 		s.acceptedConn = nil
-	}
-	if s.ln != nil {
-		s.ln.Close() //nolint:errcheck // best-effort cancellation cleanup
-		s.ln = nil
 	}
 	return false
 }

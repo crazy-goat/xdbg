@@ -100,7 +100,7 @@ func (s *session) requestErrorUnlessReady(attempt *acceptAttempt, ready <-chan s
 		}
 	default:
 	}
-	if s.cancelPendingAccept(ready) {
+	if s.cancelPendingAccept(attempt, ready) {
 		select {
 		case <-ready:
 			return nil

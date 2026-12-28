@@ -529,7 +529,9 @@ func TestRequestErrorUnlessReady(t *testing.T) {
 			reqErr := make(chan error, 1)
 			reqErr <- io.EOF
 			// Both results exist before this error-selected path runs.
-			err = s.requestErrorUnlessReady(&acceptAttempt{}, ready, nil, <-reqErr)
+			attempt := &acceptAttempt{ln: ln}
+			s.acceptAttempt = attempt
+			err = s.requestErrorUnlessReady(attempt, ready, nil, <-reqErr)
 			if isReady {
 				if err != nil {
 					t.Fatalf("a ready DBGp result must win over the client error: %v", err)
@@ -566,10 +568,12 @@ func TestRequestErrorClosesAcceptedConnectionBeforeItIsReported(t *testing.T) {
 	s.mu.Lock()
 	s.ln = ln
 	s.acceptedConn = server
+	attempt := &acceptAttempt{ln: ln}
+	s.acceptAttempt = attempt
 	s.mu.Unlock()
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(&acceptAttempt{}, make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(attempt, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
@@ -592,7 +596,7 @@ func TestRequestErrorBeforeAcceptPublicationDropsLateConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := &acceptAttempt{}
+	attempt := &acceptAttempt{ln: ln}
 	s.mu.Lock()
 	s.ln = ln
 	s.acceptAttempt = attempt
@@ -645,7 +649,7 @@ func TestCancelPendingAcceptPreservesReportedConnection(t *testing.T) {
 	s.acceptedConn = accepted
 	s.mu.Unlock()
 
-	if !s.cancelPendingAccept(make(chan struct{})) {
+	if !s.cancelPendingAccept(attempt, make(chan struct{})) {
 		t.Fatal("reported accept was cancelled; want handshake result to win")
 	}
 	s.mu.Lock()
@@ -675,7 +679,7 @@ func TestCancelPendingAcceptPreservesReadySession(t *testing.T) {
 	s.acceptedConn = accepted
 	s.mu.Unlock()
 
-	if !s.cancelPendingAccept(ready) {
+	if !s.cancelPendingAccept(attempt, ready) {
 		t.Fatal("ready session was cancelled; want completed result to win")
 	}
 	s.mu.Lock()
