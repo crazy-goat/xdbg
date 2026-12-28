@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -62,7 +64,7 @@ func stepLocalsSchema() map[string]any {
 }
 
 func newMCP(s *session) *mcpServer {
-	strMap := map[string]any{"type": "object", "description": "HTTP headers", "additionalProperties": map[string]any{"type": "string"}}
+	strMap := map[string]any{"type": "object", "description": "HTTP headers with string values; names that differ only in case are an error", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
 		{"status", "Current debug session state and location.", obj(nil)},
 		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
@@ -98,10 +100,10 @@ func newMCP(s *session) *mcpServer {
 			"body":      prop("string", "raw request body (e.g. JSON)"),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 15000)"),
 		}, "url")},
-		{"request_from_files", "Like request but reads headers and body from files on disk. Use files to keep sensitive header values (JWT tokens, cookies) out of tool arguments. headers_file: a JSON object with string values (one line or multiple lines), or \"Name: Value\" lines. The line format ignores blank lines and lines that start with #. Header names in the line format must use RFC 7230 token characters. Host sets the request Host, regardless of case. body_file: raw request body bytes.", obj(map[string]any{
+		{"request_from_files", "Like request but reads headers and body from files on disk. Use files to keep sensitive header values (JWT tokens, cookies) out of tool arguments. headers_file: a JSON object with string values (one line or multiple lines), or \"Name: Value\" lines. The line format ignores blank lines and lines that start with #. Header names in the line format must use RFC 7230 token characters. Host sets the request Host, regardless of case. Names that differ only in case are an error; for a repeat of the same spelling, the last value wins. body_file: raw request body bytes.", obj(map[string]any{
 			"url":          prop("string", "full URL, e.g. http://127.0.0.1:8090/api/foo"),
 			"method":       prop("string", "HTTP method (default GET)"),
-			"headers_file": prop("string", "path to a JSON object with string values (one line or multiple lines), or Name: Value lines; the line format ignores blank lines and lines that start with #, and requires RFC 7230 token names; Host sets the request Host, regardless of case"),
+			"headers_file": prop("string", "path to a JSON object with string values (one line or multiple lines), or Name: Value lines; the line format ignores blank lines and lines that start with #, and requires RFC 7230 token names; Host sets the request Host, regardless of case; names that differ only in case are an error"),
 			"body_file":    prop("string", "path to body file (raw bytes)"),
 			"timeoutMs":    prop("integer", "max wait for the Xdebug connection (default 15000)"),
 		}, "url")},
@@ -273,7 +275,11 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "watch_clear":
 		return s.WatchClear()
 	case "request":
-		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), getStrMap(a, "headers"), getStr(a, "body"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
+		headers, err := getStrMap(a, "headers")
+		if err != nil {
+			return "", fmt.Errorf("headers: %w", err)
+		}
+		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), headers, getStr(a, "body"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
 	case "request_from_files":
 		return s.DoRequestFromFiles(getStr(a, "url"), getStr(a, "method"), getStr(a, "headers_file"), getStr(a, "body_file"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
 	case "listen":
@@ -378,14 +384,17 @@ func getBool(m map[string]any, k string) bool {
 	return false
 }
 
-func getStrMap(m map[string]any, k string) map[string]string {
+func getStrMap(m map[string]any, k string) (map[string]string, error) {
 	out := map[string]string{}
 	if mm, ok := m[k].(map[string]any); ok {
-		for kk, vv := range mm {
-			if s, ok := vv.(string); ok {
-				out[kk] = s
+		// Sorted, so that the error names the same header on every run.
+		for _, kk := range slices.Sorted(maps.Keys(mm)) {
+			s, ok := mm[kk].(string)
+			if !ok {
+				return nil, fmt.Errorf("header %q must have a string value", kk)
 			}
+			out[kk] = s
 		}
 	}
-	return out
+	return out, nil
 }
