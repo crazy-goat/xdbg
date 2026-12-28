@@ -832,3 +832,56 @@ func TestDoRequest_PausedSessionSurvivesClientError(t *testing.T) {
 		t.Fatal("the fake DBGp engine did not finish")
 	}
 }
+
+func TestDoRequest_CaseVariantDuplicateHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name, fileData, first, second string
+		inline                        map[string]string
+	}{
+		{name: "inline", inline: map[string]string{"x-a": "secret1", "X-A": "secret2"}, first: "X-A", second: "x-a"},
+		{name: "inline Host", inline: map[string]string{"host": "secret1", "Host": "secret2"}, first: "Host", second: "host"},
+		{name: "JSON", fileData: `{"authorization":"secret1","Authorization":"secret2"}`, first: "Authorization", second: "authorization"},
+		{name: "JSON Host", fileData: `{"host":"secret1","HOST":"secret2"}`, first: "HOST", second: "host"},
+		{name: "lines", fileData: "x-a: secret1\nX-A: secret2\n", first: "X-A", second: "x-a"},
+		{name: "lines Host", fileData: "Host: secret1\nhOsT: secret2\n", first: "Host", second: "hOsT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newHTTPSession()
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("a request with duplicate headers must not be sent")
+			}))
+			defer server.Close()
+
+			var err error
+			if tc.inline != nil {
+				_, err = s.DoRequest(server.URL, "GET", tc.inline, "", time.Second)
+			} else {
+				file := filepath.Join(t.TempDir(), "headers")
+				if werr := os.WriteFile(file, []byte(tc.fileData), 0600); werr != nil {
+					t.Fatal(werr)
+				}
+				_, err = s.DoRequestFromFiles(server.URL, "GET", file, "", time.Second)
+			}
+			want := fmt.Sprintf("duplicate header names %q and %q", tc.first, tc.second)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v, want it to contain %q", err, want)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("the error must not contain header values: %v", err)
+			}
+		})
+	}
+}
+
+// An exact repeat of one spelling is not a case variant: the last value wins.
+func TestParseHeadersFile_ExactDuplicateLastWins(t *testing.T) {
+	want := map[string]string{"X-A": "2"}
+	for name, data := range map[string]string{"lines": "X-A: 1\nX-A: 2\n", "JSON": `{"X-A":"1","X-A":"2"}`} {
+		t.Run(name, func(t *testing.T) {
+			got, err := parseHeadersFile([]byte(data))
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("parseHeadersFile = %v, %v; want %v without an error", got, err, want)
+			}
+		})
+	}
+}

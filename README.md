@@ -428,6 +428,7 @@ Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
 `xdbg_stack`, `xdbg_context`, `xdbg_eval`. When you are done, call
 `xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
+Header names that differ only in case (`X-A` and `x-a`, `Host` and `host`) are an error, and no request is sent. The error shows the names, not the values.
 HTTP client errors, which include a response body that ends early, return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
 When the request finishes and Xdebug did not connect, the tool returns a
 `no Xdebug connection` error with the HTTP status. It does not wait for `timeoutMs`.
@@ -439,6 +440,7 @@ A request with an established session is not cancelled.
 (one line or multiple lines), or a file with `Name: Value` lines.
 The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names return an error with the line number.
+As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
 `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
