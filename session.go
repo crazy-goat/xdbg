@@ -115,21 +115,20 @@ var cookieAttributes = []string{"domain", "expires", "httponly", "max-age", "par
 
 // The states of a cookieMask.
 const (
-	maskStart  = iota // at the start of a line, which can become a cookie line
-	maskPlain         // inside another line
-	maskCookie        // inside a cookie line, which is held until it ends
+	maskText   = iota // in text that is shown, where a cookie line can begin
+	maskCookie        // after "Set-Cookie:": the rest of the line is held
 	maskHidden        // inside a line that is dropped
 	maskFold          // after a cookie line: an indented line continues it
 )
 
 // cookieMask hides the cookie values in the output (php-fpm sends the response
 // headers as output). It reads the output as a stream, so a line can arrive in
-// any number of pieces. A cookie line starts with optional spaces or tabs and
-// "Set-Cookie:", and ends at LF. It protects against accidental exposure, not
+// any number of pieces. "Set-Cookie:" anywhere in a line makes the rest of it,
+// up to LF, a cookie line. It protects against accidental exposure, not
 // against a hostile script.
 type cookieMask struct {
 	state   int
-	matched int    // bytes of cookieHeader seen, in maskStart
+	matched int    // bytes of cookieHeader seen, in maskText
 	held    []byte // the cookie line after cookieHeader, in maskCookie
 	folded  bool   // the current run of continuation lines has its marker
 }
@@ -139,7 +138,7 @@ func (m *cookieMask) filter(p []byte) []byte {
 	out := make([]byte, 0, len(p))
 	for _, c := range p {
 		if m.state == maskFold {
-			m.state, m.matched = maskStart, 0
+			m.state, m.matched = maskText, 0
 			if c == ' ' || c == '\t' {
 				m.state = maskHidden
 				// One marker for the run, so that no line vanishes silently.
@@ -165,16 +164,15 @@ func (m *cookieMask) filter(p []byte) []byte {
 			}
 		default:
 			out = append(out, c)
-			switch {
-			case c == '\n' || c == '\r':
-				m.state, m.matched = maskStart, 0
-			case m.state == maskPlain || m.matched == 0 && (c == ' ' || c == '\t'):
-			case unicode.ToLower(rune(c)) == rune(cookieHeader[m.matched]):
+			// The first byte of cookieHeader occurs in it only once, so after
+			// a mismatch a match can start only at this byte.
+			if unicode.ToLower(rune(c)) != rune(cookieHeader[m.matched]) {
+				m.matched = 0
+			}
+			if unicode.ToLower(rune(c)) == rune(cookieHeader[m.matched]) {
 				if m.matched++; m.matched == len(cookieHeader) {
 					m.state = maskCookie
 				}
-			default:
-				m.state = maskPlain
 			}
 		}
 	}
@@ -200,7 +198,8 @@ func (m *cookieMask) release() string {
 	m.held = nil
 	space := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
 	name, value, ok := strings.Cut(line[len(space):], "=")
-	if !ok || strings.Contains(name, ";") {
+	// A second cookie header in the line can follow a cookie without a name.
+	if !ok || strings.Contains(name, ";") || hasCookieHeader(name) {
 		return space + "<hidden>"
 	}
 	out := space + name + "=<hidden>"
@@ -209,12 +208,21 @@ func (m *cookieMask) release() string {
 		return out
 	}
 	for _, attr := range strings.Split(value, ";")[1:] {
+		// A second cookie header ends the line: its value must not pass as
+		// part of an attribute.
+		if hasCookieHeader(attr) {
+			break
+		}
 		key, _, _ := strings.Cut(attr, "=")
 		if slices.Contains(cookieAttributes, strings.ToLower(strings.TrimSpace(key))) {
 			out += ";" + attr
 		}
 	}
 	return out
+}
+
+func hasCookieHeader(s string) bool {
+	return strings.Contains(strings.ToLower(s), cookieHeader)
 }
 
 // stdoutBuffer holds the script output of one engine connection that no result

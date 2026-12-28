@@ -288,6 +288,31 @@ func TestStdoutCookieLines(t *testing.T) {
 			[][]string{{"Set-Cookie: a=1\n    code();\n  Set-Cookie: b=2\nX: y\nSet-Cookie: c=3\n z\n"}},
 			[]string{"| Set-Cookie: a=<hidden>\n| <hidden>\n| X: y\n| Set-Cookie: c=<hidden>\n| <hidden>"},
 		},
+		"text before": {
+			[][]string{{"DEBUG Set-Cookie: sid=SECRET\n    [0] => set-cookie: a=SECRET; path=/\n    [1] => X\nok\n"}},
+			[]string{"| DEBUG Set-Cookie: sid=<hidden>\n| <hidden>\n| ok"},
+		},
+		"print_r": {
+			[][]string{{"    [0] => Set-Cookie: sid=SECRET\n)\n"}},
+			[]string{"|     [0] => Set-Cookie: sid=<hidden>\n| )"},
+		},
+		"mid-line split": {
+			[][]string{{"a Set-Co", "ok"}, {"ie: s=SEC"}, {"RET\nX: y"}},
+			[]string{"| a Set-Cook", "| ie: s=<hidden>", "| X: y"},
+		},
+		"false starts": {
+			[][]string{{"sset-cookie: a=SECRET\nset-set-cookie: b=SECRET\nsSet-Set-Cookie: c=SECRET\n"}},
+			[]string{"| sset-cookie: a=<hidden>\n| set-set-cookie: b=<hidden>\n| sSet-Set-Cookie: c=<hidden>"},
+		},
+		"two in one line": {
+			[][]string{{"Set-Cookie: a=SEC1 Set-Cookie: b=SEC2\nSet-Cookie: a=SEC1; Set-Cookie: b=SEC2\n" +
+				"Set-Cookie: a=SEC1; path=/ Set-Cookie: b=SEC2; secure\nSet-Cookie: SEC1 Set-Cookie: b=SEC2\n"}},
+			[]string{"| Set-Cookie: a=<hidden>\n| Set-Cookie: a=<hidden>\n| Set-Cookie: a=<hidden>\n| Set-Cookie: <hidden>"},
+		},
+		"ordinary text": {
+			[][]string{{"set the cookie: x=1 Set-Cookies: y=2 asset-cooki\n  indented\n"}},
+			[]string{"| set the cookie: x=1 Set-Cookies: y=2 asset-cooki\n|   indented"},
+		},
 		"spaces and joiners":     {[][]string{{"a\u00a0b\u3000c\u200cd\u200de\n"}}, []string{"| a\u00a0b\u3000c\u200cd\u200de"}},
 		"separators":             {[][]string{{"a\u2028b\u2029c\u202a\u2066d"}}, []string{"| a\n| b\n| cd"}},
 		"rune split over takes":  {[][]string{{"a\xc3"}, {"\xa9"}}, []string{"| a", "| é"}},

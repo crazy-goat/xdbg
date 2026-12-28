@@ -309,13 +309,16 @@ Limits:
   them in the command output when the script runs to the end.
 - Under php-fpm, Xdebug also sends the **response headers** as output (checked
   with 3.3.2). So the block of a web request starts with them.
-- xdbg masks cookie values **in the stdout block only**. A line that starts
-  with `Set-Cookie:` (any case, spaces or tabs before it are allowed) shows the
-  cookie name and the usual attributes: `Set-Cookie: PHPSESSID=<hidden>; path=/`.
-  Indented lines that follow it are hidden, with one `<hidden>` line for them. A line that the script prints
-  in this form is masked too, but `x Set-Cookie: …` is not. The mask protects
-  against accidental exposure, not against a hostile script. For example, a script that
-  prints a bare CR directly after a cookie line can show the text that follows.
+- xdbg masks cookie values **in the stdout block only**. From `Set-Cookie:`
+  (any case) to the end of its line, wherever it is in the line, the block
+  shows the cookie name and the usual attributes:
+  `Set-Cookie: PHPSESSID=<hidden>; path=/`. So `DEBUG Set-Cookie: …` and the
+  output of `print_r(headers_list())` are masked too.
+- Indented lines that follow such a line are hidden, with one `<hidden>` line
+  for them. In `print_r` output, this also hides the next array items.
+- The mask protects against accidental exposure, not against a hostile script.
+  For example, a script that prints a bare CR directly after a cookie line can
+  show the text that follows.
 - **All other secrets that the script sends or prints are shown**, for example
   an `Authorization` or `X-Auth-Token` response header, or a token in a
   `Location` URL. The command output that `xdbg_run_command` returns is shown as
