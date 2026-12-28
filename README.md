@@ -49,8 +49,8 @@ plus CLI/Symfony command debugging and host↔container path translation.
    variables, steps — all in one conversation.
 4. The DBGp port is **ephemeral** — bound only during a tool call. xdbg
    releases it when the setup of the first connection ends (with no
-   breakpoints, when the script ends) or when the tool call times out, so the
-   port is free again while the session is still being driven. Between calls,
+   breakpoints, when the script ends), or when no connection arrives before the
+   timeout, so the port is free again while the session is still being driven. Between calls,
    port 9003 is free for PhpStorm, browser Xdebug, or any other debugger.
 
 xdbg debugs one connection at a time. Extra connections that arrive while the
@@ -271,8 +271,8 @@ rejected an extra connection, it has two more lines: `rejected=N` (since the
 xdbg process started) and `last_rejected=…` with the time, `fileuri`, `appid`
 and `idekey` of the last one, for example
 `last_rejected=10:41:07 file:///var/www/app/public/index.php appid=123 idekey=PHPSTORM`.
-`fileuri=?` in the log, or `?` here, means that xdbg could not read its `<init>`
-packet. Use it as the
+`?` means that the `<init>` packet had no `fileuri`, or could not be read (the
+log then says `init unreadable`). Use it as the
 first call after firing a request or running a command to see whether the
 session was adopted and where the engine stopped. It's safe to call any time,
 with or without an active session. It does not advance execution or mutate

@@ -390,8 +390,8 @@ func newSession(localRoot, dockerRoot string) *session {
 }
 
 // openOnce opens the DBGp port and adopts exactly one Xdebug connection, the
-// first one. The port stays open until that adopt() returns or the accept
-// deadline expires. Every further connection in this window is rejected (see
+// first one. The port stays open until that adopt() returns, or until the accept
+// deadline expires without a connection. Every further connection in this window is rejected (see
 // rejectConn), so it does not hang in the listen backlog and does not stay
 // unnoticed. The close also covers the timeout/closeLn cases, so browser/curl
 // requests can never accidentally connect to a debug session that is no longer
@@ -461,6 +461,9 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 				go s.rejectConn(conn)
 				continue
 			}
+			// The deadline bounds only the wait for a connection. From now on the
+			// listener closes when adopt returns or the caller calls closeLn.
+			ln.(*net.TCPListener).SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed listener
 			done := make(chan struct{})
 			adopted = done
 			go func() {
@@ -497,7 +500,12 @@ func (s *session) acceptConnection(attempt *acceptAttempt, conn net.Conn, ln net
 // the log and in status who it was, and closes the connection, so that the
 // script runs on without a debugger.
 func (s *session) rejectConn(c net.Conn) {
-	defer c.Close()                                  //nolint:errcheck // nothing to lose on a rejected connection
+	defer c.Close() //nolint:errcheck // nothing to lose on a rejected connection
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("DBGp reject goroutine panic: %v", r)
+		}
+	}()
 	c.SetReadDeadline(time.Now().Add(rejectTimeout)) //nolint:errcheck // fails only on a closed connection
 	fileuri, appid, idekey := "?", "", ""
 	var ir struct {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -54,10 +56,16 @@ type heldEngine struct {
 
 func holdFirstEngine(t *testing.T) *heldEngine {
 	t.Helper()
+	return holdEngine(t, 5*time.Second)
+}
+
+// holdEngine is holdFirstEngine with the given accept timeout.
+func holdEngine(t *testing.T, timeout time.Duration) *heldEngine {
+	t.Helper()
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
 	ready := s.ready
-	if _, _, err := s.openOnce(5*time.Second, 0); err != nil {
+	if _, _, err := s.openOnce(timeout, 0); err != nil {
 		t.Fatalf("openOnce = %v", err)
 	}
 	t.Cleanup(s.closeLn)
@@ -222,7 +230,6 @@ func TestRejectConnUnreadableInit(t *testing.T) {
 			defer client.Close()
 			s := newSession("/l", "/d")
 			done := make(chan struct{})
-			start := time.Now()
 			go func() {
 				defer close(done)
 				s.rejectConn(server)
@@ -230,14 +237,15 @@ func TestRejectConnUnreadableInit(t *testing.T) {
 			_ = client.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			_, _ = io.WriteString(client, packet) // fails when xdbg closes early
 			<-done
-			if d := time.Since(start); d > 800*time.Millisecond {
-				t.Errorf("rejectConn took %s; want it not to wait for the deadline", d)
-			}
-			if got := s.Status(); !strings.Contains(got, "rejected=1") || !strings.Contains(got, " fileuri=?") && !strings.Contains(got, " ? appid=") {
+			if got := s.Status(); !strings.Contains(got, "rejected=1") || !strings.Contains(got, " ? appid=") {
 				t.Errorf("Status = %q; want one unreadable rejection", got)
 			}
-			if got := logs.String(); !strings.Contains(got, "init unreadable: ") || strings.Count(got, "\n") != 1 {
-				t.Errorf("log = %q; want one line with the read error", got)
+			// Other goroutines share the log, so look at the rejection line only.
+			// An "i/o timeout" would mean that it waited for the read deadline.
+			_, line, _ := strings.Cut(logs.String(), "rejected extra connection")
+			line, rest, _ := strings.Cut(line, "\n")
+			if !strings.Contains(line, "init unreadable: ") || strings.Contains(line, "i/o timeout") || strings.HasPrefix(rest, "state=") {
+				t.Errorf("log = %q; want one line with the read error", logs.String())
 			}
 		})
 	}
@@ -256,5 +264,118 @@ func TestRejectConnSilentEngine(t *testing.T) {
 	<-done
 	if got := s.Status(); !strings.Contains(got, "rejected=1") {
 		t.Fatalf("Status = %q; want rejected=1", got)
+	}
+}
+
+// The accept timeout bounds only the wait for the first connection.
+func TestOpenOnceRejectsAfterAcceptDeadline(t *testing.T) {
+	logs := captureLog(t)
+	const timeout = 500 * time.Millisecond
+	h := holdEngine(t, timeout)
+	// The first connection is accepted, so the deadline was set before now.
+	time.Sleep(time.Until(time.Now().Add(timeout + 100*time.Millisecond)))
+
+	rejectExtra(t, h.addr, dbgpPacket(xmlProlog+`<init fileuri="file:///late.php"/>`))
+	if got := logs.String(); !strings.Contains(got, "fileuri=file:///late.php") {
+		t.Errorf("log = %q; want the rejection", got)
+	}
+	h.finish(t)
+	if got := h.s.Status(); !strings.Contains(got, "rejected=1") {
+		t.Errorf("Status = %q; want rejected=1", got)
+	}
+}
+
+// A tool call whose timeout passes while the first adopt still runs must not
+// leave the port open when it returns. The first engine never ends its auto-run,
+// so only the handshake deadline ends the adopt.
+func TestPortClosedAfterCallerGaveUp(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	for name, call := range map[string]func(s *session, url string) error{
+		"listen": func(s *session, _ string) error {
+			_, err := s.ListenWait(timeout)
+			return err
+		},
+		"run_command": func(s *session, _ string) error {
+			s.containerExec = "exec sleep 20 #"
+			_, err := s.RunCommand("x", timeout)
+			return err
+		},
+		"request": func(s *session, url string) error {
+			_, err := s.DoRequest(url, "GET", nil, "", timeout)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
+			handshakeTimeout, handshakeGrace = 2*timeout, 0
+			t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
+
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+
+			s := newSession("/l", "/d")
+			s.dbgAddr = "127.0.0.1:0"
+			var addr string
+			engineDone := make(chan struct{})
+			go func() {
+				defer close(engineDone)
+				for deadline := time.Now().Add(2 * time.Second); addr == "" && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+					addr = listenerAddr(s)
+				}
+				c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+				if err != nil {
+					t.Errorf("engine dial: %v", err)
+					return
+				}
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, err := io.WriteString(c, dbgpPacket(xmlProlog+`<init fileuri="file:///d/index.php"/>`)); err != nil {
+					t.Errorf("engine write: %v", err)
+					return
+				}
+				// Answer everything except run, until xdbg gives up.
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString(0)
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(line, "run ") {
+						_, _ = io.WriteString(c, dbgpPacket(xmlProlog+withTx(`<response command="feature_set" success="1"/>`, txOf(line))))
+					}
+				}
+			}()
+
+			// The auto-run failed, so the result itself is not of interest here.
+			_ = call(s, server.URL)
+			open := listenerAddr(s)
+			<-engineDone
+			if open != "" {
+				t.Errorf("listener %s still open after the call returned", open)
+			}
+			if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+				c.Close()
+				t.Error("dial succeeded after the call returned")
+			}
+		})
+	}
+}
+
+func TestCleanClientText(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"a\u202eb\u2066c", 64, "abc"},          // bidi controls
+		{"a\x00\x1b[31m\r\nb", 64, "a[31mb"},    // control characters
+		{"a\xffb", 64, "a\ufffdb"},              // invalid UTF-8
+		{"ab\u017c\u017c", 5, "ab\u017c\u2026"}, // no cut inside a rune
+	} {
+		if got := cleanClientText(tc.in, tc.max); got != tc.want {
+			t.Errorf("cleanClientText(%q, %d) = %q; want %q", tc.in, tc.max, got, tc.want)
+		}
 	}
 }
