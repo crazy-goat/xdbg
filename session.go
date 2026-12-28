@@ -492,6 +492,9 @@ type session struct {
 	// holds it for reading from its copy of the list until it is published,
 	// and every change of the list holds it for writing (see lockList).
 	setupMu sync.RWMutex
+	// setupStepTimeout limits each feature and breakpoint command of a setup;
+	// handshakeTimeout limits the whole handshake. Guarded by mu.
+	setupStepTimeout time.Duration
 
 	dbgAddr string       // "host:port" where Xdebug connects (e.g. "0.0.0.0:9003")
 	ln      net.Listener // non-nil only while the ephemeral listener is open; guarded by mu
@@ -525,6 +528,8 @@ func newSession(localRoot, dockerRoot string) *session {
 		localRoot:   localRoot,
 		dockerRoot:  dockerRoot,
 		maxSessions: 1, // the mcp command sets --max-sessions
+
+		setupStepTimeout: setupStepTimeout,
 	}
 	s.cur = newEngineConn(s, nil)
 	return s
@@ -1114,7 +1119,8 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 }
 
 // lockList takes s.mu for a change of the pending list. It first waits for the
-// setups that run, each at most setupTimeout.
+// setups that run. A setup ends at its handshake deadline, so in the worst case
+// the wait is handshakeTimeout.
 func (s *session) lockList() {
 	s.setupMu.Lock()
 	s.mu.Lock()

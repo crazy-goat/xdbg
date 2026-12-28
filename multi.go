@@ -189,8 +189,8 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 }
 
 // attach gives attempt a the listener, opening it when nobody holds it. With
-// first, the attempt waits for an engine of its own: only one attempt does so at a time, and it is
-// refused when the session limit is reached.
+// first, the attempt waits for an engine of its own: only one attempt does so
+// at a time, and it is refused when the session limit is reached.
 func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) error {
 	deadline := time.Now().Add(portWait)
 	for {
@@ -528,22 +528,18 @@ func (s *session) prepare(conn net.Conn) pendingConn {
 	return p
 }
 
-// setupTimeout bounds the feature and breakpoint commands after <init>. It is
-// short, because a change of the breakpoint list waits for a running setup. It
-// is a variable so tests can change it.
-var setupTimeout = 2 * time.Second
+// setupStepTimeout is the default limit of one setup command, see
+// session.setupStepTimeout.
+const setupStepTimeout = 2 * time.Second
 
 // setup sends the feature and breakpoint commands to a connection that is not
-// published yet.
-func (s *session) setup(p *pendingConn, pending []bp) {
+// published yet. Each command has the limit step, and all of them end at the
+// handshake deadline.
+func (s *session) setup(p *pendingConn, pending []bp, step time.Duration) {
 	if p.err != nil {
 		return
 	}
-	deadline := time.Now().Add(setupTimeout)
-	if p.deadline.Before(deadline) {
-		deadline = p.deadline
-	}
-	p.c.conn.SetDeadline(deadline) //nolint:errcheck // fails only on a closed connection
+	p.c.stepTimeout, p.c.setupDeadline = step, p.deadline
 	p.step, p.err = p.c.setup(pending)
 }
 
@@ -554,9 +550,9 @@ func (s *session) register(p pendingConn, attempt *acceptAttempt, cancelled func
 	s.setupMu.RLock()
 	defer s.setupMu.RUnlock()
 	s.mu.Lock()
-	pending := slices.Clone(s.pending)
+	pending, step := slices.Clone(s.pending), s.setupStepTimeout
 	s.mu.Unlock()
-	s.setup(&p, pending)
+	s.setup(&p, pending, step)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cancelled != nil && cancelled() {
@@ -606,7 +602,7 @@ func (s *session) adoptAccepted(attempt *acceptAttempt, conn net.Conn) {
 // breakpoint list as it is.
 func (s *session) adoptLocked(conn net.Conn) {
 	p := s.prepare(conn)
-	s.setup(&p, s.pending)
+	s.setup(&p, s.pending, s.setupStepTimeout)
 	if run := s.publishLocked(p, nil); run != nil {
 		s.mu.Unlock()
 		defer s.mu.Lock()
@@ -614,10 +610,10 @@ func (s *session) adoptLocked(conn net.Conn) {
 	}
 }
 
-// publishLocked registers a connection after its handshake. s.mu is held. When the script has to
-// run at once, it returns the function that does so; the caller calls it without
-// s.mu. That is the case without breakpoints, and for a connection that joins
-// other sessions: they may wait for its answer.
+// publishLocked registers a connection after its handshake. s.mu is held. When
+// the script has to run at once, it returns the function that does so; the
+// caller calls it without s.mu. That is the case without breakpoints, and for a
+// connection that joins other sessions: they may wait for its answer.
 func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 	c := p.c
 	delete(s.joining, c.conn)
@@ -644,9 +640,8 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 		c.keepBPs(s.cur.copyBPs())
 	}
 	step, err := p.step, p.err
-	// A connection lost during the setup is not a session. Without another one
-	// it is published dead: the call then reports a script that is gone.
-	if err == nil && !c.live() && s.maxSessions > 1 && s.cur.live() {
+	// A connection lost since the setup is not a session.
+	if err == nil && !c.live() {
 		step, err = "setup", errors.New("connection closed")
 	}
 	if err != nil {

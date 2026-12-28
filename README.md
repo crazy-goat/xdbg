@@ -319,8 +319,12 @@ Cost and limits:
   `--listen-addr` `0.0.0.0` accepts connections from the network. Where the
   container can reach it, use `--listen-addr 127.0.0.1` (see the
   [flags](#flags-reference)).
-- An engine gets 2 s after its `<init>` packet to answer the setup commands.
-  A tool that sets or removes a breakpoint waits for a running setup.
+- After its `<init>` packet, an engine gets 2 s to answer each setup command,
+  and the whole handshake has 10 s. A tool that sets or removes a breakpoint
+  waits for a running setup, in the worst case up to these 10 s. `status`, `run`,
+  the steps, `stop` and `detach` do not wait.
+- A connection that stays silent holds a place in `--max-sessions` until it
+  fails these limits.
 - **Every paused or waiting session holds one PHP worker.** Many development
   images set a small `pm.max_children` (2 to 5). Then three sessions can use the
   whole pool, and further requests hang. Raise `pm.max_children` or lower

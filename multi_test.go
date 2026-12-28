@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"net"
 	"os/exec"
 	"strings"
@@ -494,10 +495,68 @@ func runningA(t *testing.T, limit int) (s *session, a *multiEngine, cmd, addr st
 	return s, a, cmd, listenerAddr(s), run
 }
 
-func setSetupTimeout(t *testing.T, d time.Duration) {
-	old := setupTimeout
-	setupTimeout = d
-	t.Cleanup(func() { setupTimeout = old })
+// setStepTimeout sets the limit of one setup command.
+func setStepTimeout(s *session, d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setupStepTimeout = d
+}
+
+// delayedEngine connects an engine that answers each command after delay, except
+// the commands named mute.
+func delayedEngine(t *testing.T, addr string, delay time.Duration, mute string) {
+	t.Helper()
+	c := initOnly(t, addr)
+	_ = c.SetDeadline(time.Time{})
+	go func() {
+		r := bufio.NewReader(c)
+		for {
+			line, err := r.ReadString(0)
+			if err != nil {
+				return
+			}
+			f := strings.Fields(strings.TrimRight(line, "\x00"))
+			if f[0] == mute {
+				continue
+			}
+			time.Sleep(delay) // the latency under test
+			reply := fmt.Sprintf(`<response command="%s" transaction_id="%s" success="1" id="7"/>`, f[0], f[2])
+			if _, err := c.Write([]byte(dbgpPacket(xmlProlog + reply))); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// The limit is per command, so a slow engine with many breakpoints connects.
+func TestSlowSetupWithManyBreakpoints(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	for i := range 20 {
+		if _, err := s.SetBreakpoint(bp{file: "a.php", line: i + 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setStepTimeout(s, 300*time.Millisecond)
+	addr, result := listen(t, s)
+	delayedEngine(t, addr, 20*time.Millisecond, "") // 27 commands, over 500 ms in all
+	if got := await(t, result); !strings.HasPrefix(got, "state=started\n") {
+		t.Errorf("listen = %q", got)
+	}
+}
+
+func TestSilentSetupCommandFails(t *testing.T) {
+	for _, limit := range []int{1, 3} {
+		for _, mute := range []string{"feature_set", "breakpoint_set"} {
+			s := newMultiSession(t, limit, true)
+			setStepTimeout(s, 200*time.Millisecond)
+			addr, result := listen(t, s)
+			delayedEngine(t, addr, 0, mute)
+			got := await(t, result)
+			if !strings.Contains(got, "DBGp handshake failed after Xdebug connected ("+mute+" -") || !strings.Contains(got, "i/o timeout") {
+				t.Errorf("limit %d, silent %s: listen = %q", limit, mute, got)
+			}
+		}
+	}
 }
 
 // A connection that dies during its setup is not a session.
@@ -507,7 +566,7 @@ func TestConnectionLostDuringSetup(t *testing.T) {
 	_ = b.Close()
 	waitFor(t, "the failed handshake", func() bool {
 		err := s.handshakeError()
-		return err != nil && strings.Contains(err.Error(), "handshake failed") && strings.Contains(err.Error(), "(setup)")
+		return err != nil && strings.Contains(err.Error(), "handshake failed") && strings.Contains(err.Error(), "(feature_set -")
 	})
 	s.mu.Lock()
 	others, joining := len(s.others), len(s.joining)
@@ -524,13 +583,13 @@ func TestConnectionLostDuringSetup(t *testing.T) {
 	a.breakAt(cmd, "a.php", "3")
 }
 
-// With one connection the result stays as it was: the script is gone.
+// The caller learns that its only connection was lost.
 func TestOnlyConnectionLostDuringSetup(t *testing.T) {
 	for _, limit := range []int{1, 3} {
 		s := newMultiSession(t, limit, true)
 		addr, result := listen(t, s)
 		_ = initOnly(t, addr).Close()
-		if got := await(t, result); got != "state=no session\nlocation=-\nbreakpoints=1" {
+		if got := await(t, result); !strings.Contains(got, "DBGp handshake failed after Xdebug connected (") {
 			t.Errorf("limit %d: listen = %q", limit, got)
 		}
 	}
@@ -538,8 +597,8 @@ func TestOnlyConnectionLostDuringSetup(t *testing.T) {
 
 // An engine that is silent after <init> blocks no other session.
 func TestSilentSetupDoesNotBlockOtherSessions(t *testing.T) {
-	setSetupTimeout(t, 30*time.Second)
 	s, a, cmd, addr, run := runningA(t, 3)
+	setStepTimeout(s, 30*time.Second)
 	silent := initOnly(t, addr)
 	// Its first setup command has arrived, so the setup is under way.
 	if _, err := bufio.NewReader(silent).ReadString(0); err != nil {
@@ -560,10 +619,10 @@ func TestSilentSetupDoesNotBlockOtherSessions(t *testing.T) {
 	_ = silent.Close()
 }
 
-// A breakpoint tool waits for a setup, but only for the setup timeout.
+// A breakpoint tool waits for a setup, but only until the setup ends.
 func TestBreakpointToolWaitsForSetup(t *testing.T) {
-	setSetupTimeout(t, 300*time.Millisecond)
 	s, a, cmd, _, run := runningA(t, 3)
+	setStepTimeout(s, 300*time.Millisecond)
 	a.breakAt(cmd, "a.php", "3")
 	await(t, run)
 	_, result := listen(t, s)

@@ -49,6 +49,13 @@ type engineConn struct {
 	id   int      // session id, set before the connection is published
 	conn net.Conn // nil only before the first connection
 	r    *bufio.Reader
+	// stepTimeout and setupDeadline limit the commands of the setup. lostStep
+	// and lostErr name the command that lost the connection. All four belong to
+	// the setup, which runs before the reader starts.
+	stepTimeout   time.Duration
+	setupDeadline time.Time
+	lostStep      string
+	lostErr       error
 	// closed is set when the connection is dropped or replaced.
 	closed atomic.Bool
 	// quiet marks a run without breakpoints: a stop in it ends no waiting call.
@@ -232,6 +239,9 @@ func (c *engineConn) setup(pending []bp) (string, error) {
 	c.negotiateAsyncBreakLocked()
 	c.copyStdoutLocked()
 	for _, p := range pending {
+		if c.lostErr != nil {
+			break
+		}
 		r, _, err := c.rawLocked("breakpoint_set", p.setArgs())
 		if err != nil {
 			c.setEngineBPLocked(p.qid, engineBP{err: err.Error()})
@@ -247,7 +257,9 @@ func (c *engineConn) setup(pending []bp) (string, error) {
 		}
 		c.setEngineBPLocked(p.qid, engineBP{id: r.ID})
 	}
-	return "", nil
+	// An engine error leaves a command without effect; a lost connection fails
+	// the handshake, with the first command that did not get through.
+	return c.lostStep, c.lostErr
 }
 
 // dropLocked closes the engine connection and resets its state. Caller holds
@@ -439,6 +451,13 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 	if !c.live() {
 		return nil, "", fmt.Errorf("no active session")
 	}
+	if c.stepTimeout > 0 {
+		deadline := time.Now().Add(c.stepTimeout)
+		if c.setupDeadline.Before(deadline) {
+			deadline = c.setupDeadline
+		}
+		c.conn.SetDeadline(deadline) //nolint:errcheck // fails only on a closed connection
+	}
 	c.wmu.Lock()
 	c.tx++
 	tx := c.tx
@@ -449,6 +468,7 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 	_, werr := c.conn.Write([]byte(line + "\x00"))
 	c.wmu.Unlock()
 	if werr != nil {
+		c.lostStep, c.lostErr = name+" "+args, werr
 		c.dropLocked()
 		return nil, "", werr
 	}
@@ -462,6 +482,7 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 		var err error
 		xmlStr, err = c.readPacket()
 		if err != nil {
+			c.lostStep, c.lostErr = name+" "+args, err
 			c.dropLocked() // keep the #36 behaviour: drop the connection on a read error
 			return nil, "", err
 		}
