@@ -64,7 +64,7 @@ func stepLocalsSchema() map[string]any {
 }
 
 func newMCP(s *session) *mcpServer {
-	strMap := map[string]any{"type": "object", "description": "HTTP headers; names that differ only in case are an error", "additionalProperties": map[string]any{"type": "string"}}
+	strMap := map[string]any{"type": "object", "description": "HTTP headers with string values; names that differ only in case are an error", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
 		{"status", "Current debug session state and location.", obj(nil)},
 		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{

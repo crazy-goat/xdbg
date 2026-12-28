@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -918,6 +919,22 @@ func TestParseHeadersFile_ErrorsHideLineText(t *testing.T) {
 			_, err := parseHeadersFile([]byte(tc.data))
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseHeadersFile_JSONErrorsHideValues(t *testing.T) {
+	for name, tc := range map[string]struct{ data, want string }{
+		"bad escape":     {`{"X-A": "s3cret\u00zz"}`, `^invalid JSON at byte \d+$`},
+		"unquoted token": {`{"X-A": s3cret}`, `^invalid JSON at byte \d+$`},
+		"number":         {`{"X-A": 987654}`, `^header "X-A" must have a string value$`},
+		"truncated":      {`{"X-A": "s3cret`, `^invalid JSON at byte \d+$`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := parseHeadersFile([]byte(tc.data))
+			if got != nil || err == nil || !regexp.MustCompile(tc.want).MatchString(err.Error()) {
+				t.Fatalf("parseHeadersFile = %v, %v; want %q", got, err, tc.want)
 			}
 		})
 	}

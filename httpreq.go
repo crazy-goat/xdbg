@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -153,9 +154,6 @@ func applyHeaders(req *http.Request, h map[string]string) error {
 	for _, k := range slices.Sorted(maps.Keys(h)) {
 		// Not CanonicalHeaderKey: it leaves invalid names such as "x a" unchanged.
 		key := strings.ToLower(k)
-		if strings.EqualFold(k, "Host") {
-			key = "host"
-		}
 		if other, ok := seen[key]; ok {
 			return fmt.Errorf("duplicate header names %q and %q differ only in case", other, k)
 		}
@@ -222,22 +220,29 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 
 // parseHeadersFile parses a JSON object with string values or HTTP-style
 // "Name: Value" lines. The line format ignores blank lines and lines that start with #.
-// Its errors give the line number only: the text can hold a secret.
+// Its errors never quote the file text, which can hold a secret.
 func parseHeadersFile(data []byte) (map[string]string, error) {
 	m := map[string]string{}
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		// JSON null silently becomes an empty string, so inspect the raw values.
 		var values map[string]json.RawMessage
 		if err := json.Unmarshal(data, &values); err != nil {
-			return nil, err
+			// The message of a json error can quote the file.
+			var syntax *json.SyntaxError
+			if errors.As(err, &syntax) {
+				return nil, fmt.Errorf("invalid JSON at byte %d", syntax.Offset)
+			}
+			return nil, errors.New("invalid JSON")
 		}
-		for name, value := range values {
-			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		for _, name := range slices.Sorted(maps.Keys(values)) {
+			// JSON null silently becomes an empty string, so inspect the raw value.
+			if bytes.Equal(bytes.TrimSpace(values[name]), []byte("null")) {
 				return nil, fmt.Errorf("header %q must have a string value, not null", name)
 			}
+			var value string
+			if json.Unmarshal(values[name], &value) != nil {
+				return nil, fmt.Errorf("header %q must have a string value", name)
+			}
+			m[name] = value
 		}
 		return m, nil
 	}
