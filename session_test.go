@@ -1584,7 +1584,7 @@ func TestListenWaitFailedHandshake(t *testing.T) {
 func TestOpenOnceClosesListenerAfterFirstAccept(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
-	if _, err := s.openOnce(5*time.Second, 0); err != nil {
+	if _, _, err := s.openOnce(5*time.Second, 0); err != nil {
 		t.Fatalf("openOnce = %v, want nil", err)
 	}
 
@@ -3260,7 +3260,7 @@ func TestTruncateLocalsKeepsUTF8(t *testing.T) {
 func TestOpenOnceBindsListenAddr(t *testing.T) {
 	s := newSession(t.TempDir(), "")
 	s.dbgAddr = "127.0.0.1:0" // port 0: the OS picks one, and lsof is skipped
-	if _, err := s.openOnce(2*time.Second, 0); err != nil {
+	if _, _, err := s.openOnce(2*time.Second, 0); err != nil {
 		t.Fatalf("openOnce: %v", err)
 	}
 	t.Cleanup(s.closeLn)

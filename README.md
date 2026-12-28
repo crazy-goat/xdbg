@@ -423,7 +423,11 @@ Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
 `xdbg_stack`, `xdbg_context`, `xdbg_eval`. When you are done, call
 `xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
-HTTP client errors return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
+HTTP client errors, which include a response body that ends early, return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
+When the request finishes and Xdebug did not connect, the tool returns a
+`no Xdebug connection` error with the HTTP status. It does not wait for `timeoutMs`.
+When the tool fails because of the timeout or the DBGp handshake, it cancels the HTTP request.
+A request with an established session is not cancelled.
 
 ### `xdbg_request_from_files(string url, string? method, string? headers_file, string? body_file, int? timeoutMs)`
 `url` is required. `headers_file` is a path to a JSON object with string values
@@ -432,6 +436,7 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names return an error with the line number.
 `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
+It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.

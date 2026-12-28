@@ -132,6 +132,12 @@ func serveRequestTestEngine(addr string) error {
 		return fmt.Errorf("engine dial: %w", err)
 	}
 	defer conn.Close()
+	return serveStoppingEngine(conn)
+}
+
+// serveStoppingEngine sends <init> and answers every command with
+// status="stopping" until it gets stop.
+func serveStoppingEngine(conn net.Conn) error {
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := conn.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///index.php"/>`))); err != nil {
 		return fmt.Errorf("engine init: %w", err)
@@ -260,8 +266,7 @@ func TestDoRequestValidation(t *testing.T) {
 
 func TestDoRequestNoXdebugTimeout(t *testing.T) {
 	s := newHTTPSession()
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	t.Cleanup(server.Close)
+	server, _ := newStalledServer(t, false, nil)
 
 	start := time.Now()
 	_, err := s.DoRequest(server.URL, "GET", nil, "", 300*time.Millisecond)
@@ -524,7 +529,9 @@ func TestRequestErrorUnlessReady(t *testing.T) {
 			reqErr := make(chan error, 1)
 			reqErr <- io.EOF
 			// Both results exist before this error-selected path runs.
-			err = s.requestErrorUnlessReady(ready, nil, <-reqErr)
+			attempt := &acceptAttempt{ln: ln}
+			s.acceptAttempt = attempt
+			err = s.requestErrorUnlessReady(attempt, ready, nil, <-reqErr)
 			if isReady {
 				if err != nil {
 					t.Fatalf("a ready DBGp result must win over the client error: %v", err)
@@ -561,10 +568,12 @@ func TestRequestErrorClosesAcceptedConnectionBeforeItIsReported(t *testing.T) {
 	s.mu.Lock()
 	s.ln = ln
 	s.acceptedConn = server
+	attempt := &acceptAttempt{ln: ln}
+	s.acceptAttempt = attempt
 	s.mu.Unlock()
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(attempt, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
@@ -587,7 +596,7 @@ func TestRequestErrorBeforeAcceptPublicationDropsLateConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt := &acceptAttempt{}
+	attempt := &acceptAttempt{ln: ln}
 	s.mu.Lock()
 	s.ln = ln
 	s.acceptAttempt = attempt
@@ -595,7 +604,7 @@ func TestRequestErrorBeforeAcceptPublicationDropsLateConnection(t *testing.T) {
 	t.Cleanup(s.closeLn)
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(attempt, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
@@ -640,7 +649,7 @@ func TestCancelPendingAcceptPreservesReportedConnection(t *testing.T) {
 	s.acceptedConn = accepted
 	s.mu.Unlock()
 
-	if !s.cancelPendingAccept(make(chan struct{})) {
+	if !s.cancelPendingAccept(attempt, make(chan struct{})) {
 		t.Fatal("reported accept was cancelled; want handshake result to win")
 	}
 	s.mu.Lock()
@@ -670,7 +679,7 @@ func TestCancelPendingAcceptPreservesReadySession(t *testing.T) {
 	s.acceptedConn = accepted
 	s.mu.Unlock()
 
-	if !s.cancelPendingAccept(ready) {
+	if !s.cancelPendingAccept(attempt, ready) {
 		t.Fatal("ready session was cancelled; want completed result to win")
 	}
 	s.mu.Lock()

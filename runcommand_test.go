@@ -84,10 +84,12 @@ func TestAwaitCommandExitDropsBoundaryConnection(t *testing.T) {
 	server, client := net.Pipe()
 	defer client.Close()
 	s.acceptedConn = server
+	attempt := &acceptAttempt{reported: true}
+	s.acceptAttempt = attempt
 
 	res := commandResult{out: "boom", err: errors.New("exit status 1")}
 
-	err := s.awaitCommandExit(ready, acceptResult, res)
+	err := s.awaitCommandExit(attempt, ready, acceptResult, res)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("awaitCommandExit = %v; want the command error with the output", err)
 	}
@@ -138,7 +140,7 @@ func TestAwaitCommandExitReportsBoundarySession(t *testing.T) {
 
 	res := commandResult{out: "boom", err: errors.New("exit status 1")}
 
-	err := s.awaitCommandExit(ready, acceptResult, res)
+	err := s.awaitCommandExit(&acceptAttempt{}, ready, acceptResult, res)
 	if err != nil {
 		t.Fatalf("awaitCommandExit = %v; want the adopted session reported, not the command error", err)
 	}

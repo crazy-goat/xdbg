@@ -44,10 +44,18 @@ var handshakeTimeout = 10 * time.Second
 // failure instead of the caller racing it.
 var handshakeGrace = 2 * time.Second
 
-// commandExitGrace is how long RunCommand keeps watching for a DBGp connection
-// after the container command exits. It honours an engine that connects just
-// before the process exits without waiting for the full timeout.
+// commandExitGrace is how long RunCommand and DoRequest keep watching for a
+// DBGp connection after the container command or the HTTP request ends. It
+// honours an engine that connects just before that end without waiting for the
+// full timeout.
 const commandExitGrace = 500 * time.Millisecond
+
+// requestResult is how the triggering HTTP request ended: err is the client or
+// body read error, or nil after the whole response with status was read.
+type requestResult struct {
+	status string
+	err    error
+}
 
 // commandResult is the outcome of the container command started by RunCommand.
 type commandResult struct {
@@ -137,6 +145,7 @@ func (b bp) describe(toHost func(string) string) string {
 // adopted after its caller has already returned an error or started a new
 // request. Guarded by session.mu.
 type acceptAttempt struct {
+	ln        net.Listener // the listener of this attempt
 	cancelled bool
 	reported  bool
 }
@@ -233,7 +242,8 @@ func newSession(localRoot, dockerRoot string) *session {
 // close covers the timeout/closeLn cases too, so browser/curl requests can
 // never accidentally connect to a debug session that is no longer active.
 //
-// It returns acceptResult, which receives the listener's Accept error: nil once
+// It returns the attempt, which identifies this caller's listener, and
+// acceptResult, which receives the listener's Accept error: nil once
 // a connection was accepted (before the DBGp handshake starts), or a non-nil
 // error when the accept deadline expired or the listener was closed. Waiters
 // use it to tell "no engine connected" from "engine connected but the handshake
@@ -242,12 +252,12 @@ func newSession(localRoot, dockerRoot string) *session {
 // If the port is already in use, acquireListener waits up to portWait for it to
 // become free. This lets multiple MCP instances coexist — one debugs while the
 // other waits for its turn.
-func (s *session) openOnce(timeout, portWait time.Duration) (<-chan error, error) {
+func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-chan error, error) {
 	ln, err := s.acquireListener(portWait)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	attempt := &acceptAttempt{}
+	attempt := &acceptAttempt{ln: ln}
 	s.mu.Lock()
 	s.ln = ln
 	s.acceptAttempt = attempt
@@ -287,7 +297,7 @@ func (s *session) openOnce(timeout, portWait time.Duration) (<-chan error, error
 		// then close the listener before adopt() runs the script.
 		s.acceptConnection(attempt, conn, ln, acceptResult)
 	}()
-	return acceptResult, nil
+	return attempt, acceptResult, nil
 }
 
 // acceptConnection publishes a connection returned by Accept, reports the
@@ -468,13 +478,14 @@ func (s *session) closeLn() {
 	s.mu.Unlock()
 }
 
-// cancelPendingAccept closes the listener and any accepted connection when a
-// client error wins before Accept has been reported. The attempt flag also
-// covers the gap between Accept returning and acceptConnection acquiring mu.
-// cancelPendingAccept returns true when a connection was already reported or
-// the session became ready. In that case the caller must preserve the handshake
-// result instead of replacing it with the client error.
-func (s *session) cancelPendingAccept(ready <-chan struct{}) bool {
+// cancelPendingAccept closes the listener and any accepted connection of the
+// caller's attempt when a client error wins before Accept has been reported. The
+// attempt flag also covers the gap between Accept returning and acceptConnection
+// acquiring mu. Tool calls run concurrently, so it leaves the session state of a
+// newer attempt alone. cancelPendingAccept returns true when a connection was
+// already reported or the session became ready. In that case the caller must
+// preserve the handshake result instead of replacing it with the client error.
+func (s *session) cancelPendingAccept(attempt *acceptAttempt, ready <-chan struct{}) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
@@ -482,19 +493,19 @@ func (s *session) cancelPendingAccept(ready <-chan struct{}) bool {
 		return true
 	default:
 	}
-	if s.acceptAttempt != nil && s.acceptAttempt.reported {
+	if attempt.reported {
 		return true
 	}
-	if s.acceptAttempt != nil {
-		s.acceptAttempt.cancelled = true
+	attempt.cancelled = true
+	if attempt.ln != nil {
+		attempt.ln.Close() //nolint:errcheck // best-effort cancellation cleanup
+		if s.ln == attempt.ln {
+			s.ln = nil
+		}
 	}
-	if s.acceptedConn != nil {
+	if s.acceptAttempt == attempt && s.acceptedConn != nil {
 		s.acceptedConn.Close() //nolint:errcheck // best-effort cancellation cleanup
 		s.acceptedConn = nil
-	}
-	if s.ln != nil {
-		s.ln.Close() //nolint:errcheck // best-effort cancellation cleanup
-		s.ln = nil
 	}
 	return false
 }
@@ -517,6 +528,7 @@ func (s *session) adoptAccepted(attempt *acceptAttempt, conn net.Conn) {
 		if s.acceptedConn == conn {
 			s.acceptedConn = nil
 		}
+		// A canceller may have closed conn already; a second Close is harmless.
 		conn.Close() //nolint:errcheck // best-effort cleanup of a late connection
 		return
 	}
@@ -1897,18 +1909,18 @@ func (s *session) runShell(cmd string) (string, error) {
 
 // waitForSession blocks until adopt finishes (ready) or the engine fails to
 // connect. acceptResult carries the listener's Accept error (nil once a
-// connection was accepted, before the handshake). interrupt, when non-nil,
-// carries a failure of the triggering request or command. On success it returns
-// nil; otherwise it returns the handshake error or a timeout error. It always
-// closes the listener before returning, so a later listen never sees a stale
-// listener, and it never leaves an orphan paused session behind.
-func (s *session) waitForSession(ready <-chan struct{}, acceptResult <-chan error, interrupt <-chan error, timeout time.Duration, noEngineFmt string) error {
-	err := s.awaitOutcome(ready, acceptResult, interrupt, timeout, noEngineFmt)
+// connection was accepted, before the handshake). reqDone, when non-nil,
+// reports the end of the triggering HTTP request. On success it returns
+// nil; otherwise it returns the handshake, request or no-connection error. It
+// always closes the listener before returning, so a later listen never sees a
+// stale listener, and it never leaves an orphan paused session behind.
+func (s *session) waitForSession(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
+	err := s.awaitOutcome(attempt, ready, acceptResult, reqDone, timeout, noEngineFmt)
 	s.closeLn()
 	return err
 }
 
-func (s *session) awaitOutcome(ready <-chan struct{}, acceptResult <-chan error, interrupt <-chan error, timeout time.Duration, noEngineFmt string) error {
+func (s *session) awaitOutcome(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
 	select {
 	case <-ready:
 		return s.handshakeError()
@@ -1916,9 +1928,12 @@ func (s *session) awaitOutcome(ready <-chan struct{}, acceptResult <-chan error,
 		if err != nil {
 			return fmt.Errorf(noEngineFmt, timeout)
 		}
-		return s.awaitHandshake(ready)
-	case err := <-interrupt:
-		return s.requestErrorUnlessReady(ready, acceptResult, err)
+		return s.awaitHandshake(attempt, ready)
+	case res := <-reqDone:
+		if res.err != nil {
+			return s.requestErrorUnlessReady(attempt, ready, acceptResult, res.err)
+		}
+		return s.awaitExit(attempt, ready, acceptResult, fmt.Errorf("no Xdebug connection: the request finished (%s) without one — is Xdebug enabled in the container? (check with container_status, enable with container_enable)", res.status))
 	}
 }
 
@@ -1926,13 +1941,13 @@ func (s *session) awaitOutcome(ready <-chan struct{}, acceptResult <-chan error,
 // the container command. When the command exits before Xdebug connects, it
 // returns promptly with the command output and exit status instead of waiting
 // for the whole timeout, and it always closes the listener before returning.
-func (s *session) waitForCommand(ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
-	err := s.awaitCommand(ready, acceptResult, resultCh, timeout, noEngineFmt)
+func (s *session) waitForCommand(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
+	err := s.awaitCommand(attempt, ready, acceptResult, resultCh, timeout, noEngineFmt)
 	s.closeLn()
 	return err
 }
 
-func (s *session) awaitCommand(ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
+func (s *session) awaitCommand(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
 	select {
 	case <-ready:
 		return s.handshakeError()
@@ -1940,42 +1955,48 @@ func (s *session) awaitCommand(ready <-chan struct{}, acceptResult <-chan error,
 		if err != nil {
 			return fmt.Errorf(noEngineFmt, timeout)
 		}
-		return s.awaitHandshake(ready)
+		return s.awaitHandshake(attempt, ready)
 	case res := <-resultCh:
-		return s.awaitCommandExit(ready, acceptResult, res)
+		return s.awaitCommandExit(attempt, ready, acceptResult, res)
 	}
 }
 
 // awaitCommandExit is called when the container command exits before an engine
-// connected. It grants commandExitGrace for an engine that connected just before
-// the exit, then reports the command's own outcome: a command failure with its
+// connected. It reports the command's own outcome: a command failure with its
 // output and exit status, or a success without Xdebug with the output.
-func (s *session) awaitCommandExit(ready <-chan struct{}, acceptResult <-chan error, res commandResult) error {
+func (s *session) awaitCommandExit(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, res commandResult) error {
+	return s.awaitExit(attempt, ready, acceptResult, commandOutcomeError(res))
+}
+
+// awaitExit is called when the triggering command or request ends before the
+// session is ready. It grants commandExitGrace for an engine that connected just
+// before the end, then returns noEngine.
+func (s *session) awaitExit(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, noEngine error) error {
 	select {
 	case <-ready:
 		return s.handshakeError()
 	case err := <-acceptResult:
 		if err == nil {
-			return s.awaitHandshake(ready)
+			return s.awaitHandshake(attempt, ready)
 		}
 		// Accept failed (deadline or listener close): no engine connected.
-		return commandOutcomeError(res)
+		return noEngine
 	case <-time.After(commandExitGrace):
 	}
 	// The grace expired, but a connection accepted right at the boundary may
 	// still be adopted after this returns — the orphan-session failure #27
 	// fixed for the other paths. Settle the accept goroutine first so no path
-	// reports the command error while a live session remains.
-	connected, err := s.settleAccepted(ready, acceptResult)
+	// reports noEngine while a live session remains.
+	connected, err := s.settleAccepted(attempt, ready, acceptResult)
 	if err != nil {
 		return err
 	}
 	if connected {
-		// A session was adopted: let RunCommand's existing post-wait state
-		// handling collect the command output or report the paused session.
+		// A session was adopted: let the caller's post-wait state handling
+		// report it.
 		return nil
 	}
-	return commandOutcomeError(res)
+	return noEngine
 }
 
 // settleAccepted closes the listener and waits for the accept goroutine to
@@ -1985,7 +2006,7 @@ func (s *session) awaitCommandExit(ready <-chan struct{}, acceptResult <-chan er
 // already-completed session the caller must report instead of the command
 // error), err is the handshake error when adopt failed, and both false/nil mean
 // no engine connected.
-func (s *session) settleAccepted(ready <-chan struct{}, acceptResult <-chan error) (connected bool, err error) {
+func (s *session) settleAccepted(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error) (connected bool, err error) {
 	// Close the listener if no handshake is in progress, so a pending Accept
 	// reports instead of returning a connection after we have decided. Do not
 	// block on s.mu: adopt may hold it for the whole handshake, and a stuck
@@ -1997,7 +2018,7 @@ func (s *session) settleAccepted(ready <-chan struct{}, acceptResult <-chan erro
 		return s.adoptedSession()
 	case err := <-acceptResult:
 		if err == nil {
-			if herr := s.awaitHandshake(ready); herr != nil {
+			if herr := s.awaitHandshake(attempt, ready); herr != nil {
 				return false, herr
 			}
 			return true, nil
@@ -2006,7 +2027,7 @@ func (s *session) settleAccepted(ready <-chan struct{}, acceptResult <-chan erro
 	case <-time.After(commandExitGrace):
 		// The accept goroutine did not report in time; drop anything it
 		// accepted, then keep a session that finished adopting meanwhile.
-		s.dropOrphan(ready)
+		s.dropOrphan(attempt, ready)
 		select {
 		case <-ready:
 			return s.adoptedSession()
@@ -2054,12 +2075,12 @@ func commandOutcomeError(res commandResult) error {
 // the handshake with handshakeTimeout, so this wait is bounded too; the grace
 // only covers scheduler delay. If adopt still has not finished, the accepted
 // connection is dropped so no orphan paused session remains.
-func (s *session) awaitHandshake(ready <-chan struct{}) error {
+func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) error {
 	select {
 	case <-ready:
 		return s.handshakeError()
 	case <-time.After(handshakeTimeout + handshakeGrace):
-		s.dropOrphan(ready)
+		s.dropOrphan(attempt, ready)
 		return fmt.Errorf("xdebug connected but the DBGp handshake did not finish within %s", handshakeTimeout)
 	}
 }
@@ -2068,14 +2089,21 @@ func (s *session) awaitHandshake(ready <-chan struct{}) error {
 // cannot leave a paused session the client does not know about. It keeps the
 // session when adopt finished in the meantime. The ready check runs under mu,
 // which adopt holds for the whole handshake, so adopt cannot finish between the
-// check and the drop.
-func (s *session) dropOrphan(ready <-chan struct{}) {
+// check and the drop. It also cancels the attempt, so a connection that Accept
+// returned but acceptConnection has not published yet is not adopted later.
+// It acts only for the caller's attempt: tool calls run concurrently, so a newer
+// attempt may own the session state by now.
+func (s *session) dropOrphan(attempt *acceptAttempt, ready <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
 	case <-ready:
 		return
 	default:
+	}
+	attempt.cancelled = true
+	if s.acceptAttempt != attempt {
+		return
 	}
 	if s.acceptedConn != nil {
 		s.acceptedConn.Close()
@@ -2093,11 +2121,11 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 	ready := s.ready
 	s.mu.Unlock()
 
-	acceptResult, err := s.openOnce(timeout, 10*time.Second)
+	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
 	if err != nil {
 		return "", err
 	}
-	if err := s.waitForSession(ready, acceptResult, nil, timeout, "no engine connected within %s"); err != nil {
+	if err := s.waitForSession(attempt, ready, acceptResult, nil, timeout, "no engine connected within %s"); err != nil {
 		return "", err
 	}
 	return s.Status(), nil
@@ -2124,7 +2152,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	ready := s.ready
 	s.mu.Unlock()
 
-	acceptResult, err := s.openOnce(timeout, 10*time.Second)
+	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -2144,7 +2172,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		}
 	}()
 
-	if err := s.waitForCommand(ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
+	if err := s.waitForCommand(attempt, ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
 		return "", err
 	}
 	s.mu.Lock()
