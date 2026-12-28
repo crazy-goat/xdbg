@@ -6,7 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `status` reports `state=running`, with no location, while `run`, `step_*` or `run_to_line` is pending (#112)
+
 ### Changed
+- While the state is `running` or `unknown`, `stack`, `context`, `eval`, `property_get`, `property_set`, `breakpoint_list`, `run`, `step_*`, `run_to_line`, and `breakpoint_remove` or `breakpoint_clear` of a breakpoint that the engine has, return an error at once. Before, they waited until the script stopped. A refused `breakpoint_clear` removes nothing (#112)
+- `set_breakpoint`, `set_exception_breakpoint` and `set_function_breakpoint` now say in the reply when a running script means that the current session does not get the queued breakpoint (#112)
+- A `pause` reply that arrives before the reply of the pending `run` now shows `location=-` instead of the previous location (#112)
 - `request` and `request_from_files` now reject header names that differ only in case, such as `X-A` and `x-a`, and send no request (#83)
 - `request` now rejects a header value that is not a string, instead of dropping the header (#83)
 - The `run_command` output is now limited to its last 64 KiB, also when the command succeeds. Earlier output is dropped and the reply says so (#94)

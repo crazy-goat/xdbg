@@ -220,13 +220,96 @@ func isContinuation(name string) bool {
 	return name == "run" || strings.HasPrefix(name, "step_")
 }
 
+// The errors of a command that needs a paused engine while a continuation
+// command has no reply: it is pending (state=running) or it failed
+// (state=unknown).
+var (
+	errScriptRunning = errors.New("the script is running; use pause, or wait for the pending call")
+	errStateUnknown  = errors.New("state=unknown, the script may still be running; use status, pause, stop or detach")
+)
+
+func isRefusal(err error) bool {
+	return errors.Is(err, errScriptRunning) || errors.Is(err, errStateUnknown)
+}
+
+// seqGate is a writer-preferring read/write lock that can turn its callers
+// away: while a refusal is set, LockPaused and RLockPaused return it, also to
+// callers that already wait. So no command waits behind a running script.
+type seqGate struct {
+	mu             sync.Mutex
+	changed        sync.Cond
+	readers        int
+	writer         bool
+	writersWaiting int
+	refusal        error
+}
+
+func (g *seqGate) acquire(write, refusable bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.changed.L = &g.mu
+	if write {
+		g.writersWaiting++
+		defer func() {
+			g.writersWaiting--
+			g.changed.Broadcast() // readers wait for this writer
+		}()
+	}
+	for {
+		switch {
+		case refusable && g.refusal != nil:
+			return g.refusal
+		case write && !g.writer && g.readers == 0:
+			g.writer = true
+			return nil
+		case !write && !g.writer && g.writersWaiting == 0:
+			g.readers++
+			return nil
+		}
+		g.changed.Wait()
+	}
+}
+
+// Lock takes the write lock and ignores a refusal.
+func (g *seqGate) Lock() {
+	_ = g.acquire(true, false) // never refused
+}
+
+// LockPaused takes the write lock for commands that need a paused engine.
+func (g *seqGate) LockPaused() error { return g.acquire(true, true) }
+
+// RLockPaused takes a read lock for a command that needs a paused engine.
+func (g *seqGate) RLockPaused() error { return g.acquire(false, true) }
+
+func (g *seqGate) Unlock() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.writer = false
+	g.changed.Broadcast()
+}
+
+func (g *seqGate) RUnlock() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.readers--
+	g.changed.Broadcast()
+}
+
+// refuse sets or clears (nil) the refusal and wakes the waiting callers.
+func (g *seqGate) refuse(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.changed.L = &g.mu
+	g.refusal = err
+	g.changed.Broadcast()
+}
+
 type session struct {
 	mu          sync.Mutex
 	conn        net.Conn
 	r           *bufio.Reader
 	tx          int
-	state       string // "no session" | "started" | "break" | "stopping" | "unknown"
-	lostTx      int    // continuation command that failed without a reply; 0 if none
+	state       string // "no session" | "started" | "break" | "stopping"; read it with stateLocked
 	file        string // current location, host path
 	line        int
 	excClass    string // exception class or PHP error from the last break, "" otherwise
@@ -243,17 +326,22 @@ type session struct {
 
 	// Concurrency: seqMu is a read lock for single commands and a write lock for
 	// a multi-command sequence such as a temporary feature_set, so no other
-	// command runs while the depth is changed. wmu serializes the actual conn.Write of every
+	// command runs while the depth is changed. It refuses its callers while a
+	// continuation command has no reply. wmu serializes the actual conn.Write of every
 	// command (and nothing else). Reading is owned by one reader goroutine per
 	// connection, which routes each <response> to its waiter by transaction_id.
 	// rmu guards the reader bookkeeping below. The command's conn and tx are
 	// read/written under mu so adopt (which holds mu for the whole handshake) is
-	// race-free.
-	seqMu      sync.RWMutex
+	// race-free. Lock order: mu, then rmu; seqGate.mu is a leaf.
+	seqMu      seqGate
 	wmu        sync.Mutex
 	rmu        sync.Mutex
 	readerConn net.Conn        // the connection the current reader serves; nil when no reader runs
 	waiters    map[int]*waiter // transaction_id -> waiting command
+	// contTx is the continuation command of readerConn that has no reply yet, 0
+	// if none. The state is "running" while its waiter is registered, and
+	// "unknown" after the command failed at the skipped-packet limit.
+	contTx int
 
 	// acceptedConn is the freshly accepted engine connection between Accept and
 	// adopt taking it over. A caller cancellation closes it so a late adopt
@@ -712,6 +800,7 @@ func (s *session) adoptAccepted(attempt *acceptAttempt, conn net.Conn) {
 // adoptLocked takes over conn while s.mu is already held.
 func (s *session) adoptLocked(conn net.Conn) {
 	s.acceptedConn = nil
+	s.endContinuation()
 	if s.conn != nil {
 		s.conn.Close()
 	}
@@ -817,7 +906,7 @@ func (s *session) dropLocked() {
 		s.conn = nil
 	}
 	s.state = "no session"
-	s.lostTx = 0
+	s.endContinuation()
 	s.clearLocationLocked()
 	s.excClass, s.excCode, s.excMsg = "", "", ""
 	s.shutdown = false
@@ -929,7 +1018,9 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 // cmd sends one DBGp command and returns its response. It does not hold s.mu
 // while waiting, so another MCP call (e.g. pause) can run at the same time.
 func (s *session) cmd(name, args string) (*xResp, string, error) {
-	s.seqMu.RLock()
+	if err := s.seqMu.RLockPaused(); err != nil {
+		return nil, "", err
+	}
 	defer s.seqMu.RUnlock()
 	return s.cmdLocked(name, args, 0)
 }
@@ -962,7 +1053,9 @@ func (s *session) cmdLocked(name, args string, timeout time.Duration) (*xResp, s
 // of conn is no longer running. Use it for arguments that are valid only in one
 // engine session, such as breakpoint ids.
 func (s *session) cmdOn(conn net.Conn, name, args string) (*xResp, string, error) {
-	s.seqMu.RLock()
+	if err := s.seqMu.RLockPaused(); err != nil {
+		return nil, "", err
+	}
 	defer s.seqMu.RUnlock()
 	return s.cmdOnLocked(conn, name, args, 0)
 }
@@ -988,6 +1081,11 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 	s.tx++
 	tx := s.tx
 	s.waiters[tx] = w
+	if w.continuation {
+		// Set before the write, so the reply cannot come first.
+		s.contTx = tx
+		s.seqMu.refuse(errScriptRunning)
+	}
 	s.rmu.Unlock()
 
 	line := name + " -i " + strconv.Itoa(tx)
@@ -1004,6 +1102,9 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 	s.wmu.Unlock()
 	if werr != nil {
 		s.removeWaiter(tx, w)
+		if w.continuation {
+			s.endContinuation() // never sent
+		}
 		close(w.done)
 		s.dropConn(conn)
 		return nil, "", werr
@@ -1048,7 +1149,11 @@ func (s *session) finishRead(name, wantTx string, res readResult) (*xResp, strin
 	if r.XMLName.Local != "response" || r.TransactionID != wantTx {
 		return nil, res.xml, fmt.Errorf("%s: unexpected DBGp packet <%s transaction_id=%q>", name, r.XMLName.Local, r.TransactionID)
 	}
-	s.applyResp(&r)
+	// The reader has applied the reply of a continuation command already; a
+	// newer one may run by now.
+	if !isContinuation(name) {
+		s.applyResp(&r)
+	}
 	return &r, res.xml, r.err(name)
 }
 
@@ -1116,6 +1221,7 @@ func (s *session) startReader(conn net.Conn, r *bufio.Reader) {
 	previous := s.waiters
 	s.readerConn = conn
 	s.waiters = make(map[int]*waiter)
+	s.setContLocked(0, nil)
 	s.rmu.Unlock()
 	for _, w := range previous {
 		deliver(w, readResult{err: fmt.Errorf("connection closed")})
@@ -1142,14 +1248,13 @@ func (s *session) readLoop(conn net.Conn, r *bufio.Reader) {
 			continue
 		}
 		if resp.XMLName.Local == "response" && resp.TransactionID != "" {
+			// Before the delivery: the command must find the new state.
+			s.settleContinuation(conn, &resp)
 			if s.deliverResponse(conn, resp.TransactionID, xmlStr) {
 				continue
 			}
 		}
 		log.Printf("dropping DBGp packet while waiting: <%s transaction_id=%q>", resp.XMLName.Local, resp.TransactionID)
-		if resp.XMLName.Local == "response" {
-			s.applyLostReply(conn, &resp)
-		}
 		// A delivered response does not reach this line; every dropped packet counts.
 		s.countSkipped(conn)
 	}
@@ -1180,9 +1285,8 @@ func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
 
 // countSkipped counts one dropped packet against every pending command and
 // fails the commands that reached maxSkippedPackets. A later reply for a failed
-// command finds no waiter, so it is dropped too. For a continuation command the
-// state becomes "unknown" here, in the reader, so that it is set before the
-// reader can see the late reply.
+// command finds no waiter, so it is dropped too. For a continuation command,
+// contTx stays set without a waiter, which makes the state "unknown".
 func (s *session) countSkipped(conn net.Conn) {
 	s.rmu.Lock()
 	if s.readerConn != conn {
@@ -1195,32 +1299,65 @@ func (s *session) countSkipped(conn net.Conn) {
 		if w.skipped >= maxSkippedPackets {
 			stuck[tx] = w
 			delete(s.waiters, tx)
+			if w.continuation {
+				s.seqMu.refuse(errStateUnknown)
+			}
 		}
 	}
 	s.rmu.Unlock()
 	for tx, w := range stuck {
-		if w.continuation {
-			s.mu.Lock()
-			if s.conn == conn {
-				s.state, s.lostTx = "unknown", tx
-				s.clearLocationLocked()
-			}
-			s.mu.Unlock()
-		}
 		deliver(w, readResult{err: fmt.Errorf("no response with transaction_id %d %w", tx, errSkippedLimit)})
 	}
 }
 
-// applyLostReply records the state of the late reply to a continuation command
-// that already failed. No command receives the reply.
-func (s *session) applyLostReply(conn net.Conn, r *xResp) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.conn != conn || s.lostTx == 0 || r.TransactionID != strconv.Itoa(s.lostTx) {
+// settleContinuation ends the running state when r is the reply to the
+// continuation command, also a late reply to one that already failed. The new
+// state is visible before other commands are accepted again.
+func (s *session) settleContinuation(conn net.Conn, r *xResp) {
+	// Other replies must not wait for mu here.
+	s.rmu.Lock()
+	mine := s.contTx != 0 && r.TransactionID == strconv.Itoa(s.contTx)
+	s.rmu.Unlock()
+	if !mine {
 		return
 	}
-	s.lostTx = 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	if s.conn != conn || s.readerConn != conn || s.contTx == 0 || r.TransactionID != strconv.Itoa(s.contTx) {
+		return
+	}
 	s.applyRespLocked(r)
+	s.setContLocked(0, nil)
+}
+
+// setContLocked records the continuation command without a reply and what
+// seqMu answers meanwhile. Caller holds s.rmu.
+func (s *session) setContLocked(tx int, refusal error) {
+	s.contTx = tx
+	s.seqMu.refuse(refusal)
+}
+
+func (s *session) endContinuation() {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	s.setContLocked(0, nil)
+}
+
+// stateLocked is the state of the session, including a continuation command
+// without a reply. Caller holds s.mu.
+func (s *session) stateLocked() string {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	switch {
+	case s.contTx == 0:
+		return s.state
+	case s.waiters[s.contTx] != nil:
+		return "running"
+	default:
+		return "unknown"
+	}
 }
 
 // failWaiters fails every registered waiter with err and clears the table.
@@ -1232,6 +1369,11 @@ func (s *session) failWaiters(conn net.Conn, err error, xmlStr string) {
 	}
 	ws := s.waiters
 	s.waiters = make(map[int]*waiter)
+	// The packet may be the reply to the continuation command, so keep the
+	// previous state. After the limit failure, only its own reply ends it.
+	if w := ws[s.contTx]; w != nil {
+		s.setContLocked(0, nil)
+	}
 	s.rmu.Unlock()
 	for _, w := range ws {
 		deliver(w, readResult{xml: xmlStr, err: err})
@@ -1249,6 +1391,7 @@ func (s *session) finishReader(conn net.Conn, err error) {
 	ws := s.waiters
 	s.waiters = nil
 	s.readerConn = nil
+	s.setContLocked(0, nil)
 	s.rmu.Unlock()
 
 	s.mu.Lock()
@@ -1330,8 +1473,11 @@ func (s *session) clearLocationLocked() {
 	s.file, s.line = "", 0
 }
 
+// location is the paused location, "-" if there is none or the last one is
+// stale. Caller holds s.mu.
 func (s *session) location() string {
-	if s.file == "" {
+	state := s.stateLocked()
+	if s.file == "" || state == "running" || state == "unknown" {
 		return "-"
 	}
 	return fmt.Sprintf("%s:%d", s.file, s.line)
@@ -1340,7 +1486,7 @@ func (s *session) location() string {
 func (s *session) Status() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.state, s.location(), len(s.pending))
+	return fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.stateLocked(), s.location(), len(s.pending))
 }
 
 // validateHit checks the hit_value and hit_condition pair shared by line and
@@ -1365,26 +1511,33 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 // b in the engine, and reports applied=true with the engine id. The id is
 // recorded only while the connection that issued it is still current. If that
 // connection was replaced or ended, adopt did not see b, so it is set again on
-// the new session or stays queued.
-func (s *session) addBreakpoint(b bp) (_ bp, applied bool, _ error) {
+// the new session or stays queued. While the script runs, b is only queued and
+// note tells the caller why the current session does not get it.
+func (s *session) addBreakpoint(b bp) (_ bp, applied bool, note string, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.conn != nil && (s.state == "started" || s.state == "break") {
+	for s.conn != nil && (s.stateLocked() == "started" || s.stateLocked() == "break") {
 		conn := s.conn
 		s.mu.Unlock()
 		r, _, err := s.cmdOn(conn, "breakpoint_set", b.setArgs())
 		s.mu.Lock()
-		if err != nil && (s.conn == conn || s.conn == nil) {
-			return b, false, err
+		if isRefusal(err) {
+			continue // a run started meanwhile
 		}
-		if s.conn == conn {
+		if err != nil && (s.conn == conn || s.conn == nil) {
+			return b, false, "", err
+		}
+		if err == nil && s.conn == conn {
 			b.id = r.ID
 			s.pending = append(s.pending, b)
-			return b, true, nil
+			return b, true, "", nil
 		}
 	}
+	if state := s.stateLocked(); state == "running" || state == "unknown" {
+		note = fmt.Sprintf("\nnote: not set in the current session because the script is running (state=%s); to use it there, call breakpoint_remove %s and set it again at the next stop", state, b.qid)
+	}
 	s.pending = append(s.pending, b)
-	return b, false, nil
+	return b, false, note, nil
 }
 
 func (s *session) SetBreakpoint(b bp) (string, error) {
@@ -1408,12 +1561,12 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	b, applied, err := s.addBreakpoint(b)
+	b, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s", b.qid, b.describe(identity), note), nil
+		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s%s", b.qid, b.describe(identity), note, queuedNote), nil
 	}
 	return fmt.Sprintf("breakpoint set id=%s %s%s", b.id, b.describe(identity), note), nil
 }
@@ -1439,12 +1592,12 @@ func (s *session) SetExceptionBreakpoint(name string, hitValue int, hitCond stri
 	s.nextQID++
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
-	b, applied, err := s.addBreakpoint(b)
+	b, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)", name), nil
+		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)%s", name, queuedNote), nil
 	}
 	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)", b.id, name), nil
 }
@@ -1487,12 +1640,12 @@ func (s *session) SetFunctionBreakpoint(function, class, on string, hitValue int
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	b, applied, err := s.addBreakpoint(b)
+	b, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("function breakpoint queued %s (applied on next session)", b.describe(identity)), nil
+		return fmt.Sprintf("function breakpoint queued %s (applied on next session)%s", b.describe(identity), queuedNote), nil
 	}
 	return fmt.Sprintf("function breakpoint set id=%s %s", b.id, b.describe(identity)), nil
 }
@@ -1616,10 +1769,25 @@ func (s *session) BreakpointClearAll() (string, error) {
 	s.mu.Unlock()
 	// If a session is active, tell the engine to drop each applied breakpoint.
 	// The ids belong to conn: a replacement engine must not receive them.
-	for _, p := range pending {
-		if conn != nil && p.id != "" {
-			s.cmdOn(conn, "breakpoint_remove", "-d "+p.id) //nolint:errcheck // best-effort cleanup
+	if conn != nil && slices.ContainsFunc(pending, func(p bp) bool { return p.id != "" }) {
+		if err := s.seqMu.RLockPaused(); err != nil {
+			// The engine keeps them, so the list must keep them too.
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.conn != conn {
+				for i := range pending {
+					pending[i].id = ""
+				}
+			}
+			s.pending = append(pending, s.pending...)
+			return "", err
 		}
+		for _, p := range pending {
+			if p.id != "" {
+				s.cmdOnLocked(conn, "breakpoint_remove", "-d "+p.id, 0) //nolint:errcheck // best-effort cleanup
+			}
+		}
+		s.seqMu.RUnlock()
 	}
 	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
 	s.mu.Lock()
@@ -1675,11 +1843,14 @@ func (s *session) WatchClear() (string, error) {
 // WatchList lists the watch expressions. When a session is paused, it also
 // evaluates each watch and shows the values.
 func (s *session) WatchList() (string, error) {
-	s.seqMu.RLock()
-	defer s.seqMu.RUnlock()
+	// A running script only refuses the values, not the list.
+	refused := s.seqMu.RLockPaused()
+	if refused == nil {
+		defer s.seqMu.RUnlock()
+	}
 	s.mu.Lock()
 	ws := append([]watch(nil), s.watches...)
-	paused := s.conn != nil && s.state == "break"
+	paused := refused == nil && s.conn != nil && s.state == "break"
 	s.mu.Unlock()
 	if len(ws) == 0 {
 		return "(no watches)", nil
@@ -1769,16 +1940,12 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	if cmd == "break" {
 		r, _, err = s.cmdWithin("break", "", 0)
 	} else {
-		s.seqMu.Lock()
-		defer s.seqMu.Unlock()
-		// Checked under seqMu, after any earlier continuation has ended. The
-		// engine would queue cmd and resume the script past its next stop.
-		s.mu.Lock()
-		state := s.state
-		s.mu.Unlock()
-		if state == "unknown" {
-			return "", fmt.Errorf("%s: state=unknown, the script may still be running; use status, pause, stop or detach", cmd)
+		// Refused while a continuation has no reply: the engine would queue cmd
+		// and resume the script past its next stop.
+		if err := s.seqMu.LockPaused(); err != nil {
+			return "", fmt.Errorf("%s: %w", cmd, err)
 		}
+		defer s.seqMu.Unlock()
 		r, _, err = s.cmdLocked(cmd, "", 0)
 	}
 	if err != nil {
@@ -1873,7 +2040,9 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 	// Hold the write lock across breakpoint_set, run and breakpoint_remove so
 	// no other command runs between them. Pause (break) bypasses seqMu and can
 	// still interrupt the pending run.
-	s.seqMu.Lock()
+	if err := s.seqMu.LockPaused(); err != nil {
+		return "", fmt.Errorf("run_to_line: %w", err)
+	}
 	defer s.seqMu.Unlock()
 	s.mu.Lock()
 	if s.conn == nil || (s.state != "started" && s.state != "break") {
@@ -1896,7 +2065,8 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 	// and still armed when another breakpoint stopped first.
 	if id != "" {
 		s.mu.Lock()
-		paused := s.conn == conn && (s.state == "break" || s.state == "started")
+		state := s.stateLocked()
+		paused := s.conn == conn && (state == "break" || state == "started")
 		s.mu.Unlock()
 		if paused {
 			_, _, _ = s.cmdOnLocked(conn, "breakpoint_remove", "-d "+id, 0)
@@ -2022,7 +2192,9 @@ func (s *session) Context(stackDepth, context int) (string, error) {
 	}
 	// Hold the read lock across the shutdown check and context_get, so a
 	// concurrent step cannot reach a Fatal error break in between.
-	s.seqMu.RLock()
+	if err := s.seqMu.RLockPaused(); err != nil {
+		return "", err
+	}
 	defer s.seqMu.RUnlock()
 	s.mu.Lock()
 	shutdown := s.shutdown
@@ -2068,7 +2240,9 @@ func (s *session) evalPropLocked(expr string) (*xProp, error) {
 }
 
 func (s *session) Eval(expr string) (string, error) {
-	s.seqMu.RLock()
+	if err := s.seqMu.RLockPaused(); err != nil {
+		return "", err
+	}
 	defer s.seqMu.RUnlock()
 	p, err := s.evalPropLocked(expr)
 	if err != nil {
@@ -2087,7 +2261,9 @@ func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, con
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("name must not contain NUL")
 	}
-	s.seqMu.Lock()
+	if err := s.seqMu.LockPaused(); err != nil {
+		return "", err
+	}
 	defer s.seqMu.Unlock()
 	s.mu.Lock()
 	shutdown := s.shutdown
@@ -2498,7 +2674,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		}
 	}
 	s.mu.Lock()
-	state := s.state
+	state := s.stateLocked()
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {
 		// Script ran to completion — collect command output. waitForCommand

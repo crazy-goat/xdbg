@@ -258,7 +258,7 @@ client adds a prefix: opencode shows `xdbg_status`, Claude Code shows
 
 ### `xdbg_status()`
 Returns the current debugger state (`no session`, `started`, `break`,
-`stopping`, `unknown`), the file and line where execution is paused (or `-` when
+`running`, `stopping`, `unknown`), the file and line where execution is paused (or `-` when
 not paused), and the number of breakpoints xdbg knows (queued and applied). The
 reply has three lines: `state=…`, `location=…`, `breakpoints=N`. Use it as the
 first call after firing a request or running a command to see whether the
@@ -266,20 +266,25 @@ session was adopted and where the engine stopped. It's safe to call any time,
 with or without an active session. It does not advance execution or mutate
 state.
 
-The state is `unknown` when `run`, `step_*` or `run_to_line` failed with
-`no response with transaction_id … after 1000 other packets`. The script may
-still be running. The session stays open, and the state becomes correct again
-when the late reply arrives. To get out of this state, wait and call
-`xdbg_status` again, call `xdbg_pause` to interrupt the script, or call
-`xdbg_stop` or `xdbg_detach` to end the session. In this state, xdbg refuses
-`xdbg_run`, `xdbg_step_into`, `xdbg_step_over`, `xdbg_step_out` and
-`xdbg_run_to_line`, only queues new breakpoints for the next session, and does
-not evaluate watches. Other commands that need the engine (for example
-`xdbg_stack`, `xdbg_context`, `xdbg_eval`, `xdbg_property_get`,
-`xdbg_property_set` and `xdbg_breakpoint_list`) have no timeout: they wait until
-the script stops. Call `xdbg_pause` to make it stop. After `xdbg_run_to_line`
-fails this way, its temporary breakpoint may still be set; the error gives its
-id for `xdbg_breakpoint_remove`.
+| State | Meaning | Allowed | How to leave it |
+|---|---|---|---|
+| `no session` | No engine is connected. | `request`, `request_from_files`, `run_command`, `listen`. Breakpoints are queued, listed and removed locally. Watch tools. Other engine commands return `no active session`. | An engine connects. |
+| `started` | The script is paused at its start. | All engine commands (`stack` is empty), `run`, `step_*`, `run_to_line`, breakpoint and watch tools. | `run`, `step_*`, `run_to_line`, `detach`, `stop`. |
+| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `pause`, `stop`, `detach`, watch tools (`watch_list` shows no values). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives, or `pause`, `stop`, `detach`. |
+| `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
+| `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
+| `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`. The script may still be running. | As `running`. | The late reply arrives, or `pause`, `stop`, `detach`. |
+
+In `running` and `unknown`, the other commands that need the engine (`stack`,
+`context`, `eval`, `property_get`, `property_set`, `breakpoint_list`, `run`,
+`step_*`, `run_to_line`, and a removal of a breakpoint that the engine has)
+return an error at once and send nothing. The error is
+`the script is running; use pause, or wait for the pending call`, or in
+`unknown`, `state=unknown, the script may still be running; use status, pause, stop or detach`.
+`run`, `step_*` and `run_to_line` put their tool name before it. A refused
+`breakpoint_clear` removes nothing. After `run_to_line` fails at the packet
+limit, its temporary breakpoint may still be set; the error gives its id for
+`xdbg_breakpoint_remove`.
 
 ### `xdbg_set_breakpoint(string file, int line, string? condition, int? hit_value, string? hit_condition)`
 `file` is a host path (absolute or project-relative, auto-translated to the
@@ -289,6 +294,11 @@ id is returned. If no session is active, the breakpoint is queued and applied
 automatically on the next session (the next `xdbg_request`,
 `xdbg_request_from_files`, `xdbg_run_command` or `xdbg_listen`). Multiple
 breakpoints can be set before triggering the request; xdbg sends them to the engine when it connects.
+In a session in state `running` or `unknown`, the breakpoint is only queued and
+the current session does not get it. The reply says so and gives the handle: to
+use the breakpoint in this session, remove it and set it again at the next stop.
+This also applies to `xdbg_set_exception_breakpoint` and
+`xdbg_set_function_breakpoint`.
 The queued reply includes a stable local handle, such as `q1`, `q2`, or `q3`.
 Use this handle to remove the breakpoint without an active session.
 The handle stays the same across sessions and xdbg does not reuse it in the same process.

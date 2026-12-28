@@ -351,11 +351,11 @@ func waitBlocked(t *testing.T, reason, method string) {
 	t.Fatalf("%s did not block on %s", method, reason)
 }
 
-// waitBlockedOnSeq waits until method is blocked on the seqMu read lock, that
+// waitBlockedOnSeq waits until method is blocked on seqMu, that
 // is, after it took its snapshot and before it sends.
 func waitBlockedOnSeq(t *testing.T, method string) {
 	t.Helper()
-	waitBlocked(t, "sync.RWMutex.RLock", method)
+	waitBlocked(t, "sync.Cond.Wait", method)
 }
 
 // replaceSession makes s adopt a new engine, which applies the pending
