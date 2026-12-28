@@ -35,7 +35,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
 | **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"`, then `xdbg_run` stops at the breakpoint |
 | **Host ↔ container paths** | Breakpoints need container paths; stacks show container paths | Set breakpoints with host paths; stacks come back as host paths |
 | **Port conflicts** | Two debuggers fight over 9003 | A brief listen detects a holder on the same or an overlapping address and lsof names it; xdbg waits up to 10 s for its turn, then tells you who's blocking |
-| **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`); releases as soon as Xdebug connects — PhpStorm, browser Xdebug, and other tools work freely between calls |
+| **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`); releases when the first connection is set up — PhpStorm, browser Xdebug, and other tools work freely between calls |
 
 ## How it works (30-second version)
 
@@ -47,10 +47,16 @@ plus CLI/Symfony command debugging and host↔container path translation.
 3. The MCP server is one long-lived process, so the session survives across
    tool calls. Your agent sets a breakpoint, fires the request, inspects
    variables, steps — all in one conversation.
-4. The DBGp port is **ephemeral** — bound only during a tool call and released
-   as soon as Xdebug connects, so the port is free again while the session is
-   still being driven. Between calls, port 9003 is free for PhpStorm, browser
-   Xdebug, or any other debugger.
+4. The DBGp port is **ephemeral** — bound only during a tool call. xdbg
+   releases it when the setup of the first connection ends (with no
+   breakpoints, when the script ends) or when the tool call times out, so the
+   port is free again while the session is still being driven. Between calls,
+   port 9003 is free for PhpStorm, browser Xdebug, or any other debugger.
+
+xdbg debugs one connection at a time. Extra connections that arrive while the
+port is open are accepted, logged and closed, and their script runs on without a
+debugger; [`xdbg_status`](#xdbg_status) counts them. Connections that arrive
+while the port is closed are refused by the OS: xdbg cannot see or count them.
 
 DBGp packets have a maximum payload length of 64 MiB and must end with NUL.
 If a packet has an invalid length or terminator, xdbg closes the engine
@@ -260,7 +266,13 @@ client adds a prefix: opencode shows `xdbg_status`, Claude Code shows
 Returns the current debugger state (`no session`, `started`, `break`,
 `running`, `stopping`, `unknown`), the file and line where execution is paused (or `-` when
 not paused), and the number of breakpoints xdbg knows (queued and applied). The
-reply has three lines: `state=…`, `location=…`, `breakpoints=N`. Use it as the
+reply has three lines: `state=…`, `location=…`, `breakpoints=N`. After xdbg
+rejected an extra connection, it has two more lines: `rejected=N` (since the
+xdbg process started) and `last_rejected=…` with the time, `fileuri`, `appid`
+and `idekey` of the last one, for example
+`last_rejected=10:41:07 file:///var/www/app/public/index.php appid=123 idekey=PHPSTORM`.
+`fileuri=?` in the log, or `?` here, means that xdbg could not read its `<init>`
+packet. Use it as the
 first call after firing a request or running a command to see whether the
 session was adopted and where the engine stopped. It's safe to call any time,
 with or without an active session. It does not advance execution or mutate
@@ -764,7 +776,7 @@ For example, `{name:"$arr['a b']", value:"99"}` changes the array entry with the
 
 ### `xdbg_detach()`
 Detaches from the engine: lets the script finish on its own and drops the
-session. xdbg closes the DBGp connection (the listener on port 9003 already closed when Xdebug connected). Use it when you're done
+session. xdbg closes the DBGp connection (the listener on port 9003 already closed after the setup of the session). Use it when you're done
 debugging but want the request/command to complete normally. Returns
 `detached`.
 
