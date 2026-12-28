@@ -313,6 +313,8 @@ Pass the original path to `set_breakpoint`, for example `{file: "my dir/a b.php"
 Do not percent-encode the path or add DBGp quotes.
 xdbg encodes file URIs and shows decoded host paths in locations and stacks.
 Plain paths retain literal percent sequences, such as `%20` in a filename.
+Xdebug shows a backslash in a filename as `/` in locations and stacks
+(observed with PHP 8.3.15 and Xdebug 3.3.2). So `a/b.php` can be the file `a\b.php`.
 
 Use `property_get` with `{name: "$arr['a b']"}` to read an array entry with a space in its key.
 Use `property_set` with `{name: "$arr['a b']", value: "99"}` to change that entry.

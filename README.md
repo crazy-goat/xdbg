@@ -231,6 +231,9 @@ Pass the original path, for example `my dir/a b.php`; do not percent-encode it.
 xdbg encodes file URIs for DBGp and decodes engine file URIs for host locations and stacks.
 Plain paths retain literal percent sequences, so a filename such as `literal%20.php` stays unchanged.
 
+Xdebug changes each backslash in a filename to `/` in its reply URIs (observed with PHP 8.3.15 and Xdebug 3.3.2).
+So `status`, `run` and `stack` show a file with the name `a\b.php` as `a/b.php`, and xdbg cannot restore the name.
+
 With a non-empty `--docker-root`, xdbg translates only the root itself and paths inside it.
 For example, local root `/home/dev/app` does not match `/home/dev/application/x.php`.
 xdbg uses POSIX path rules to clean roots and input paths before root comparisons and suffix extraction.
