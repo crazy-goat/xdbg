@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- `run_command` now cancels the command when the Xdebug connection times out or the DBGp handshake fails, and returns the output so far with the error. It kills the local `--container-exec` process group; a process that it started inside the container can still be running, and the error says so. A command with an established session, such as one paused at a breakpoint, stays alive (#94)
+- A child that keeps the output pipe open no longer blocks the `run_command` reply: xdbg stops reading 1 s after the command exits or is killed. The `run_command` output is now limited to its last 64 KiB (#94)
 - Binding a free fixed DBGp port no longer runs `lsof`, which took about 0.4-0.8 s on macOS for every `listen`, `request` and `run_command`. xdbg now first tries to listen on each conflicting address, and runs `lsof` only when that finds the port taken (#108)
 - A stalled `lsof` can no longer block the DBGp port check: each `lsof` run stops at the end of the port wait, but always gets at least 2 s and never more than 5 s. When `lsof` is stopped, the port is reported as busy without a holder name (#108)
 - `breakpoint_clear`, `breakpoint_remove` and the temporary breakpoint cleanup of `run_to_line` no longer send engine breakpoint ids of a previous session to a replacement engine. When the session is replaced during `breakpoint_clear`, the reply adds a note; breakpoints of the new session stay (#87)

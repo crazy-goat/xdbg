@@ -170,7 +170,7 @@ detail, nested values, or superglobals.
 
 - **One tool call** — you don't need to coordinate with the user to launch the command separately.
 - **Output available** — if the command finishes without breakpoints, you see the full stdout/stderr.
-- **Timeout handling** — `run_command` waits for the Xdebug connection, not forever.
+- **Timeout handling** — `run_command` waits for the Xdebug connection, not forever. On a timeout or a failed handshake it kills the local command and returns the output so far. The process inside the container can still be running (`docker exec` does not stop it), so check for it before you run a command with side effects again.
 
 ### When `run_command` is NOT suitable
 
