@@ -42,8 +42,8 @@ func callAsync(call func() (string, error)) <-chan string {
 func startRun(t *testing.T) (s *session, eng *fakeEngine, runTx string, run <-chan string) {
 	t.Helper()
 	s, eng = newActiveSession(t, "break")
-	s.file, s.line = "/l/a.php", 3
-	s.pending = []bp{{file: "/d/a.php", line: 3, id: "3", qid: "q1"}}
+	s.cur.file, s.cur.line = "/l/a.php", 3
+	s.pending = []bp{applied(s, "3", bp{file: "/d/a.php", line: 3, qid: "q1"})}
 	run = callAsync(func() (string, error) { return s.step("run", false) })
 	_, runTx = eng.readCmd()
 	return s, eng, runTx, run
@@ -110,7 +110,7 @@ func TestCommandsWhileRunning(t *testing.T) {
 	if _, err := s.WatchClear(); err != nil {
 		t.Error(err)
 	}
-	if ids := []string{s.pending[0].id, s.pending[0].qid}; !slices.Equal(ids, []string{"3", "q1"}) {
+	if ids := []string{engineIDAt(s, 0), s.pending[0].qid}; !slices.Equal(ids, []string{"3", "q1"}) {
 		t.Errorf("applied breakpoint = %v; want it kept", ids)
 	}
 
@@ -161,10 +161,10 @@ func TestStatusAfterRunEnds(t *testing.T) {
 			if got := s.Status(); got != tc.want {
 				t.Errorf("status = %q; want %q", got, tc.want)
 			}
-			if err := s.seqMu.LockPaused(); err != nil {
+			if err := s.cur.seqMu.LockPaused(); err != nil {
 				t.Errorf("commands are still refused: %v", err)
 			} else {
-				s.seqMu.Unlock()
+				s.cur.seqMu.Unlock()
 			}
 		})
 	}
@@ -226,9 +226,9 @@ func TestSessionReplacedWhileRunning(t *testing.T) {
 	if got := s.Status(); !strings.HasPrefix(got, "state=started\n") {
 		t.Errorf("status = %q; want the new session", got)
 	}
-	s.rmu.Lock()
-	contTx := s.contTx
-	s.rmu.Unlock()
+	s.cur.rmu.Lock()
+	contTx := s.cur.contTx
+	s.cur.rmu.Unlock()
 	if contTx != 0 {
 		t.Errorf("contTx = %d on the new connection; want 0", contTx)
 	}
@@ -245,7 +245,7 @@ func TestSessionReplacedWhileRunning(t *testing.T) {
 func TestWaitingCallIsRefusedWhenRunStarts(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	got := make(chan string, 1)
-	s.seqMu.Lock()
+	s.cur.seqMu.Lock()
 	waiting := callAsync(func() (string, error) { return s.Eval("1") })
 	waitBlockedOnSeq(t, "Eval")
 	writer := callAsync(func() (string, error) { return s.PropertyGet("$a", 0, 0, 1, 10, 0) })
@@ -263,7 +263,7 @@ func TestWaitingCallIsRefusedWhenRunStarts(t *testing.T) {
 	}
 	eng.send(xmlProlog + withTx(`<response command="run" status="break"/>`, tx))
 	await(t, got)
-	s.seqMu.Unlock()
+	s.cur.seqMu.Unlock()
 }
 
 // The reply has arrived but run still reads the locals: a call waits for it

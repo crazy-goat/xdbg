@@ -49,11 +49,10 @@ func newActivePipe(t *testing.T) (*session, *fakeEngine) {
 	t.Helper()
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	return s, eng
 }
 
@@ -176,13 +175,13 @@ func (e *fakeEngine) drain() {
 func TestReadPacketNegativeLength(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.r = bufio.NewReader(conn)
+	s.cur.r = bufio.NewReader(conn)
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	go func() {
 		_, _ = eng.conn.Write([]byte("-1\x00"))
 	}()
 
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err == nil || !strings.Contains(err.Error(), "bad length -1") || got != "" {
 		t.Fatalf("readPacket = %q, %v; want a negative length error", got, err)
 	}
@@ -193,13 +192,13 @@ func TestReadPacketTooLarge(t *testing.T) {
 		t.Run(length, func(t *testing.T) {
 			eng, conn := newPipe(t)
 			s := newSession("/l", "/d")
-			s.r = bufio.NewReader(conn)
+			s.cur.r = bufio.NewReader(conn)
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 			go func() {
 				_, _ = eng.conn.Write([]byte(length + "\x00"))
 			}()
 
-			got, err := s.readPacket()
+			got, err := s.cur.readPacket()
 			if err == nil || !strings.Contains(err.Error(), "max 67108864") || got != "" {
 				t.Fatalf("readPacket = %q, %v; want an error that names the maximum length", got, err)
 			}
@@ -210,13 +209,13 @@ func TestReadPacketTooLarge(t *testing.T) {
 func TestReadPacketEmptyLength(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.r = bufio.NewReader(conn)
+	s.cur.r = bufio.NewReader(conn)
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	go func() {
 		_, _ = eng.conn.Write([]byte("\x00"))
 	}()
 
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err == nil || !strings.Contains(err.Error(), "bad length") || got != "" {
 		t.Fatalf("readPacket = %q, %v; want an empty length error", got, err)
 	}
@@ -234,14 +233,14 @@ func TestReadPacketMissingTrailingNul(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, conn := newPipe(t)
 			s := newSession("/l", "/d")
-			s.r = bufio.NewReader(conn)
+			s.cur.r = bufio.NewReader(conn)
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 			go func() {
 				_, _ = eng.conn.Write([]byte(tc.packet))
 				_ = eng.conn.Close()
 			}()
 
-			got, err := s.readPacket()
+			got, err := s.cur.readPacket()
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || got != "" {
 				t.Fatalf("readPacket = %q, %v; want %q", got, err, tc.wantErr)
 			}
@@ -255,11 +254,10 @@ func TestReadPacketMissingTrailingNul(t *testing.T) {
 func TestRawLockedBadLengthClosesConn(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	go func() {
 		_, _ = bufio.NewReader(eng.conn).ReadString(0) // wait for eval
 		_, _ = eng.conn.Write([]byte("-1\x00"))
@@ -269,8 +267,8 @@ func TestRawLockedBadLengthClosesConn(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "bad length -1") || r != nil || raw != "" {
 		t.Fatalf("cmd = %+v, %q, %v; want a negative length error", r, raw, err)
 	}
-	if s.state != "no session" || s.conn != nil {
-		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	if s.cur.state != "no session" || s.cur.live() {
+		t.Fatalf("state = %q, conn nil = %v", s.cur.state, !s.cur.live())
 	}
 	_ = eng.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := eng.conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
@@ -281,10 +279,9 @@ func TestRawLockedBadLengthClosesConn(t *testing.T) {
 func TestRawLockedMalformedResponse(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
-	s.startReader(conn, s.r)
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
+	s.cur.startReader()
 	go func() {
 		_, _ = bufio.NewReader(eng.conn).ReadString(0)                  // wait for eval
 		eng.send(xmlProlog + `<response command="eval" status="break"`) // truncated XML
@@ -300,37 +297,35 @@ func TestRawLockedMalformedResponse(t *testing.T) {
 	if r != nil || !strings.Contains(raw, "<response") {
 		t.Fatalf("want nil response and the raw packet, got %+v / %q", r, raw)
 	}
-	if s.state != "started" {
-		t.Fatalf("a malformed response must not change the state, got %q", s.state)
+	if s.cur.state != "started" {
+		t.Fatalf("a malformed response must not change the state, got %q", s.cur.state)
 	}
 }
 
 func TestRawLockedWellFormedResponse(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.startReader(conn, s.r)
+	s.cur = newEngineConn(s, conn)
+	s.cur.startReader()
 	go func() {
 		_, _ = bufio.NewReader(eng.conn).ReadString(0) // wait for run
 		eng.send(xmlProlog + `<response command="run" transaction_id="1" status="break"/>`)
 	}()
 
 	r, _, err := s.cmd("run", "")
-	if err != nil || r == nil || r.Status != "break" || s.state != "break" {
-		t.Fatalf("got %+v, %v, state %q", r, err, s.state)
+	if err != nil || r == nil || r.Status != "break" || s.cur.state != "break" {
+		t.Fatalf("got %+v, %v, state %q", r, err, s.cur.state)
 	}
 }
 
 func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
-	s.file, s.line = "/l/a.php", 3
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
+	s.cur.file, s.cur.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
@@ -339,23 +334,22 @@ func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	}()
 
 	r, _, err := s.cmd("step_over", "")
-	if err != nil || r == nil || r.Status != "break" || s.state != "break" {
-		t.Fatalf("got %+v, %v, state %q", r, err, s.state)
+	if err != nil || r == nil || r.Status != "break" || s.cur.state != "break" {
+		t.Fatalf("got %+v, %v, state %q", r, err, s.cur.state)
 	}
-	if s.file != "/l/a.php" || s.line != 3 {
-		t.Fatalf("location = %s:%d; a skipped stream packet must not change it", s.file, s.line)
+	if s.cur.file != "/l/a.php" || s.cur.line != 3 {
+		t.Fatalf("location = %s:%d; a skipped stream packet must not change it", s.cur.file, s.cur.line)
 	}
 }
 
 func TestRawLockedSkipsNotify(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
-	s.file, s.line = "/l/a.php", 3
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
+	s.cur.file, s.cur.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<notify name="breakpoint_resolved"><message filename="file:///d/other.php" lineno="99"/></notify>`)
@@ -366,20 +360,19 @@ func TestRawLockedSkipsNotify(t *testing.T) {
 	if err != nil || r == nil || r.ID != "70001" {
 		t.Fatalf("got %+v, %v", r, err)
 	}
-	if s.file != "/l/a.php" || s.line != 3 {
-		t.Fatalf("location = %s:%d; a skipped notify must not change it", s.file, s.line)
+	if s.cur.file != "/l/a.php" || s.cur.line != 3 {
+		t.Fatalf("location = %s:%d; a skipped notify must not change it", s.cur.file, s.cur.line)
 	}
 }
 
 func TestRawLockedSkipsUnsolicitedResponse(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
-	s.file, s.line = "/l/a.php", 3
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
+	s.cur.file, s.cur.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<response command="frobnicate" transaction_id="1"><error code="4"><message>unimplemented command</message></error></response>`)
@@ -395,23 +388,22 @@ func TestRawLockedSkipsUnsolicitedResponse(t *testing.T) {
 	if err != nil || r == nil || len(r.Stacks) != 1 {
 		t.Fatalf("got %+v, %v; want one stack frame", r, err)
 	}
-	if s.state == "stopping" {
-		t.Fatalf("state = %q; an unsolicited response must not be adopted", s.state)
+	if s.cur.state == "stopping" {
+		t.Fatalf("state = %q; an unsolicited response must not be adopted", s.cur.state)
 	}
-	if s.file != "/l/a.php" || s.line != 3 {
-		t.Fatalf("location = %s:%d; an unsolicited response must not change it", s.file, s.line)
+	if s.cur.file != "/l/a.php" || s.cur.line != 3 {
+		t.Fatalf("location = %s:%d; an unsolicited response must not change it", s.cur.file, s.cur.line)
 	}
 }
 
 func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
-	s.file, s.line = "/l/a.php", 3
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
+	s.cur.file, s.cur.line = "/l/a.php", 3
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	go func() {
 		eng.readCmd()
 		eng.send(xmlProlog + `<response command="status" transaction_id="99" status="stopping"><message filename="file:///d/other.php" lineno="99"/></response>`)
@@ -422,22 +414,21 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	if err != nil || r == nil || r.Status != "break" {
 		t.Fatalf("got %+v, %v; want the real reply", r, err)
 	}
-	if s.state == "stopping" {
-		t.Fatalf("state = %q; a wrong transaction_id must not be adopted", s.state)
+	if s.cur.state == "stopping" {
+		t.Fatalf("state = %q; a wrong transaction_id must not be adopted", s.cur.state)
 	}
-	if s.file != "/l/a.php" || s.line != 3 {
-		t.Fatalf("location = %s:%d; a wrong transaction_id must not change it", s.file, s.line)
+	if s.cur.file != "/l/a.php" || s.cur.line != 3 {
+		t.Fatalf("location = %s:%d; a wrong transaction_id must not change it", s.cur.file, s.cur.line)
 	}
 }
 
 func TestRawLockedTooManySkippedPackets(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	go func() {
 		eng.readCmd()
 		for i := 0; i < maxSkippedPackets; i++ {
@@ -467,8 +458,8 @@ func TestRawLockedReturnsDBGpError(t *testing.T) {
 	if r == nil || r.Error == nil || r.Error.Code != "5" || raw != xmlProlog+response {
 		t.Fatalf("cmd = %+v, %q; want the parsed response and raw XML", r, raw)
 	}
-	if s.state != "break" || s.conn == nil || s.file != "/l/a.php" || s.line != 9 {
-		t.Fatalf("state = %q, conn nil = %v, location = %s", s.state, s.conn == nil, s.location())
+	if s.cur.state != "break" || !s.cur.live() || s.cur.file != "/l/a.php" || s.cur.line != 9 {
+		t.Fatalf("state = %q, conn nil = %v, location = %s", s.cur.state, !s.cur.live(), s.cur.location())
 	}
 	if _, err := s.Stack(); err != nil {
 		t.Fatalf("the session must remain usable after an engine error: %v", err)
@@ -497,8 +488,9 @@ func TestSetBreakpointEncodesPath(t *testing.T) {
 						t.Fatal(err)
 					}
 				} else {
-					s.conn, s.r, s.state = conn, bufio.NewReader(conn), "started"
-					s.startReader(conn, s.r)
+					s.cur = newEngineConn(s, conn)
+					s.cur.state = "started"
+					s.cur.startReader()
 				}
 				command := fmt.Sprintf("breakpoint_set -i %d -t line -f \"%s\" -n 3\x00", tx, tc.uri)
 				go func() {
@@ -521,7 +513,7 @@ func TestSetBreakpointEncodesPath(t *testing.T) {
 				} else if _, err := s.SetBreakpoint(bp{file: tc.file, line: 3}); err != nil {
 					t.Fatal(err)
 				}
-				if len(s.pending) != 1 || s.pending[0].id != "7" || s.pending[0].file != "/d/"+tc.file {
+				if len(s.pending) != 1 || engineIDAt(s, 0) != "7" || s.pending[0].file != "/d/"+tc.file {
 					t.Fatalf("pending = %+v; want the original path and engine id 7", s.pending)
 				}
 			})
@@ -569,8 +561,8 @@ func TestBreakpointListNoSessionEmpty(t *testing.T) {
 func TestBreakpointListNoSessionRetainsRejected(t *testing.T) {
 	s := newSession("/home/dev/app", "/var/www/app")
 	s.pending = []bp{
-		{file: "/var/www/app/a.php", line: 3, id: "1", qid: "q1"},
-		{file: "/var/www/app/b.php", line: 5, qid: "q2", err: "breakpoint_set error 200: breakpoint could not be set"},
+		applied(s, "1", bp{file: "/var/www/app/a.php", line: 3, qid: "q1"}),
+		rejected(s, "breakpoint_set error 200: breakpoint could not be set", bp{file: "/var/www/app/b.php", line: 5, qid: "q2"}),
 	}
 
 	text, err := s.BreakpointList()
@@ -603,12 +595,12 @@ func TestBreakpointListWithSessionMergesQueued(t *testing.T) {
 	}()
 
 	s.adopt(conn)
-	if s.conn == nil || s.pending[0].id != "1" {
-		t.Fatalf("adopt: conn nil = %v, pending = %+v; want an applied breakpoint", s.conn == nil, s.pending)
+	if !s.cur.live() || engineIDAt(s, 0) != "1" {
+		t.Fatalf("adopt: conn nil = %v, pending = %+v; want an applied breakpoint", !s.cur.live(), s.pending)
 	}
 	s.pending = append(s.pending,
 		bp{file: "/var/www/app/b.php", line: 5, qid: "q2"},
-		bp{file: "/var/www/app/c.php", line: 7, qid: "q3", err: "breakpoint_set error 200: breakpoint could not be set"},
+		rejected(s, "breakpoint_set error 200: breakpoint could not be set", bp{file: "/var/www/app/c.php", line: 7, qid: "q3"}),
 	)
 
 	text, err := s.BreakpointList()
@@ -634,9 +626,10 @@ func TestBreakpointListUndecodableCondition(t *testing.T) {
 }
 
 func TestBreakpointListWithSessionEmpty(t *testing.T) {
-	for _, pending := range [][]bp{nil, {{file: "/d/a.php", line: 3, id: "1"}}} {
+	for _, pending := range [][]bp{nil, {{file: "/d/a.php", line: 3, qid: "q1"}}} {
 		s, eng := newActivePipe(t)
 		s.pending = pending
+		s.cur.setEngineBP("q1", engineBP{id: "1"})
 		go eng.respond(`<response command="breakpoint_list"/>`)
 
 		text, err := s.BreakpointList()
@@ -697,18 +690,19 @@ func TestBreakpointRemoveEmptyIDNoStateChange(t *testing.T) {
 			}
 			if active {
 				eng, conn := newPipe(t)
-				s.conn, s.r, s.state = conn, bufio.NewReader(conn), "started"
+				s.cur = newEngineConn(s, conn)
+				s.cur.state = "started"
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 				go eng.respond(`<response command="breakpoint_remove"/>`)
 			}
-			before, status, tx := slices.Clone(s.pending), s.Status(), s.tx
+			before, status, tx := pendingEntries(s), s.Status(), s.cur.tx
 
 			text, err := s.BreakpointRemove("")
 			if err == nil || err.Error() != "id required" || text != "" {
 				t.Errorf("BreakpointRemove = %q, %v; want an id required error", text, err)
 			}
-			if !slices.Equal(s.pending, before) || s.Status() != status || s.tx != tx {
-				t.Fatalf("Status = %q, pending = %+v, tx = %d; empty id must not change state", s.Status(), s.pending, s.tx)
+			if !slices.Equal(pendingEntries(s), before) || s.Status() != status || s.cur.tx != tx {
+				t.Fatalf("Status = %q, pending = %+v, tx = %d; empty id must not change state", s.Status(), s.pending, s.cur.tx)
 			}
 		})
 	}
@@ -722,15 +716,15 @@ func TestBreakpointRemoveRejectsInvalidID(t *testing.T) {
 				if active {
 					s, _ = newActivePipe(t)
 				}
-				s.pending = []bp{{file: "/d/a.php", line: 3, id: "1001", qid: "q1"}}
-				before, status := slices.Clone(s.pending), s.Status()
+				s.pending = []bp{applied(s, "1001", bp{file: "/d/a.php", line: 3, qid: "q1"})}
+				before, status := pendingEntries(s), s.Status()
 
 				text, err := s.BreakpointRemove(id)
 				if err == nil || !strings.Contains(err.Error(), "numeric") || text != "" {
 					t.Fatalf("BreakpointRemove = %q, %v; want a numeric id error", text, err)
 				}
-				if !slices.Equal(s.pending, before) || s.Status() != status || s.tx != 0 {
-					t.Fatalf("Status = %q, pending = %+v, tx = %d; an invalid id must not change state", s.Status(), s.pending, s.tx)
+				if !slices.Equal(pendingEntries(s), before) || s.Status() != status || s.cur.tx != 0 {
+					t.Fatalf("Status = %q, pending = %+v, tx = %d; an invalid id must not change state", s.Status(), s.pending, s.cur.tx)
 				}
 			})
 		}
@@ -739,12 +733,12 @@ func TestBreakpointRemoveRejectsInvalidID(t *testing.T) {
 
 func TestBreakpointRemoveRejectsInvalidEngineID(t *testing.T) {
 	s, _ := newActivePipe(t)
-	s.pending = []bp{{file: "/d/a.php", line: 3, id: "1001 -d 2", qid: "q1"}}
-	before := slices.Clone(s.pending)
+	s.pending = []bp{applied(s, "1001 -d 2", bp{file: "/d/a.php", line: 3, qid: "q1"})}
+	before := pendingEntries(s)
 
 	text, err := s.BreakpointRemove("q1")
-	if err == nil || !strings.Contains(err.Error(), "numeric") || text != "" || !slices.Equal(s.pending, before) || s.tx != 0 {
-		t.Fatalf("BreakpointRemove = %q, %v; pending = %+v, tx = %d; want rejection of the invalid engine id", text, err, s.pending, s.tx)
+	if err == nil || !strings.Contains(err.Error(), "numeric") || text != "" || !slices.Equal(pendingEntries(s), before) || s.cur.tx != 0 {
+		t.Fatalf("BreakpointRemove = %q, %v; pending = %+v, tx = %d; want rejection of the invalid engine id", text, err, s.pending, s.cur.tx)
 	}
 }
 
@@ -797,16 +791,16 @@ func TestBreakpointRemoveEngineErrorKeepsState(t *testing.T) {
 				eng.respond(`<response command="breakpoint_list"><breakpoint id="1001" state="enabled" filename="file:///d/a.php" lineno="3"/></response>`)
 			}()
 			s.adopt(conn)
-			if len(s.pending) != 1 || s.pending[0].id != "1001" || s.conn == nil {
-				t.Fatalf("adopt: conn nil = %v, pending = %+v; want an applied breakpoint", s.conn == nil, s.pending)
+			if len(s.pending) != 1 || engineIDAt(s, 0) != "1001" || !s.cur.live() {
+				t.Fatalf("adopt: conn nil = %v, pending = %+v; want an applied breakpoint", !s.cur.live(), s.pending)
 			}
-			before, status := slices.Clone(s.pending), s.Status()
+			before, status := pendingEntries(s), s.Status()
 
 			text, err := s.BreakpointRemove(id)
 			if err == nil || err.Error() != "breakpoint_remove error 205: no such breakpoint" || text != "" {
 				t.Fatalf("BreakpointRemove = %q, %v; want the engine error", text, err)
 			}
-			if !slices.Equal(s.pending, before) || s.Status() != status {
+			if !slices.Equal(pendingEntries(s), before) || s.Status() != status {
 				t.Fatalf("Status = %q, pending = %+v; an engine error must retain the local breakpoint", s.Status(), s.pending)
 			}
 			select {
@@ -829,8 +823,8 @@ func TestBreakpointRemoveWireErrorKeepsState(t *testing.T) {
 	for _, failure := range []string{"write", "read", "XML"} {
 		t.Run(failure, func(t *testing.T) {
 			s, eng := newActivePipe(t)
-			s.pending = []bp{{file: "/d/a.php", line: 3, id: "1001", qid: "q1"}}
-			before := slices.Clone(s.pending)
+			s.pending = []bp{applied(s, "1001", bp{file: "/d/a.php", line: 3, qid: "q1"})}
+			before := pendingEntries(s)
 			switch failure {
 			case "write":
 				_ = eng.conn.Close()
@@ -846,7 +840,7 @@ func TestBreakpointRemoveWireErrorKeepsState(t *testing.T) {
 			}
 
 			text, err := s.BreakpointRemove("q1")
-			if err == nil || text != "" || !slices.Equal(s.pending, before) {
+			if err == nil || text != "" || !slices.Equal(pendingEntries(s), before) {
 				t.Fatalf("BreakpointRemove = %q, %v; pending = %+v; a wire error must retain the local breakpoint", text, err, s.pending)
 			}
 		})
@@ -879,17 +873,19 @@ func TestBreakpointRemoveModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.applied {
-				s.pending[0].id = "1001"
+				s.cur.setEngineBP(s.pending[0].qid, engineBP{id: "1001"})
 			}
 			if tc.rejected {
-				s.pending[0].err = "breakpoint_set error 200: breakpoint could not be set"
+				s.cur.setEngineBP(s.pending[0].qid, engineBP{err: "breakpoint_set error 200: breakpoint could not be set"})
 			}
 			command := make(chan string, 1)
 			if tc.active {
 				eng, conn := newPipe(t)
-				s.conn, s.r, s.state = conn, bufio.NewReader(conn), "started"
+				bps := s.cur.copyBPs()
+				s.cur = newEngineConn(s, conn)
+				s.cur.state, s.cur.bps = "started", bps
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-				s.startReader(conn, s.r)
+				s.cur.startReader()
 				go func() {
 					line, err := bufio.NewReader(eng.conn).ReadString(0)
 					if err != nil {
@@ -899,9 +895,9 @@ func TestBreakpointRemoveModes(t *testing.T) {
 					eng.send(xmlProlog + withTx(`<response command="breakpoint_remove"/>`, txOf(line)))
 				}()
 			}
-			var wantPending []bp
+			var wantPending []pendingEntry
 			if tc.wantKept {
-				wantPending = slices.Clone(s.pending)
+				wantPending = pendingEntries(s)
 			}
 
 			text, err := s.BreakpointRemove(tc.id)
@@ -912,12 +908,12 @@ func TestBreakpointRemoveModes(t *testing.T) {
 			} else if err != nil || text != "removed "+tc.id {
 				t.Fatalf("BreakpointRemove = %q, %v; want removed %s", text, err, tc.id)
 			}
-			if !slices.Equal(s.pending, wantPending) {
+			if !slices.Equal(pendingEntries(s), wantPending) {
 				t.Fatalf("pending = %+v; want %+v", s.pending, wantPending)
 			}
 			if tc.engineID == "" {
-				if s.tx != 0 {
-					t.Fatalf("tx = %d; local removal must not send an engine command", s.tx)
+				if s.cur.tx != 0 {
+					t.Fatalf("tx = %d; local removal must not send an engine command", s.cur.tx)
 				}
 			} else {
 				select {
@@ -992,7 +988,7 @@ func TestBreakpointHandleAcrossSessions(t *testing.T) {
 			eng.send(xmlProlog + withTx(`<response command="breakpoint_remove"/>`, txOf(line)))
 		}()
 		s.adopt(conn)
-		if len(s.pending) != 1 || s.pending[0].qid != "q1" || s.pending[0].id != id {
+		if len(s.pending) != 1 || s.pending[0].qid != "q1" || engineIDAt(s, 0) != id {
 			t.Fatalf("pending = %+v; want stable handle q1 and current engine id %s", s.pending, id)
 		}
 		if i == 0 {
@@ -1025,9 +1021,9 @@ func TestBreakpointClearAllBestEffort(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.pending = []bp{
 		{file: "/d/a.php", line: 3, qid: "q1"},
-		{file: "/d/b.php", line: 4, id: "1001", qid: "q2"},
-		{file: "/d/c.php", line: 5, id: "1002", qid: "q3"},
-		{file: "/d/d.php", line: 6, qid: "q4", err: "breakpoint_set error 200: breakpoint could not be set"},
+		applied(s, "1001", bp{file: "/d/b.php", line: 4, qid: "q2"}),
+		applied(s, "1002", bp{file: "/d/c.php", line: 5, qid: "q3"}),
+		rejected(s, "breakpoint_set error 200: breakpoint could not be set", bp{file: "/d/d.php", line: 6, qid: "q4"}),
 	}
 	go eng.respond(
 		`<response command="breakpoint_remove"><error code="205"><message>no such breakpoint</message></error></response>`,
@@ -1035,22 +1031,22 @@ func TestBreakpointClearAllBestEffort(t *testing.T) {
 	)
 
 	text, err := s.BreakpointClearAll()
-	if err != nil || text != "cleared 4 breakpoint(s)" || len(s.pending) != 0 || s.tx != 2 {
-		t.Fatalf("BreakpointClearAll = %q, %v; pending = %+v, tx = %d; want best-effort removal of all entries", text, err, s.pending, s.tx)
+	if err != nil || text != "cleared 4 breakpoint(s)" || len(s.pending) != 0 || s.cur.tx != 2 {
+		t.Fatalf("BreakpointClearAll = %q, %v; pending = %+v, tx = %d; want best-effort removal of all entries", text, err, s.pending, s.cur.tx)
 	}
 }
 
 func TestBreakpointClearAllRejectsInvalidEngineID(t *testing.T) {
 	s, _ := newActivePipe(t)
 	s.pending = []bp{
-		{file: "/d/a.php", line: 3, id: "1001", qid: "q1"},
-		{file: "/d/b.php", line: 4, id: "1002\x00stop", qid: "q2"},
+		applied(s, "1001", bp{file: "/d/a.php", line: 3, qid: "q1"}),
+		applied(s, "1002\x00stop", bp{file: "/d/b.php", line: 4, qid: "q2"}),
 	}
-	before := slices.Clone(s.pending)
+	before := pendingEntries(s)
 
 	text, err := s.BreakpointClearAll()
-	if err == nil || !strings.Contains(err.Error(), "numeric") || text != "" || !slices.Equal(s.pending, before) || s.tx != 0 {
-		t.Fatalf("BreakpointClearAll = %q, %v; pending = %+v, tx = %d; want rejection before any state change", text, err, s.pending, s.tx)
+	if err == nil || !strings.Contains(err.Error(), "numeric") || text != "" || !slices.Equal(pendingEntries(s), before) || s.cur.tx != 0 {
+		t.Fatalf("BreakpointClearAll = %q, %v; pending = %+v, tx = %d; want rejection before any state change", text, err, s.pending, s.cur.tx)
 	}
 }
 
@@ -1086,8 +1082,8 @@ func TestPropertyNamesRejectNUL(t *testing.T) {
 			} else {
 				text, err = s.PropertySet("$x\x00stop", "99")
 			}
-			if err == nil || err.Error() != "name must not contain NUL" || text != "" || s.tx != 0 || s.state != "started" {
-				t.Fatalf("Property%s = %q, %v; tx = %d, state = %q; want a NUL error without a command", method, text, err, s.tx, s.state)
+			if err == nil || err.Error() != "name must not contain NUL" || text != "" || s.cur.tx != 0 || s.cur.state != "started" {
+				t.Fatalf("Property%s = %q, %v; tx = %d, state = %q; want a NUL error without a command", method, text, err, s.cur.tx, s.cur.state)
 			}
 		})
 	}
@@ -1416,11 +1412,11 @@ func TestAdoptRejectedPendingBreakpoint(t *testing.T) {
 			s.adopt(conn)
 			log.SetOutput(oldWriter)
 
-			if s.state != "started" || s.conn == nil || s.handshakeError() != nil {
-				t.Fatalf("state = %q, conn nil = %v, handshake error = %v", s.state, s.conn == nil, s.handshakeError())
+			if s.cur.state != "started" || !s.cur.live() || s.handshakeError() != nil {
+				t.Fatalf("state = %q, conn nil = %v, handshake error = %v", s.cur.state, !s.cur.live(), s.handshakeError())
 			}
-			if s.pending[0].id != "" {
-				t.Fatalf("a rejected breakpoint must have no engine id, got %q", s.pending[0].id)
+			if engineIDAt(s, 0) != "" {
+				t.Fatalf("a rejected breakpoint must have no engine id, got %q", engineIDAt(s, 0))
 			}
 			select {
 			case <-ready:
@@ -1452,8 +1448,8 @@ func TestAdoptNegativeLengthInit(t *testing.T) {
 
 	s.adopt(conn)
 
-	if s.state != "no session" || s.conn != nil {
-		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	if s.cur.state != "no session" || s.cur.live() {
+		t.Fatalf("state = %q, conn nil = %v", s.cur.state, !s.cur.live())
 	}
 	select {
 	case <-ready:
@@ -1480,10 +1476,10 @@ func TestAdoptMalformedInit(t *testing.T) {
 
 	s.adopt(conn)
 
-	if s.state != "no session" {
-		t.Fatalf("state = %q, want %q", s.state, "no session")
+	if s.cur.state != "no session" {
+		t.Fatalf("state = %q, want %q", s.cur.state, "no session")
 	}
-	if s.conn != nil {
+	if s.cur.live() {
 		t.Fatal("the connection must be dropped after a malformed init packet")
 	}
 	select {
@@ -1506,8 +1502,8 @@ func TestAdoptNonInitFirstPacket(t *testing.T) {
 
 	s.adopt(conn)
 
-	if s.state != "no session" || s.conn != nil {
-		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	if s.cur.state != "no session" || s.cur.live() {
+		t.Fatalf("state = %q, conn nil = %v", s.cur.state, !s.cur.live())
 	}
 	select {
 	case <-ready:
@@ -1540,8 +1536,8 @@ func TestAdoptTruncatedInitPacket(t *testing.T) {
 	if err := s.handshakeError(); err == nil || !strings.Contains(err.Error(), "read init") {
 		t.Fatalf("handshakeError = %v, want a read init error", err)
 	}
-	if s.state != "no session" || s.conn != nil {
-		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	if s.cur.state != "no session" || s.cur.live() {
+		t.Fatalf("state = %q, conn nil = %v", s.cur.state, !s.cur.live())
 	}
 }
 
@@ -1791,11 +1787,11 @@ func TestAdoptWellFormedInit(t *testing.T) {
 
 	s.adopt(conn)
 
-	if s.state != "started" || s.conn == nil {
-		t.Fatalf("state = %q, conn nil = %v", s.state, s.conn == nil)
+	if s.cur.state != "started" || !s.cur.live() {
+		t.Fatalf("state = %q, conn nil = %v", s.cur.state, !s.cur.live())
 	}
-	if s.pending[0].id != "7" {
-		t.Fatalf("pending breakpoint id = %q, want 7", s.pending[0].id)
+	if engineIDAt(s, 0) != "7" {
+		t.Fatalf("pending breakpoint id = %q, want 7", engineIDAt(s, 0))
 	}
 }
 
@@ -1977,7 +1973,7 @@ func TestAdoptBreakpointWithEmptyDockerRoot(t *testing.T) {
 
 func TestStepStoppingClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 	go eng.respondTo("run -i 1\x00", "<response command=\"run\" status=\"stopping\" reason=\"ok\"/>")
 
 	out, err := s.step("run", false)
@@ -1991,7 +1987,7 @@ func TestStepStoppingClearsLocation(t *testing.T) {
 
 func TestStepStartingClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 	go eng.respondTo("run -i 1\x00", "<response command=\"run\" status=\"starting\" reason=\"ok\"/>")
 
 	out, err := s.step("run", false)
@@ -2030,7 +2026,7 @@ func TestRunToLineNeedsPausedSession(t *testing.T) {
 		t.Fatalf("RunToLine() error = %v; want no-session error", err)
 	}
 	s, _ = newActivePipe(t)
-	s.state = "stopping"
+	s.cur.state = "stopping"
 	if _, err := s.RunToLine("/l/a.php", 9); err == nil || err.Error() != "run_to_line needs a paused session (state=stopping)" {
 		t.Fatalf("RunToLine() error = %v; want stopping error", err)
 	}
@@ -2038,7 +2034,7 @@ func TestRunToLineNeedsPausedSession(t *testing.T) {
 
 func TestRunToLineHit(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
+	s.cur.state = "break"
 	s.pending = []bp{{file: "/d/b.php", line: 2, qid: "q1"}}
 	before := append([]bp(nil), s.pending...)
 	cmds := answerSequence(eng, func(cmd string) string {
@@ -2075,7 +2071,7 @@ func TestRunToLineHit(t *testing.T) {
 
 func TestRunToLineOtherBreakpointFirst(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
+	s.cur.state = "break"
 	cmds := answerSequence(eng, func(cmd string) string {
 		switch {
 		case strings.HasPrefix(cmd, "breakpoint_set "):
@@ -2108,7 +2104,7 @@ func TestRunToLineOtherBreakpointFirst(t *testing.T) {
 
 func TestRunToLineScriptFinished(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
+	s.cur.state = "break"
 	cmds := answerSequence(eng, func(cmd string) string {
 		switch {
 		case strings.HasPrefix(cmd, "breakpoint_set "):
@@ -2145,7 +2141,7 @@ func TestRunToLineScriptFinished(t *testing.T) {
 
 func TestRunToLineSetError(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
+	s.cur.state = "break"
 	cmds := answerSequence(eng, func(cmd string) string {
 		return `<response command="breakpoint_set"><error code="3"><message><![CDATA[breakpoint not set]]></message></error></response>`
 	}, 1)
@@ -2165,7 +2161,7 @@ func TestRunToLineSetError(t *testing.T) {
 
 func TestStopClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 	go eng.respondTo("stop -i 1\x00", "<response command=\"stop\" status=\"stopped\"/>")
 
 	got, err := s.Stop()
@@ -2179,7 +2175,7 @@ func TestStopClearsLocation(t *testing.T) {
 
 func TestDetachClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 	go eng.respondTo("detach -i 1\x00", "<response command=\"detach\" status=\"stopping\"/>")
 
 	got, err := s.Detach()
@@ -2197,14 +2193,14 @@ func assertDropped(t *testing.T, s *session) {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.state != "no session" || s.conn != nil || s.location() != "-" {
-		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
+	if s.cur.state != "no session" || s.cur.live() || s.cur.location() != "-" {
+		t.Fatalf("state = %q, conn nil = %v, location = %q", s.cur.state, !s.cur.live(), s.cur.location())
 	}
 }
 
 func TestRawLockedWriteErrorClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 	_ = eng.conn.Close()
 
 	_, _, err := s.cmd("run", "")
@@ -2216,7 +2212,7 @@ func TestRawLockedWriteErrorClearsLocation(t *testing.T) {
 
 func TestRawLockedReadErrorClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 	go func() {
 		_, _ = bufio.NewReader(eng.conn).ReadString(0)
 		_ = eng.conn.Close()
@@ -2231,14 +2227,14 @@ func TestRawLockedReadErrorClearsLocation(t *testing.T) {
 
 func TestFailHandshakeClearsLocation(t *testing.T) {
 	s, _ := newActivePipe(t)
-	s.file, s.line = "/l/t.php", 5
+	s.cur.file, s.cur.line = "/l/t.php", 5
 
 	s.mu.Lock()
 	s.failHandshakeLocked("read init", errors.New("closed"))
 	s.mu.Unlock()
 
-	if s.conn != nil || s.state != "no session" || s.location() != "-" {
-		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
+	if s.cur.live() || s.cur.state != "no session" || s.cur.location() != "-" {
+		t.Fatalf("state = %q, conn nil = %v, location = %q", s.cur.state, !s.cur.live(), s.cur.location())
 	}
 	if s.adoptErr == nil {
 		t.Fatal("handshake error = nil, want the original failure")
@@ -2453,7 +2449,9 @@ func TestStartReaderFailsPreviousWaiters(t *testing.T) {
 	// closed, so its reader cannot fail the waiter through finishReader.
 	_, conn2 := newPipe(t)
 	_ = conn2.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn2, bufio.NewReader(conn2))
+	old := s.cur
+	s.cur = newEngineConn(s, conn2)
+	s.startReader(s.cur, old)
 
 	select {
 	case err := <-runErr:
@@ -2465,29 +2463,29 @@ func TestStartReaderFailsPreviousWaiters(t *testing.T) {
 	}
 }
 
-// TestLateReaderDoesNotDisturbNewSession checks the readerConn identity guard:
+// TestLateReaderDoesNotDisturbNewSession checks the current-connection guard:
 // a reader for an old connection that finishes after a new one started must not
 // drop the new session or its waiters.
 func TestLateReaderDoesNotDisturbNewSession(t *testing.T) {
 	s, _ := newActivePipe(t)
-	oldConn := s.conn
+	old := s.cur
 
 	_, conn2 := newPipe(t)
 	_ = conn2.SetDeadline(time.Now().Add(2 * time.Second))
 	s.mu.Lock()
-	s.conn = conn2
-	s.r = bufio.NewReader(conn2)
+	s.cur = newEngineConn(s, conn2)
+	s.cur.state = "started"
 	s.mu.Unlock()
-	s.startReader(conn2, s.r)
+	s.startReader(s.cur, old)
 
 	// The old reader observes its connection ending after the new reader started.
-	s.finishReader(oldConn, errors.New("old connection closed"))
+	old.finishReader(errors.New("old connection closed"))
 
 	if got := s.Status(); !strings.Contains(got, "state=started") {
 		t.Fatalf("Status = %q; a late reader must not drop the new session", got)
 	}
 	s.mu.Lock()
-	conn := s.conn
+	conn := s.cur.conn
 	s.mu.Unlock()
 	if conn != conn2 {
 		t.Fatal("a late reader must not clear the new connection")
@@ -2498,7 +2496,7 @@ func TestLateReaderDoesNotDisturbNewSession(t *testing.T) {
 // engine reported supports_async=0 during the handshake.
 func TestPauseRejectedWhenAsyncBreakUnsupported(t *testing.T) {
 	s := newSession("/l", "/d")
-	s.asyncBreak = false
+	s.cur.asyncBreak = false
 	if _, err := s.step("break", false); err == nil || !strings.Contains(err.Error(), "supports_async=0") {
 		t.Fatalf("pause = %v; want a supports_async=0 error", err)
 	}
@@ -2536,8 +2534,8 @@ func TestAdoptNegotiatesAsyncBreak(t *testing.T) {
 			}()
 
 			s.adopt(conn)
-			if s.asyncBreak != tc.want {
-				t.Fatalf("asyncBreak = %v; want %v for supports_async=%s", s.asyncBreak, tc.want, tc.value)
+			if s.cur.asyncBreak != tc.want {
+				t.Fatalf("asyncBreak = %v; want %v for supports_async=%s", s.cur.asyncBreak, tc.want, tc.value)
 			}
 		})
 	}
@@ -2700,7 +2698,7 @@ func TestAdoptReplaysConditionalBreakpoint(t *testing.T) {
 	}()
 
 	s.adopt(conn)
-	if len(s.pending) != 1 || s.pending[0].id != "7" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "7" {
 		t.Fatalf("pending = %+v; want replayed breakpoint applied with id 7", s.pending)
 	}
 }
@@ -3326,7 +3324,7 @@ func TestSetExceptionBreakpointLive(t *testing.T) {
 	if out != want {
 		t.Fatalf("SetExceptionBreakpoint() = %q; want %q", out, want)
 	}
-	if len(s.pending) != 1 || s.pending[0].id != "10003" || s.pending[0].kind != "exception" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "10003" || s.pending[0].kind != "exception" {
 		t.Fatalf("pending = %+v; want applied exception breakpoint", s.pending)
 	}
 }
@@ -3372,7 +3370,7 @@ func TestAdoptReplaysExceptionBreakpoint(t *testing.T) {
 	}()
 
 	s.adopt(conn)
-	if len(s.pending) != 1 || s.pending[0].id != "7" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "7" {
 		t.Fatalf("pending = %+v; want replayed exception breakpoint applied with id 7", s.pending)
 	}
 }
@@ -3445,7 +3443,7 @@ func TestStepReportsLongExceptionMessageTruncated(t *testing.T) {
 func TestContextGuardAfterFatalError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.mu.Lock()
-	s.shutdown = true
+	s.cur.shutdown = true
 	s.mu.Unlock()
 	got := make(chan string, 1)
 	go func() {
@@ -3471,7 +3469,7 @@ func TestContextGuardAfterFatalError(t *testing.T) {
 func TestPropertyGetGuardAfterFatalError(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.mu.Lock()
-	s.shutdown = true
+	s.cur.shutdown = true
 	s.mu.Unlock()
 	got := make(chan string, 1)
 	go func() {
@@ -3598,7 +3596,7 @@ func TestBreakpointListNoSessionExceptionQueued(t *testing.T) {
 
 func TestContextGuardWaitsForRunningStep(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.seqMu.Lock()
+	s.cur.seqMu.Lock()
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.Context(0, 0)
@@ -3606,9 +3604,9 @@ func TestContextGuardWaitsForRunningStep(t *testing.T) {
 	}()
 	time.Sleep(50 * time.Millisecond)
 	s.mu.Lock()
-	s.shutdown = true
+	s.cur.shutdown = true
 	s.mu.Unlock()
-	s.seqMu.Unlock()
+	s.cur.seqMu.Unlock()
 	select {
 	case err := <-done:
 		if err == nil || err.Error() != fatalContextErr {
@@ -3700,7 +3698,7 @@ func TestSetFunctionBreakpointLive(t *testing.T) {
 	if out != "function breakpoint set id=10004 return Foo::bar hit==3" {
 		t.Fatalf("SetFunctionBreakpoint() = %q; want function breakpoint set id=10004 return Foo::bar hit==3", out)
 	}
-	if len(s.pending) != 1 || s.pending[0].id != "10004" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "10004" {
 		t.Fatalf("pending = %+v; want applied function breakpoint", s.pending)
 	}
 }
@@ -3757,7 +3755,7 @@ func TestAdoptEnablesBreakpointFeatures(t *testing.T) {
 			t.Errorf("adopt commands = %q; missing %q", cmds, want)
 		}
 	}
-	if len(s.pending) != 1 || s.pending[0].id != "7" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "7" {
 		t.Fatalf("pending = %+v; want replayed call breakpoint applied with id 7", s.pending)
 	}
 }
@@ -3795,8 +3793,8 @@ func TestBreakpointListFunctionBreakpoints(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	s.mu.Lock()
 	s.pending = append(s.pending,
-		bp{kind: "call", function: "bar", class: "Foo", id: "10001", qid: "q1"},
-		bp{kind: "return", function: "f", id: "10002", qid: "q2"},
+		applied(s, "10001", bp{kind: "call", function: "bar", class: "Foo", qid: "q1"}),
+		applied(s, "10002", bp{kind: "return", function: "f", qid: "q2"}),
 	)
 	s.mu.Unlock()
 	go func() {
@@ -3918,8 +3916,8 @@ func TestSkippedPacketLimitAllowsOneLess(t *testing.T) {
 
 func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
-	s.file, s.line = "/l/a.php", 3
+	s.cur.state = "break"
+	s.cur.file, s.cur.line = "/l/a.php", 3
 
 	done := make(chan error, 1)
 	go func() {
@@ -3995,7 +3993,7 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 
 func TestSkippedPacketLimitOfInspectionKeepsState(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
+	s.cur.state = "break"
 	done := cmdAsync(s, "stack_get")
 	_, tx := eng.readCmd()
 	eng.flood(maxSkippedPackets)
@@ -4010,7 +4008,7 @@ func TestSkippedPacketLimitOfInspectionKeepsState(t *testing.T) {
 
 func TestRunToLineAtSkippedLimitSendsNoRemoval(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.state = "break"
+	s.cur.state = "break"
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.RunToLine("/l/a.php", 9)

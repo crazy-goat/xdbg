@@ -72,7 +72,7 @@ func TestAcquireListenerSessionActive(t *testing.T) {
 	_, conn := newPipe(t)
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
-	s.conn = conn
+	s.cur = newEngineConn(s, conn)
 	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active") {
 		t.Fatalf("err = %v", err)
 	}

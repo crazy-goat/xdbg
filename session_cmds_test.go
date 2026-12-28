@@ -215,7 +215,7 @@ func TestSetBreakpointAppliedInSession(t *testing.T) {
 	if err != nil || out != "breakpoint set id=12 /d/src/A.php:5" {
 		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
 	}
-	if len(s.pending) != 1 || s.pending[0].id != "12" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "12" {
 		t.Fatalf("pending = %+v", s.pending)
 	}
 }
@@ -233,9 +233,9 @@ func TestBreakpointClearAllWithoutSession(t *testing.T) {
 func TestBreakpointClearAllRemovesApplied(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	s.pending = []bp{
-		{file: "/d/a.php", line: 1, id: "3"},
-		{file: "/d/b.php", line: 2},
-		{file: "/d/c.php", line: 4, id: "9"},
+		applied(s, "3", bp{file: "/d/a.php", line: 1, qid: "q1"}),
+		{file: "/d/b.php", line: 2, qid: "q2"},
+		applied(s, "9", bp{file: "/d/c.php", line: 4, qid: "q3"}),
 	}
 	commands := make(chan string, 2)
 	go func() {
@@ -275,16 +275,16 @@ func TestDetachSendsDetachAndDropsConnection(t *testing.T) {
 	if command := <-response; command != "detach -i 1" {
 		t.Fatalf("engine got %q", command)
 	}
-	if err != nil || out != "detached" || s.conn != nil || s.state != "no session" {
-		t.Fatalf("Detach() = %q, %v; conn nil %v, state %q", out, err, s.conn == nil, s.state)
+	if err != nil || out != "detached" || s.cur.live() || s.cur.state != "no session" {
+		t.Fatalf("Detach() = %q, %v; conn nil %v, state %q", out, err, !s.cur.live(), s.cur.state)
 	}
 }
 
 func TestStopWithoutSession(t *testing.T) {
 	s := newSession("/l", "/d")
 	out, err := s.Stop()
-	if err != nil || out != "stopped" || s.state != "no session" {
-		t.Fatalf("Stop() = %q, %v, state %q", out, err, s.state)
+	if err != nil || out != "stopped" || s.cur.state != "no session" {
+		t.Fatalf("Stop() = %q, %v, state %q", out, err, s.cur.state)
 	}
 }
 
@@ -324,7 +324,7 @@ func TestToolsShowValueMarkers(t *testing.T) {
 				Props []xProp `xml:"property"`
 			}{Props: []xProp{{Type: tc.typ}}}
 			want := "\nreturn_value=(" + tc.typ + ") " + tc.marker
-			if out := s.stepOutputLocked(r); !strings.HasSuffix(out, want) {
+			if out := s.cur.stepOutputLocked(r); !strings.HasSuffix(out, want) {
 				t.Fatalf("step output = %q; want suffix %q", out, want)
 			}
 		})
@@ -343,7 +343,7 @@ func waitBlocked(t *testing.T, reason, method string) {
 			n = runtime.Stack(buf, true)
 		}
 		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.Contains(g, "["+reason) && strings.Contains(g, "(*session)."+method+"(") {
+			if strings.Contains(g, "["+reason) && (strings.Contains(g, "(*session)."+method+"(") || strings.Contains(g, "(*engineConn)."+method+"(")) {
 				return
 			}
 		}
@@ -416,8 +416,8 @@ func assertNoCommands(t *testing.T, commands <-chan string) {
 func TestBreakpointClearAllSessionReplaced(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
 	s.pending = []bp{
-		{file: "/d/a.php", line: 1, id: "3", qid: "q1"},
-		{file: "/d/b.php", line: 2, id: "9", qid: "q2"},
+		applied(s, "3", bp{file: "/d/a.php", line: 1, qid: "q1"}),
+		applied(s, "9", bp{file: "/d/b.php", line: 2, qid: "q2"}),
 	}
 
 	result := make(chan string, 1)
@@ -436,8 +436,8 @@ func TestBreakpointClearAllSessionReplaced(t *testing.T) {
 		t.Errorf("BreakpointClearAll() = %q, want %q", got, want)
 	}
 	assertNoCommands(t, commands)
-	if want := []bp{{file: "/d/c.php", line: 3, qid: "q3", id: "77"}}; !slices.Equal(s.pending, want) {
-		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	if want := []pendingEntry{{bp{file: "/d/c.php", line: 3, qid: "q3"}, engineBP{id: "77"}}}; !slices.Equal(pendingEntries(s), want) {
+		t.Errorf("pending = %+v, want %+v", pendingEntries(s), want)
 	}
 }
 
@@ -445,9 +445,10 @@ func TestBreakpointClearAllSessionReplaced(t *testing.T) {
 // entries again, so the clear must remove them from the replacement.
 func TestBreakpointClearAllSessionReplacedWhileWaiting(t *testing.T) {
 	s, _ := newActiveSession(t, "break")
-	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q1"}}
+	s.pending = []bp{applied(s, "3", bp{file: "/d/a.php", line: 1, qid: "q1"})}
 
-	s.seqMu.Lock() // park the clear
+	gate := &s.cur.seqMu // the replacement has its own gate
+	gate.Lock()          // park the clear
 	result := make(chan string, 1)
 	go func() {
 		out, err := s.BreakpointClearAll()
@@ -455,7 +456,7 @@ func TestBreakpointClearAllSessionReplacedWhileWaiting(t *testing.T) {
 	}()
 	waitBlockedOnSeq(t, "BreakpointClearAll")
 	commands := replaceSession(t, s)
-	s.seqMu.Unlock()
+	gate.Unlock()
 
 	if got := <-result; got != "cleared 1 breakpoint(s)<nil>" {
 		t.Errorf("BreakpointClearAll() = %q", got)
@@ -480,7 +481,7 @@ const removeReplacedQ1 = "session was replaced during the removal; breakpoint q1
 // the list is updated.
 func TestBreakpointRemoveSessionReplacedAfterReply(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
-	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q1"}}
+	s.pending = []bp{applied(s, "3", bp{file: "/d/a.php", line: 1, qid: "q1"})}
 	result := make(chan string, 1)
 	go func() {
 		out, err := s.BreakpointRemove("q1")
@@ -497,16 +498,17 @@ func TestBreakpointRemoveSessionReplacedAfterReply(t *testing.T) {
 		t.Errorf("BreakpointRemove() = %q, want %q", got, removeReplacedQ1)
 	}
 	assertNoCommands(t, commands)
-	if want := []bp{{file: "/d/a.php", line: 1, qid: "q1", id: "77"}}; !slices.Equal(s.pending, want) {
-		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	if want := []pendingEntry{{bp{file: "/d/a.php", line: 1, qid: "q1"}, engineBP{id: "77"}}}; !slices.Equal(pendingEntries(s), want) {
+		t.Errorf("pending = %+v, want %+v", pendingEntries(s), want)
 	}
 }
 
 func TestBreakpointRemoveSessionReplaced(t *testing.T) {
 	s, _ := newActiveSession(t, "break")
-	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q1"}}
+	s.pending = []bp{applied(s, "3", bp{file: "/d/a.php", line: 1, qid: "q1"})}
 
-	s.seqMu.Lock() // park the removal between its snapshot and its command
+	gate := &s.cur.seqMu // the replacement has its own gate
+	gate.Lock()          // park the removal between its snapshot and its command
 	result := make(chan error, 1)
 	go func() {
 		_, err := s.BreakpointRemove("q1")
@@ -514,14 +516,14 @@ func TestBreakpointRemoveSessionReplaced(t *testing.T) {
 	}()
 	waitBlockedOnSeq(t, "BreakpointRemove")
 	commands := replaceSession(t, s)
-	s.seqMu.Unlock()
+	gate.Unlock()
 
 	if err := <-result; err == nil || err.Error() != removeReplacedQ1 {
 		t.Errorf("BreakpointRemove() error = %v, want %q", err, removeReplacedQ1)
 	}
 	assertNoCommands(t, commands)
-	if want := []bp{{file: "/d/a.php", line: 1, qid: "q1", id: "77"}}; !slices.Equal(s.pending, want) {
-		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	if want := []pendingEntry{{bp{file: "/d/a.php", line: 1, qid: "q1"}, engineBP{id: "77"}}}; !slices.Equal(pendingEntries(s), want) {
+		t.Errorf("pending = %+v, want %+v", pendingEntries(s), want)
 	}
 }
 
@@ -568,7 +570,7 @@ var liveSetters = []struct {
 func startLiveSet(t *testing.T, set func(*session) (string, error)) (*session, *fakeEngine, string, <-chan string) {
 	t.Helper()
 	s, eng := newActiveSession(t, "break")
-	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q0"}}
+	s.pending = []bp{applied(s, "3", bp{file: "/d/a.php", line: 1, qid: "q0"})}
 	result := make(chan string, 1)
 	go func() {
 		out, err := set(s)
@@ -597,7 +599,7 @@ func assertSetOnReplacement(t *testing.T, s *session, out, command string, comma
 		t.Error("replacement engine did not get the new breakpoint")
 	}
 	assertNoCommands(t, commands)
-	if len(s.pending) != 2 || s.pending[0].id != "77" || s.pending[1].id != "77" {
+	if len(s.pending) != 2 || engineIDAt(s, 0) != "77" || engineIDAt(s, 1) != "77" {
 		t.Errorf("pending = %+v; want two breakpoints with replacement ids", s.pending)
 	}
 }
@@ -641,7 +643,7 @@ func TestSetBreakpointSessionEndedAfterReply(t *testing.T) {
 			if out := <-result; !strings.Contains(out, "queued") {
 				t.Errorf("reply = %q; want a queued breakpoint", out)
 			}
-			if len(s.pending) != 2 || s.pending[1].id != "" {
+			if len(s.pending) != 2 || engineIDAt(s, 1) != "" {
 				t.Errorf("pending = %+v; want the new breakpoint without an id", s.pending)
 			}
 		})
@@ -665,7 +667,7 @@ func TestBreakpointRemoveListChangedDuringCommand(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, eng := newActiveSession(t, "break")
-			s.pending = []bp{{qid: "q1"}, {qid: "q2", id: "3"}, {qid: "q3"}}
+			s.pending = []bp{{qid: "q1"}, applied(s, "3", bp{qid: "q2"}), {qid: "q3"}}
 			result := make(chan error, 1)
 			go func() {
 				_, err := s.BreakpointRemove("q2")

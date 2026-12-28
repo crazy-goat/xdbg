@@ -2,16 +2,241 @@ package main
 
 import (
 	"bufio"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// engineConn is the state of one DBGp connection. A session has one current
+// engineConn (session.cur); adopt makes a new one for each connection, and it
+// stays current after it ends, so that status and the breakpoint list can still
+// read what it left. Before the first connection cur is an empty engineConn
+// without conn.
+//
+// Lock order, outermost first:
+//
+//	session.mu -> engineConn.mu -> engineConn.wmu -> engineConn.rmu -> seqGate.mu
+//
+// session.rejMu is a leaf below session.mu. Never take session.mu while
+// engineConn.mu, wmu or rmu is held. The gate itself (seqMu, taken with
+// LockPaused and RLockPaused) is held across commands: take it while no other
+// lock is held; its holder can take any of the locks above.
+//
+// session.mu guards which engineConn is current and the data shared by all of
+// them. engineConn.mu guards the state of one connection, so that a blocked
+// connection does not block the others. wmu serializes the writes, rmu guards
+// the reader bookkeeping, and one reader goroutine per connection, from
+// startReader until the connection ends, owns reading.
+type engineConn struct {
+	s    *session // for the path translation and to drop the current connection
+	conn net.Conn // nil only before the first connection
+	r    *bufio.Reader
+	// closed is set when the connection is dropped or replaced.
+	closed atomic.Bool
+
+	mu       sync.Mutex
+	state    string // "no session" | "started" | "break" | "stopping"; read it with stateLocked
+	file     string // current location, host path
+	line     int
+	excClass string // exception class or PHP error from the last break, "" otherwise
+	excCode  string // DBGp error code of the exception or PHP error, if any
+	excMsg   string // exception or PHP error message
+	shutdown bool   // stopped on "Fatal error"; stack and context are unavailable
+	fileuri  string // script of <init>
+	appid    string // process id of <init>; not unique across containers
+	// stdout is the script output of this connection; nil without capture.
+	stdout     *stdoutBuffer
+	asyncBreak bool // engine supports `break` while running (supports_async); optimistic by default
+	// bps holds what this engine answered for a pending breakpoint, by qid.
+	bps map[string]engineBP
+
+	// seqMu is a read lock for single commands and a write lock for a
+	// multi-command sequence such as a temporary feature_set, so no other
+	// command runs while the depth is changed. It refuses its callers while a
+	// continuation command has no reply.
+	seqMu   seqGate
+	wmu     sync.Mutex // serializes conn.Write; guards tx
+	tx      int
+	rmu     sync.Mutex
+	reading bool            // the reader goroutine serves this connection
+	waiters map[int]*waiter // transaction_id -> waiting command
+	// contTx is the continuation command that has no reply yet, 0 if none. The
+	// state is "running" while its waiter is registered, and "unknown" after the
+	// command failed without its reply (skipped-packet limit or malformed
+	// packet).
+	contTx int
+}
+
+// engineBP is the result of breakpoint_set in one engine.
+type engineBP struct {
+	id  string // assigned by the engine on apply
+	err string // why the last apply failed
+}
+
+// newEngineConn returns the state for conn; conn is nil for the empty state
+// before the first connection.
+func newEngineConn(s *session, conn net.Conn) *engineConn {
+	c := &engineConn{
+		s:          s,
+		conn:       conn,
+		state:      "no session",
+		asyncBreak: true, // assume the engine can break while running until it says otherwise
+	}
+	if conn != nil {
+		c.r = bufio.NewReader(conn)
+	}
+	c.seqMu.changed.L = &c.seqMu.mu
+	return c
+}
+
+// live reports whether the connection is neither dropped nor replaced.
+func (c *engineConn) live() bool { return c.conn != nil && !c.closed.Load() }
+
+// close closes a live connection.
+func (c *engineConn) close() {
+	if c.live() {
+		c.closed.Store(true)
+		c.conn.Close() //nolint:errcheck // nothing to do with a failed close
+	}
+}
+
+// engineBP returns what this engine answered for the pending entry qid.
+func (c *engineConn) engineBP(qid string) engineBP {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bps[qid]
+}
+
+// setEngineBPLocked records the answer of this engine for the pending entry
+// qid. Caller holds c.mu.
+func (c *engineConn) setEngineBPLocked(qid string, b engineBP) {
+	if c.bps == nil {
+		c.bps = make(map[string]engineBP)
+	}
+	c.bps[qid] = b
+}
+
+func (c *engineConn) setEngineBP(qid string, b engineBP) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setEngineBPLocked(qid, b)
+}
+
+func (c *engineConn) forgetBP(qid string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.bps, qid)
+}
+
+// copyBPs returns a copy of the breakpoint answers.
+func (c *engineConn) copyBPs() map[string]engineBP {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.bps)
+}
+
+// currentState is stateLocked for a caller that does not hold c.mu.
+func (c *engineConn) currentState() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stateLocked()
+}
+
+// output returns the output buffer of a live connection, nil otherwise.
+func (c *engineConn) output() *stdoutBuffer {
+	if !c.live() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stdout
+}
+
+// handshake reads <init>, sets the features and applies the pending
+// breakpoints, all before the reader goroutine starts. Without pending
+// breakpoints it runs the script to its end and drops the connection. On a
+// failure it returns the failed step and the error; the caller drops the
+// connection. Caller holds session.mu, not c.mu.
+func (c *engineConn) handshake(pending []bp) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	initXML, err := c.readPacket()
+	if err != nil {
+		return "read init", err
+	}
+	var ir struct {
+		XMLName xml.Name
+		Fileuri string `xml:"fileuri,attr"`
+		Appid   string `xml:"appid,attr"`
+	}
+	if err := unmarshal(initXML, &ir); err != nil {
+		return "parse init", err
+	}
+	if ir.XMLName.Local != "init" {
+		return "parse init", fmt.Errorf("unexpected DBGp packet <%s>", ir.XMLName.Local)
+	}
+	c.state = "started"
+	c.fileuri, c.appid = ir.Fileuri, ir.Appid
+	log.Printf("session started: %s", c.s.toHost(ir.Fileuri))
+
+	c.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
+	c.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
+	c.rawLocked("feature_set", "-n max_data -v 4096")                            //nolint:errcheck // best-effort feature negotiation
+	c.rawLocked("feature_set", "-n breakpoint_details -v 1")                     //nolint:errcheck // best-effort, Xdebug >= 3.3
+	c.rawLocked("feature_set", "-n breakpoint_include_return_value -v 1")        //nolint:errcheck // best-effort, Xdebug >= 3.3
+	c.negotiateAsyncBreakLocked()
+	c.copyStdoutLocked()
+	for _, p := range pending {
+		r, _, err := c.rawLocked("breakpoint_set", p.setArgs())
+		if err != nil {
+			c.setEngineBPLocked(p.qid, engineBP{err: err.Error()})
+			switch p.kind {
+			case "exception":
+				log.Printf("breakpoint exception %s rejected: %v", p.exception, err)
+			case "call", "return":
+				log.Printf("breakpoint %s rejected: %v", p.describe(c.s.toHost), err)
+			default:
+				log.Printf("breakpoint %s:%d rejected: %v", p.file, p.line, err)
+			}
+			continue
+		}
+		c.setEngineBPLocked(p.qid, engineBP{id: r.ID})
+	}
+
+	// No breakpoints: run the script to completion and finalize the session so
+	// the request isn't left blocked. After `run` the engine reaches "stopping"
+	// (script done) and waits for one more command before it tears down and
+	// releases the connection — send `stop` to let the request return. This also
+	// unblocks external requests (browser, curl) that no one drives explicitly.
+	if len(pending) == 0 {
+		r, _, _ := c.rawLocked("run", "")
+		if r != nil && r.Status == "stopping" {
+			c.rawLocked("stop", "") //nolint:errcheck // best-effort stop
+		}
+		c.dropLocked()
+	}
+	return "", nil
+}
+
+// dropLocked closes the engine connection and resets its state. Caller holds
+// c.mu.
+func (c *engineConn) dropLocked() {
+	c.close()
+	c.state = "no session"
+	c.endContinuation()
+	c.clearLocationLocked()
+	c.excClass, c.excCode, c.excMsg = "", "", ""
+	c.shutdown = false
+}
 
 // readResult is one packet (or failure) delivered by the reader goroutine to a
 // waiting command.
@@ -115,18 +340,18 @@ func (g *seqGate) refuse(err error) {
 // copyStdoutLocked asks the engine to send a copy of the script output. Mode 1
 // (copy) leaves the output of the application unchanged; mode 2 would take it
 // away from the HTTP response and the command. Without support the session
-// runs on without capture. Caller holds mu; only runs during adopt.
-func (s *session) copyStdoutLocked() {
-	if s.stdout == nil {
+// runs on without capture. Caller holds c.mu; only runs during the handshake.
+func (c *engineConn) copyStdoutLocked() {
+	if c.stdout == nil {
 		return
 	}
-	r, _, err := s.rawLocked("stdout", "-c 1")
+	r, _, err := c.rawLocked("stdout", "-c 1")
 	if err == nil && r.Success == "0" {
 		err = errors.New(`success="0"`)
 	}
 	if err != nil {
 		log.Printf("stdout capture not available, continuing without it: %v", err)
-		s.stdout = nil
+		c.stdout = nil
 	}
 }
 
@@ -134,20 +359,21 @@ func (s *session) copyStdoutLocked() {
 // script (DBGp feature supports_async). When the engine answers "0", pause
 // cannot work and cmd("break") is rejected early instead of blocking. Any
 // failure (old engine, no property, read error) leaves the optimistic default
-// in place. Caller holds mu; only runs during adopt, before the reader starts.
-func (s *session) negotiateAsyncBreakLocked() {
-	r, _, err := s.rawLocked("feature_get", "-n supports_async")
+// in place. Caller holds c.mu; only runs during the handshake, before the reader
+// starts.
+func (c *engineConn) negotiateAsyncBreakLocked() {
+	r, _, err := c.rawLocked("feature_get", "-n supports_async")
 	if err != nil || r == nil || len(r.Props) == 0 {
 		return
 	}
-	s.asyncBreak = strings.TrimSpace(decodeVal(r.Props[0])) != "0"
-	if !s.asyncBreak {
+	c.asyncBreak = strings.TrimSpace(decodeVal(r.Props[0])) != "0"
+	if !c.asyncBreak {
 		log.Printf("engine reports supports_async=0: pause cannot interrupt a running run")
 	}
 }
 
 // readPacket reads one length-prefixed, NUL-terminated DBGp packet: LEN\0XML\0
-func (s *session) readPacket() (string, error) { return readPacketFrom(s.r) }
+func (c *engineConn) readPacket() (string, error) { return readPacketFrom(c.r) }
 
 // readPacketFrom reads one DBGp packet from r. It is shared by the synchronous
 // handshake (readPacket) and the per-connection reader goroutine.
@@ -182,22 +408,22 @@ func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
 
 // rawLocked sends one command and reads its reply synchronously. It is used by
 // the adopt handshake (before the reader goroutine starts) and by tests; normal
-// commands go through cmd, which does not hold s.mu while waiting. Caller holds mu.
-func (s *session) rawLocked(name, args string) (*xResp, string, error) {
-	if s.conn == nil {
+// commands go through send, which holds no lock while waiting. Caller holds c.mu.
+func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
+	if !c.live() {
 		return nil, "", fmt.Errorf("no active session")
 	}
-	s.wmu.Lock()
-	s.tx++
-	tx := s.tx
+	c.wmu.Lock()
+	c.tx++
+	tx := c.tx
 	line := name + " -i " + strconv.Itoa(tx)
 	if args != "" {
 		line += " " + args
 	}
-	_, werr := s.conn.Write([]byte(line + "\x00"))
-	s.wmu.Unlock()
+	_, werr := c.conn.Write([]byte(line + "\x00"))
+	c.wmu.Unlock()
 	if werr != nil {
-		s.dropLocked()
+		c.dropLocked()
 		return nil, "", werr
 	}
 	want := strconv.Itoa(tx)
@@ -208,9 +434,9 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 			return nil, "", fmt.Errorf("%s: no response with transaction_id %s after %d other packets", name, want, maxSkippedPackets)
 		}
 		var err error
-		xmlStr, err = s.readPacket()
+		xmlStr, err = c.readPacket()
 		if err != nil {
-			s.dropLocked() // keep the #36 behaviour: drop the connection on a read error
+			c.dropLocked() // keep the #36 behaviour: drop the connection on a read error
 			return nil, "", err
 		}
 		r = xResp{}
@@ -220,67 +446,67 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 		if r.XMLName.Local == "response" && r.TransactionID == want {
 			break
 		}
-		if s.stdout.collect(r.XMLName.Local, xmlStr) {
+		if c.stdout.collect(r.XMLName.Local, xmlStr) {
 			continue // output does not count toward maxSkippedPackets
 		}
 		log.Printf("dropping DBGp packet while waiting for %s (tx %s): <%s transaction_id=%q>", name, want, r.XMLName.Local, r.TransactionID)
 		skipped++
 	}
-	s.applyRespLocked(&r)
+	c.applyRespLocked(&r)
 	return &r, xmlStr, r.err(name)
 }
 
-// cmdOnLocked is cmdLocked bound to conn. The identity check is atomic with the
-// waiter registration, and the command is written to conn only.
-func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Duration) (*xResp, string, error) {
-	if conn == nil {
+// send sends one DBGp command on this connection and waits for its reply,
+// without taking seqMu: the caller holds it, or sends a control command. The
+// check that the connection still reads is atomic with the waiter registration.
+func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, string, error) {
+	if !c.live() {
 		return nil, "", fmt.Errorf("no active session")
 	}
 
 	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{}), continuation: isContinuation(name)}
-	s.wmu.Lock()
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
-		s.wmu.Unlock()
+	c.wmu.Lock()
+	c.rmu.Lock()
+	if !c.reading {
+		c.rmu.Unlock()
+		c.wmu.Unlock()
 		return nil, "", fmt.Errorf("no active session")
 	}
 	// Assign the transaction id only once we know the command will be sent, so
-	// a rejected call does not leave a gap. tx is guarded by wmu here; adopt's
-	// handshake writes it under mu but always finishes before a reader starts.
-	s.tx++
-	tx := s.tx
-	s.waiters[tx] = w
+	// a rejected call does not leave a gap.
+	c.tx++
+	tx := c.tx
+	c.waiters[tx] = w
 	if w.continuation {
 		// Set before the write, so the reply cannot come first.
-		s.contTx = tx
-		s.seqMu.refuse(errScriptRunning)
+		c.contTx = tx
+		c.seqMu.refuse(errScriptRunning)
 	}
-	s.rmu.Unlock()
+	c.rmu.Unlock()
 
 	line := name + " -i " + strconv.Itoa(tx)
 	if args != "" {
 		line += " " + args
 	}
 	if timeout > 0 {
-		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
-	_, werr := conn.Write([]byte(line + "\x00"))
+	_, werr := c.conn.Write([]byte(line + "\x00"))
 	if timeout > 0 {
-		_ = conn.SetWriteDeadline(time.Time{})
+		_ = c.conn.SetWriteDeadline(time.Time{})
 	}
-	s.wmu.Unlock()
+	c.wmu.Unlock()
 	if werr != nil {
-		s.removeWaiter(tx, w)
+		c.removeWaiter(tx, w)
 		if w.continuation {
-			s.endContinuation() // never sent
+			c.endContinuation() // never sent
 		}
 		close(w.done)
-		s.dropConn(conn)
+		c.s.dropConn(c)
 		return nil, "", werr
 	}
 	defer close(w.done)
-	defer s.removeWaiter(tx, w)
+	defer c.removeWaiter(tx, w)
 
 	var timeoutCh <-chan time.Time
 	if timeout > 0 {
@@ -297,15 +523,15 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 			}
 			res.err = fmt.Errorf("%s: %w%s", name, res.err, hint)
 		}
-		return s.finishRead(name, strconv.Itoa(tx), res)
+		return c.finishRead(name, strconv.Itoa(tx), res)
 	case <-timeoutCh:
 		return nil, "", fmt.Errorf("%s: no response within %s", name, timeout)
 	}
 }
 
 // finishRead parses a reply delivered by the reader and applies it to the
-// session. It mirrors the matching rawLocked does during the handshake.
-func (s *session) finishRead(name, wantTx string, res readResult) (*xResp, string, error) {
+// connection. It mirrors the matching rawLocked does during the handshake.
+func (c *engineConn) finishRead(name, wantTx string, res readResult) (*xResp, string, error) {
 	if res.err != nil {
 		if res.xml != "" {
 			hint := ""
@@ -326,70 +552,78 @@ func (s *session) finishRead(name, wantTx string, res readResult) (*xResp, strin
 	// The reader has applied the reply of a continuation command already; a
 	// newer one may run by now.
 	if !isContinuation(name) {
-		s.applyResp(&r)
+		c.applyResp(&r)
 	}
 	return &r, res.xml, r.err(name)
 }
 
 // applyResp records the state and location carried by a response.
-func (s *session) applyResp(r *xResp) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.applyRespLocked(r)
+func (c *engineConn) applyResp(r *xResp) {
+	// Waits for an adopt that is running, as the calls that follow do.
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.applyRespLocked(r)
 }
 
 // applyRespLocked records the state, location and exception details carried by
-// a response. Caller holds s.mu (or is adopt before the reader starts).
-func (s *session) applyRespLocked(r *xResp) {
+// a response. Caller holds c.mu.
+func (c *engineConn) applyRespLocked(r *xResp) {
 	if r.Status != "" {
-		s.state = r.Status
+		c.state = r.Status
 		if r.Status != "break" {
-			s.clearLocationLocked()
+			c.clearLocationLocked()
 		}
 		if r.Message != nil {
-			s.excClass = r.Message.Exception
-			s.excCode = r.Message.Code
-			s.excMsg = strings.TrimSpace(r.Message.Text)
+			c.excClass = r.Message.Exception
+			c.excCode = r.Message.Code
+			c.excMsg = strings.TrimSpace(r.Message.Text)
 		} else {
-			s.excClass, s.excCode, s.excMsg = "", "", ""
+			c.excClass, c.excCode, c.excMsg = "", "", ""
 		}
-		s.shutdown = s.excClass == "Fatal error"
+		c.shutdown = c.excClass == "Fatal error"
 	}
 	if r.Message != nil && r.Message.Filename != "" {
-		s.file, s.line = s.toHost(r.Message.Filename), r.Message.Lineno
+		c.file, c.line = c.s.toHost(r.Message.Filename), r.Message.Lineno
 	}
 }
 
 // removeWaiter drops tx from the waiter table when it is still ours.
-func (s *session) removeWaiter(tx int, w *waiter) {
-	s.rmu.Lock()
-	if s.waiters != nil && s.waiters[tx] == w {
-		delete(s.waiters, tx)
+func (c *engineConn) removeWaiter(tx int, w *waiter) {
+	c.rmu.Lock()
+	if c.waiters != nil && c.waiters[tx] == w {
+		delete(c.waiters, tx)
 	}
-	s.rmu.Unlock()
+	c.rmu.Unlock()
 }
 
-// startReader launches the goroutine that owns reading for conn. It is called
-// at the end of a successful adopt, after the synchronous handshake is done, so
-// the reader never steals the <init> or handshake replies. Each connection gets
-// a fresh waiter table, so a late reader for an old connection cannot disturb
-// the current one.
-//
-// Replacing the reader also orphans any command still waiting on the previous
-// connection: its reader now sees a readerConn mismatch and returns without
-// failing them. Fail them here with a connection-closed error so a command such
-// as a timeout-less run cannot block forever.
-func (s *session) startReader(conn net.Conn, r *bufio.Reader) {
-	s.rmu.Lock()
-	previous := s.waiters
-	s.readerConn = conn
-	s.waiters = make(map[int]*waiter)
-	s.setContLocked(0, nil)
-	s.rmu.Unlock()
+// startReader launches the goroutine that owns reading for this connection. It
+// is called at the end of a successful adopt, after the synchronous handshake is
+// done, so the reader never steals the <init> or handshake replies.
+func (c *engineConn) startReader() {
+	c.rmu.Lock()
+	c.reading = true
+	c.waiters = make(map[int]*waiter)
+	c.setContLocked(0, nil)
+	c.rmu.Unlock()
+	go c.readLoop(c.r, c.stdout)
+}
+
+// abandonReader detaches the reader of a replaced connection. Its reader then
+// returns without failing the waiting commands, so fail them here with a
+// connection-closed error: a command such as a timeout-less run must not block
+// forever.
+func (c *engineConn) abandonReader() {
+	c.rmu.Lock()
+	previous := c.waiters
+	c.waiters = nil
+	c.reading = false
+	c.setContLocked(0, nil)
+	c.rmu.Unlock()
 	for _, w := range previous {
 		deliver(w, readResult{err: fmt.Errorf("connection closed")})
 	}
-	go s.readLoop(conn, r, s.stdout)
 }
 
 // readLoop reads packets and routes each <response> to its waiter by
@@ -397,18 +631,18 @@ func (s *session) startReader(conn net.Conn, r *bufio.Reader) {
 // Other stream, notify and unsolicited packets are logged and dropped, as
 // rawLocked did (#33), and counted against each pending command; a malformed
 // packet fails every waiter because it cannot be attributed. When the
-// connection ends, every pending waiter is failed and the session is dropped.
-func (s *session) readLoop(conn net.Conn, r *bufio.Reader, out *stdoutBuffer) {
+// connection ends, every pending waiter is failed and the connection is dropped.
+func (c *engineConn) readLoop(r *bufio.Reader, out *stdoutBuffer) {
 	for {
 		xmlStr, err := readPacketFrom(r)
 		if err != nil {
-			s.finishReader(conn, err)
+			c.finishReader(err)
 			return
 		}
 		var resp xResp
 		if perr := unmarshal(xmlStr, &resp); perr != nil {
 			log.Printf("dropping malformed DBGp packet: %v", perr)
-			s.failWaiters(conn, perr, xmlStr)
+			c.failWaiters(perr, xmlStr)
 			continue
 		}
 		// Stored before a later reply is delivered, so the command sees it.
@@ -417,33 +651,33 @@ func (s *session) readLoop(conn net.Conn, r *bufio.Reader, out *stdoutBuffer) {
 		}
 		if resp.XMLName.Local == "response" && resp.TransactionID != "" {
 			// Before the delivery: the command must find the new state.
-			s.settleContinuation(conn, &resp)
-			if s.deliverResponse(conn, resp.TransactionID, xmlStr) {
+			c.settleContinuation(&resp)
+			if c.deliverResponse(resp.TransactionID, xmlStr) {
 				continue
 			}
 		}
 		log.Printf("dropping DBGp packet while waiting: <%s transaction_id=%q>", resp.XMLName.Local, resp.TransactionID)
 		// A delivered response does not reach this line; every dropped packet counts.
-		s.countSkipped(conn)
+		c.countSkipped()
 	}
 }
 
 // deliverResponse hands a response to the waiter for tx, if one is registered
-// for the current connection. It reports whether a waiter existed. The waiter is
+// for this connection. It reports whether a waiter existed. The waiter is
 // no longer pending afterwards.
-func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
+func (c *engineConn) deliverResponse(txStr, xmlStr string) bool {
 	tx, err := strconv.Atoi(txStr)
 	if err != nil {
 		return false
 	}
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
+	c.rmu.Lock()
+	if !c.reading {
+		c.rmu.Unlock()
 		return false
 	}
-	w := s.waiters[tx]
-	delete(s.waiters, tx)
-	s.rmu.Unlock()
+	w := c.waiters[tx]
+	delete(c.waiters, tx)
+	c.rmu.Unlock()
 	if w == nil {
 		return false
 	}
@@ -455,24 +689,24 @@ func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
 // fails the commands that reached maxSkippedPackets. A later reply for a failed
 // command finds no waiter, so it is dropped too. For a continuation command,
 // contTx stays set without a waiter, which makes the state "unknown".
-func (s *session) countSkipped(conn net.Conn) {
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
+func (c *engineConn) countSkipped() {
+	c.rmu.Lock()
+	if !c.reading {
+		c.rmu.Unlock()
 		return
 	}
 	stuck := make(map[int]*waiter)
-	for tx, w := range s.waiters {
+	for tx, w := range c.waiters {
 		w.skipped++
 		if w.skipped >= maxSkippedPackets {
 			stuck[tx] = w
-			delete(s.waiters, tx)
+			delete(c.waiters, tx)
 			if w.continuation {
-				s.seqMu.refuse(errStateUnknown)
+				c.seqMu.refuse(errStateUnknown)
 			}
 		}
 	}
-	s.rmu.Unlock()
+	c.rmu.Unlock()
 	for tx, w := range stuck {
 		deliver(w, readResult{err: fmt.Errorf("no response with transaction_id %d %w", tx, errSkippedLimit)})
 	}
@@ -481,47 +715,47 @@ func (s *session) countSkipped(conn net.Conn) {
 // settleContinuation ends the running state when r is the reply to the
 // continuation command, also a late reply to one that already failed. The new
 // state is visible before other commands are accepted again.
-func (s *session) settleContinuation(conn net.Conn, r *xResp) {
+func (c *engineConn) settleContinuation(r *xResp) {
 	// Other replies must not wait for mu here.
-	s.rmu.Lock()
-	mine := s.contTx != 0 && r.TransactionID == strconv.Itoa(s.contTx)
-	s.rmu.Unlock()
+	c.rmu.Lock()
+	mine := c.contTx != 0 && r.TransactionID == strconv.Itoa(c.contTx)
+	c.rmu.Unlock()
 	if !mine {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	if s.conn != conn || s.readerConn != conn || s.contTx == 0 || r.TransactionID != strconv.Itoa(s.contTx) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if !c.live() || !c.reading || c.contTx == 0 || r.TransactionID != strconv.Itoa(c.contTx) {
 		return
 	}
-	s.applyRespLocked(r)
-	s.setContLocked(0, nil)
+	c.applyRespLocked(r)
+	c.setContLocked(0, nil)
 }
 
 // setContLocked records the continuation command without a reply and what
-// seqMu answers meanwhile. Caller holds s.rmu.
-func (s *session) setContLocked(tx int, refusal error) {
-	s.contTx = tx
-	s.seqMu.refuse(refusal)
+// seqMu answers meanwhile. Caller holds c.rmu.
+func (c *engineConn) setContLocked(tx int, refusal error) {
+	c.contTx = tx
+	c.seqMu.refuse(refusal)
 }
 
-func (s *session) endContinuation() {
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	s.setContLocked(0, nil)
+func (c *engineConn) endContinuation() {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	c.setContLocked(0, nil)
 }
 
-// stateLocked is the state of the session, including a continuation command
-// without a reply. Caller holds s.mu.
-func (s *session) stateLocked() string {
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
+// stateLocked is the state of the connection, including a continuation command
+// without a reply. Caller holds c.mu.
+func (c *engineConn) stateLocked() string {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
 	switch {
-	case s.contTx == 0:
-		return s.state
-	case s.waiters[s.contTx] != nil:
+	case c.contTx == 0:
+		return c.state
+	case c.waiters[c.contTx] != nil:
 		return "running"
 	default:
 		return "unknown"
@@ -529,44 +763,40 @@ func (s *session) stateLocked() string {
 }
 
 // failWaiters fails every registered waiter with err and clears the table.
-func (s *session) failWaiters(conn net.Conn, err error, xmlStr string) {
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
+func (c *engineConn) failWaiters(err error, xmlStr string) {
+	c.rmu.Lock()
+	if !c.reading {
+		c.rmu.Unlock()
 		return
 	}
-	ws := s.waiters
-	s.waiters = make(map[int]*waiter)
+	ws := c.waiters
+	c.waiters = make(map[int]*waiter)
 	// A malformed packet cannot be shown to be the reply to the continuation
 	// command, so contTx stays: the state becomes "unknown".
-	if ws[s.contTx] != nil {
-		s.seqMu.refuse(errStateUnknown)
+	if ws[c.contTx] != nil {
+		c.seqMu.refuse(errStateUnknown)
 	}
-	s.rmu.Unlock()
+	c.rmu.Unlock()
 	for _, w := range ws {
 		deliver(w, readResult{xml: xmlStr, err: err})
 	}
 }
 
-// finishReader drops the session (when conn is still active) and then fails the
+// finishReader drops the connection (when it is still current) and then fails the
 // pending waiters, so a caller woken by the failure observes state=no session.
-func (s *session) finishReader(conn net.Conn, err error) {
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
+func (c *engineConn) finishReader(err error) {
+	c.rmu.Lock()
+	if !c.reading {
+		c.rmu.Unlock()
 		return
 	}
-	ws := s.waiters
-	s.waiters = nil
-	s.readerConn = nil
-	s.setContLocked(0, nil)
-	s.rmu.Unlock()
+	ws := c.waiters
+	c.waiters = nil
+	c.reading = false
+	c.setContLocked(0, nil)
+	c.rmu.Unlock()
 
-	s.mu.Lock()
-	if s.conn == conn {
-		s.dropLocked()
-	}
-	s.mu.Unlock()
+	c.s.dropConn(c)
 
 	for _, w := range ws {
 		deliver(w, readResult{err: err})
@@ -582,16 +812,16 @@ func deliver(w *waiter, res readResult) {
 	}
 }
 
-func (s *session) clearLocationLocked() {
-	s.file, s.line = "", 0
+func (c *engineConn) clearLocationLocked() {
+	c.file, c.line = "", 0
 }
 
 // location is the paused location, "-" if there is none or the last one is
-// stale. Caller holds s.mu.
-func (s *session) location() string {
-	state := s.stateLocked()
-	if s.file == "" || state == "running" || state == "unknown" {
+// stale. Caller holds c.mu.
+func (c *engineConn) location() string {
+	state := c.stateLocked()
+	if c.file == "" || state == "running" || state == "unknown" {
 		return "-"
 	}
-	return fmt.Sprintf("%s:%d", s.file, s.line)
+	return fmt.Sprintf("%s:%d", c.file, c.line)
 }
