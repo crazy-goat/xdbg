@@ -81,7 +81,9 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 	// (state="started") with breakpoints applied — return without detaching
 	// so the caller can drive: run / step_* / eval / …
 	s.mu.Lock()
-	state := s.state
+	s.cur.mu.Lock()
+	state := s.cur.state
+	s.cur.mu.Unlock()
 	output := attempt.stdout
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {

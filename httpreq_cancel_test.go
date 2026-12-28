@@ -334,7 +334,7 @@ func TestDropOrphanCancelsLateAccept(t *testing.T) {
 		engine.Close()
 	}
 	<-done
-	if len(acceptResult) != 0 || s.conn != nil {
+	if len(acceptResult) != 0 || s.cur.live() {
 		t.Fatal("the late connection was adopted")
 	}
 }

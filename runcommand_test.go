@@ -96,7 +96,7 @@ func TestAwaitCommandExitDropsBoundaryConnection(t *testing.T) {
 
 	s.mu.Lock()
 	accepted := s.acceptedConn
-	conn := s.conn
+	conn := s.cur.conn
 	s.mu.Unlock()
 	if accepted != nil {
 		t.Fatal("accepted connection left behind; want it dropped")
@@ -131,8 +131,8 @@ func TestAwaitCommandExitReportsBoundarySession(t *testing.T) {
 	go func() {
 		time.Sleep(commandExitGrace + 100*time.Millisecond)
 		s.mu.Lock()
-		s.conn = server
-		s.state = "started"
+		s.cur = newEngineConn(s, server)
+		s.cur.state = "started"
 		s.adoptErr = nil
 		s.signalReadyLocked()
 		s.mu.Unlock()

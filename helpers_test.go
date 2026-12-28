@@ -70,11 +70,10 @@ func newActiveSession(t *testing.T, state string) (*session, *fakeEngine) {
 	t.Helper()
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = state
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = state
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	return s, eng
 }
 
@@ -82,3 +81,33 @@ func newActiveSession(t *testing.T, state string) (*session, *fakeEngine) {
 func (g *seqGate) Lock() {
 	_ = g.acquire(true, false) // never refused
 }
+
+// pendingEntry is a pending breakpoint with what the current engine answered
+// for it.
+type pendingEntry struct {
+	bp
+	engineBP
+}
+
+func pendingEntries(s *session) []pendingEntry {
+	var entries []pendingEntry
+	for _, p := range s.pending {
+		entries = append(entries, pendingEntry{p, s.cur.engineBP(p.qid)})
+	}
+	return entries
+}
+
+// applied records id as the engine id of b, and returns b.
+func applied(s *session, id string, b bp) bp {
+	s.cur.setEngineBP(b.qid, engineBP{id: id})
+	return b
+}
+
+// rejected records msg as the error of the last apply of b, and returns b.
+func rejected(s *session, msg string, b bp) bp {
+	s.cur.setEngineBP(b.qid, engineBP{err: msg})
+	return b
+}
+
+// engineIDAt is the engine id of the pending entry i.
+func engineIDAt(s *session, i int) string { return s.cur.engineBP(s.pending[i].qid).id }

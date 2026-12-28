@@ -392,9 +392,7 @@ type bp struct {
 	hitValue  int    // 0 = no hit filter
 	hitCond   string // ">=", "==", "%"; set when hitValue > 0
 	temporary bool   // one-shot breakpoint (breakpoint_set -r 1)
-	id        string // assigned by the engine on apply
 	qid       string // stable local handle
-	err       string // why the last apply failed
 }
 
 // setArgs returns the breakpoint_set arguments (without -i) for b.
@@ -469,149 +467,19 @@ type acceptAttempt struct {
 	stdout    *stdoutBuffer // output of the adopted connection
 }
 
-// readResult is one packet (or failure) delivered by the reader goroutine to a
-// waiting command.
-type readResult struct {
-	xml string
-	err error
-}
-
-// waiter is one in-flight DBGp command: the reader delivers its reply (or a
-// failure) on ch, and done is closed by the command when it stops waiting so
-// the reader never blocks on a channel nobody reads.
-type waiter struct {
-	ch      chan readResult
-	done    chan struct{}
-	skipped int // packets for no command, read while this one waited; guarded by rmu
-	// continuation marks run and step_*: the script runs until the reply.
-	continuation bool
-}
-
-func isContinuation(name string) bool {
-	return name == "run" || strings.HasPrefix(name, "step_")
-}
-
-// The errors of a command that needs a paused engine while a continuation
-// command has no reply: it is pending (state=running) or it failed
-// (state=unknown).
-var (
-	errScriptRunning = errors.New("the script is running; wait for the pending call, or use stop or detach")
-	errStateUnknown  = errors.New("state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session")
-)
-
-func isRefusal(err error) bool {
-	return errors.Is(err, errScriptRunning) || errors.Is(err, errStateUnknown)
-}
-
-// seqGate is a writer-preferring read/write lock that can turn its callers
-// away: while a refusal is set, LockPaused and RLockPaused return it, also to
-// callers that already wait. So no command waits behind a running script.
-type seqGate struct {
-	mu             sync.Mutex
-	changed        sync.Cond
-	readers        int
-	writer         bool
-	writersWaiting int
-	refusal        error
-}
-
-func (g *seqGate) acquire(write, refusable bool) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if write {
-		g.writersWaiting++
-		defer func() {
-			g.writersWaiting--
-			g.changed.Broadcast() // readers wait for this writer
-		}()
-	}
-	for {
-		switch {
-		case refusable && g.refusal != nil:
-			return g.refusal
-		case write && !g.writer && g.readers == 0:
-			g.writer = true
-			return nil
-		case !write && !g.writer && g.writersWaiting == 0:
-			g.readers++
-			return nil
-		}
-		g.changed.Wait()
-	}
-}
-
-// LockPaused takes the write lock for commands that need a paused engine.
-func (g *seqGate) LockPaused() error { return g.acquire(true, true) }
-
-// RLockPaused takes a read lock for a command that needs a paused engine.
-func (g *seqGate) RLockPaused() error { return g.acquire(false, true) }
-
-func (g *seqGate) Unlock() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.writer = false
-	g.changed.Broadcast()
-}
-
-func (g *seqGate) RUnlock() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.readers--
-	g.changed.Broadcast()
-}
-
-// refuse sets or clears (nil) the refusal and wakes the waiting callers.
-func (g *seqGate) refuse(err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.refusal = err
-	g.changed.Broadcast()
-}
-
 type session struct {
-	mu          sync.Mutex
-	conn        net.Conn
-	r           *bufio.Reader
-	tx          int
-	state       string // "no session" | "started" | "break" | "stopping"; read it with stateLocked
-	file        string // current location, host path
-	line        int
-	excClass    string // exception class or PHP error from the last break, "" otherwise
-	excCode     string // DBGp error code of the exception or PHP error, if any
-	excMsg      string // exception or PHP error message
-	shutdown    bool   // stopped on "Fatal error"; stack and context are unavailable
+	mu sync.Mutex // see the lock order at engineConn
+	// cur is the current engine connection, never nil: empty before the first
+	// one, and kept after a connection ends, until the next adopt. Guarded by mu.
+	cur         *engineConn
 	pending     []bp
 	nextQID     int     // never reset when breakpoints are removed or cleared
 	watches     []watch // persists across sessions, like pending
 	nextWatchID int     // last id given; the first watch gets 1
-	// captureStdout asks the engine for a copy of the script output. stdout is
-	// the buffer of the current connection: each adopt makes a new one, and it
-	// stays after the connection ends, until the next adopt.
+	// captureStdout asks each engine for a copy of the script output.
 	captureStdout bool
-	stdout        *stdoutBuffer
 	ready         chan struct{} // closed on each adopt; lets ListenWait/DoRequest await a connection
 	adoptErr      error         // why the last adopt failed (nil on success); read by the waiters after ready closes
-	asyncBreak    bool          // engine supports `break` while running (supports_async); optimistic by default
-
-	// Concurrency: seqMu is a read lock for single commands and a write lock for
-	// a multi-command sequence such as a temporary feature_set, so no other
-	// command runs while the depth is changed. It refuses its callers while a
-	// continuation command has no reply. wmu serializes the actual conn.Write of every
-	// command (and nothing else). Reading is owned by one reader goroutine per
-	// connection, which routes each <response> to its waiter by transaction_id.
-	// rmu guards the reader bookkeeping below. The command's conn and tx are
-	// read/written under mu so adopt (which holds mu for the whole handshake) is
-	// race-free. Lock order: mu, then rmu; seqGate.mu is a leaf.
-	seqMu      seqGate
-	wmu        sync.Mutex
-	rmu        sync.Mutex
-	readerConn net.Conn        // the connection the current reader serves; nil when no reader runs
-	waiters    map[int]*waiter // transaction_id -> waiting command
-	// contTx is the continuation command of readerConn that has no reply yet, 0
-	// if none. The state is "running" while its waiter is registered, and
-	// "unknown" after the command failed without its reply (skipped-packet
-	// limit or malformed packet).
-	contTx int
 
 	// acceptedConn is the freshly accepted engine connection between Accept and
 	// adopt taking it over. A caller cancellation closes it so a late adopt
@@ -635,7 +503,7 @@ type session struct {
 	containerExec string // prefix for running commands in the container, e.g. "docker compose exec -T php-sub-api"
 
 	// Rejected extra connections, for the whole process. They have their own
-	// lock because adopt holds mu for the whole handshake. Lock order: mu, rejMu.
+	// lock because adopt holds mu for the whole handshake.
 	rejMu        sync.Mutex
 	rejected     int
 	lastRejected string // time, fileuri, appid and idekey of the last one
@@ -647,13 +515,11 @@ func newSession(localRoot, dockerRoot string) *session {
 		dockerRoot = path.Clean(dockerRoot)
 	}
 	s := &session{
-		state:      "no session",
 		ready:      make(chan struct{}),
-		asyncBreak: true, // assume the engine can break while running until it says otherwise
 		localRoot:  localRoot,
 		dockerRoot: dockerRoot,
 	}
-	s.seqMu.changed.L = &s.seqMu.mu
+	s.cur = newEngineConn(s, nil)
 	return s
 }
 
@@ -844,7 +710,7 @@ func printableRune(r rune) rune {
 // who is holding it (via lsof when available).
 func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) {
 	s.mu.Lock()
-	if s.ln != nil || s.conn != nil {
+	if s.ln != nil || s.cur.live() {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("debug session already active — call detach or stop first")
 	}
@@ -1170,145 +1036,89 @@ func (s *session) adoptAccepted(attempt *acceptAttempt, conn net.Conn) {
 		return
 	}
 	s.adoptLocked(conn)
-	attempt.stdout = s.stdout
+	attempt.stdout = s.cur.stdout // also of a connection that has ended
 }
 
-// adoptLocked takes over conn while s.mu is already held.
+// adoptLocked takes over conn while s.mu is already held. It holds s.mu for the
+// whole handshake, so status and the other calls wait for it.
 func (s *session) adoptLocked(conn net.Conn) {
 	s.acceptedConn = nil
-	s.endContinuation()
-	if s.conn != nil {
-		s.conn.Close()
-	}
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.wmu.Lock()
-	s.tx = 0
-	s.wmu.Unlock()
-	s.file, s.line = "", 0
-	s.excClass, s.excCode, s.excMsg = "", "", ""
-	s.shutdown = false
-	s.adoptErr = nil
-	s.stdout = nil
+	old := s.cur
+	old.endContinuation()
+	old.close()
+	c := newEngineConn(s, conn)
+	// The ids stay until the handshake replaces them, also when it fails.
+	c.bps = old.copyBPs()
 	if s.captureStdout {
-		s.stdout = &stdoutBuffer{}
+		c.stdout = &stdoutBuffer{}
 	}
+	s.cur = c
+	s.adoptErr = nil
 	// A stuck or half-connected engine must not hold s.mu forever: the deadline
 	// turns it into a read/write error, which failHandshakeLocked reports.
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 
-	initXML, err := s.readPacket()
-	if err != nil {
-		s.failHandshakeLocked("read init", err)
+	if step, err := c.handshake(s.pending); err != nil {
+		s.failHandshakeLocked(step, err)
 		return
 	}
-	var ir struct {
-		XMLName xml.Name
-		Fileuri string `xml:"fileuri,attr"`
-	}
-	if err := unmarshal(initXML, &ir); err != nil {
-		s.failHandshakeLocked("parse init", err)
-		return
-	}
-	if ir.XMLName.Local != "init" {
-		s.failHandshakeLocked("parse init", fmt.Errorf("unexpected DBGp packet <%s>", ir.XMLName.Local))
-		return
-	}
-	s.state = "started"
-	log.Printf("session started: %s", s.toHost(ir.Fileuri))
-
-	s.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
-	s.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
-	s.rawLocked("feature_set", "-n max_data -v 4096")                            //nolint:errcheck // best-effort feature negotiation
-	s.rawLocked("feature_set", "-n breakpoint_details -v 1")                     //nolint:errcheck // best-effort, Xdebug >= 3.3
-	s.rawLocked("feature_set", "-n breakpoint_include_return_value -v 1")        //nolint:errcheck // best-effort, Xdebug >= 3.3
-	s.negotiateAsyncBreakLocked()
-	s.copyStdoutLocked()
-	for i := range s.pending {
-		p := &s.pending[i]
-		p.id, p.err = "", ""
-		r, _, err := s.rawLocked("breakpoint_set", p.setArgs())
-		if err != nil {
-			p.err = err.Error()
-			switch p.kind {
-			case "exception":
-				log.Printf("breakpoint exception %s rejected: %v", p.exception, err)
-			case "call", "return":
-				log.Printf("breakpoint %s rejected: %v", p.describe(s.toHost), err)
-			default:
-				log.Printf("breakpoint %s:%d rejected: %v", p.file, p.line, err)
-			}
-			continue
-		}
-		p.id = r.ID
-	}
-
-	// No breakpoints: run the script to completion and finalize the session so
-	// the request isn't left blocked. After `run` the engine reaches "stopping"
-	// (script done) and waits for one more command before it tears down and
-	// releases the connection — send `stop` to let the request return. This also
-	// unblocks external requests (browser, curl) that no one drives explicitly.
-	if len(s.pending) == 0 {
-		r, _, _ := s.rawLocked("run", "")
-		if r != nil && r.Status == "stopping" {
-			s.rawLocked("stop", "") //nolint:errcheck // best-effort stop
-		}
-		s.dropLocked()
-	}
-	if s.conn != nil {
-		s.conn.SetDeadline(time.Time{})
-		s.startReader(s.conn, s.r)
+	if c.live() {
+		conn.SetDeadline(time.Time{})
+		s.startReader(c, old)
 	}
 
 	s.signalReadyLocked()
 }
 
-// copyStdoutLocked asks the engine to send a copy of the script output. Mode 1
-// (copy) leaves the output of the application unchanged; mode 2 would take it
-// away from the HTTP response and the command. Without support the session
-// runs on without capture. Caller holds mu; only runs during adopt.
-func (s *session) copyStdoutLocked() {
-	if s.stdout == nil {
-		return
-	}
-	r, _, err := s.rawLocked("stdout", "-c 1")
-	if err == nil && r.Success == "0" {
-		err = errors.New(`success="0"`)
-	}
-	if err != nil {
-		log.Printf("stdout capture not available, continuing without it: %v", err)
-		s.stdout = nil
-	}
+// startReader starts the reader of c, which replaces previous.
+func (s *session) startReader(c, previous *engineConn) {
+	previous.abandonReader()
+	c.startReader()
 }
 
-// negotiateAsyncBreakLocked asks the engine whether it can interrupt a running
-// script (DBGp feature supports_async). When the engine answers "0", pause
-// cannot work and cmd("break") is rejected early instead of blocking. Any
-// failure (old engine, no property, read error) leaves the optimistic default
-// in place. Caller holds mu; only runs during adopt, before the reader starts.
-func (s *session) negotiateAsyncBreakLocked() {
-	r, _, err := s.rawLocked("feature_get", "-n supports_async")
-	if err != nil || r == nil || len(r.Props) == 0 {
-		return
-	}
-	s.asyncBreak = strings.TrimSpace(decodeVal(r.Props[0])) != "0"
-	if !s.asyncBreak {
-		log.Printf("engine reports supports_async=0: pause cannot interrupt a running run")
-	}
-}
-
-// dropLocked closes the engine connection and resets the session state.
-// s.mu must be held.
+// dropLocked closes the current connection and resets its state. s.mu must be
+// held.
 func (s *session) dropLocked() {
-	if s.conn != nil {
-		_ = s.conn.Close()
-		s.conn = nil
+	s.cur.mu.Lock()
+	defer s.cur.mu.Unlock()
+	s.cur.dropLocked()
+}
+
+// liveLocked returns the current connection, or nil when there is none. s.mu
+// must be held.
+func (s *session) liveLocked() *engineConn {
+	if !s.cur.live() {
+		return nil
 	}
-	s.state = "no session"
-	s.endContinuation()
-	s.clearLocationLocked()
-	s.excClass, s.excCode, s.excMsg = "", "", ""
-	s.shutdown = false
+	return s.cur
+}
+
+// current returns s.cur.
+func (s *session) current() *engineConn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cur
+}
+
+// lockCurrent takes the gate of the current connection, for writing when write
+// is true. A connection that was replaced during the wait is let go, and the
+// gate of its successor is taken. It returns the connection and the unlock
+// function, or the refusal of a running script. The caller must not hold s.mu.
+func (s *session) lockCurrent(write bool) (*engineConn, func(), error) {
+	for {
+		c := s.current()
+		lock, unlock := c.seqMu.RLockPaused, c.seqMu.RUnlock
+		if write {
+			lock, unlock = c.seqMu.LockPaused, c.seqMu.Unlock
+		}
+		if err := lock(); err != nil {
+			return nil, nil, err
+		}
+		if s.current() == c {
+			return c, unlock, nil
+		}
+		unlock()
+	}
 }
 
 // failHandshakeLocked drops the connection after a failed DBGp handshake and
@@ -1334,100 +1144,15 @@ func (s *session) handshakeError() error {
 	return s.adoptErr
 }
 
-// --- wire protocol ----------------------------------------------------------
-
-// readPacket reads one length-prefixed, NUL-terminated DBGp packet: LEN\0XML\0
-func (s *session) readPacket() (string, error) { return readPacketFrom(s.r) }
-
-// readPacketFrom reads one DBGp packet from r. It is shared by the synchronous
-// handshake (readPacket) and the per-connection reader goroutine.
-func readPacketFrom(r *bufio.Reader) (string, error) { return readPacketMax(r, maxPacketLen) }
-
-// readPacketMax reads one DBGp packet with a payload of at most maxLen bytes.
-func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
-	lenStr, err := r.ReadString(0)
-	if err != nil {
-		return "", err
-	}
-	n, err := strconv.Atoi(strings.TrimRight(lenStr, "\x00"))
-	if err != nil {
-		return "", fmt.Errorf("bad length %q: %w", lenStr, err)
-	}
-	if n < 0 || n > maxLen {
-		return "", fmt.Errorf("bad length %d (max %d)", n, maxLen)
-	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return "", err
-	}
-	b, err := r.ReadByte()
-	if err != nil {
-		return "", fmt.Errorf("read trailing NUL: %w", err)
-	}
-	if b != 0 {
-		return "", fmt.Errorf("expected NUL after packet, got %q", b)
-	}
-	return string(buf), nil
-}
-
-// rawLocked sends one command and reads its reply synchronously. It is used by
-// the adopt handshake (before the reader goroutine starts) and by tests; normal
-// commands go through cmd, which does not hold s.mu while waiting. Caller holds mu.
-func (s *session) rawLocked(name, args string) (*xResp, string, error) {
-	if s.conn == nil {
-		return nil, "", fmt.Errorf("no active session")
-	}
-	s.wmu.Lock()
-	s.tx++
-	tx := s.tx
-	line := name + " -i " + strconv.Itoa(tx)
-	if args != "" {
-		line += " " + args
-	}
-	_, werr := s.conn.Write([]byte(line + "\x00"))
-	s.wmu.Unlock()
-	if werr != nil {
-		s.dropLocked()
-		return nil, "", werr
-	}
-	want := strconv.Itoa(tx)
-	var r xResp
-	var xmlStr string
-	for skipped := 0; ; {
-		if skipped >= maxSkippedPackets {
-			return nil, "", fmt.Errorf("%s: no response with transaction_id %s after %d other packets", name, want, maxSkippedPackets)
-		}
-		var err error
-		xmlStr, err = s.readPacket()
-		if err != nil {
-			s.dropLocked() // keep the #36 behaviour: drop the connection on a read error
-			return nil, "", err
-		}
-		r = xResp{}
-		if err = unmarshal(xmlStr, &r); err != nil {
-			return nil, xmlStr, fmt.Errorf("parse %s response: %w", name, err)
-		}
-		if r.XMLName.Local == "response" && r.TransactionID == want {
-			break
-		}
-		if s.stdout.collect(r.XMLName.Local, xmlStr) {
-			continue // output does not count toward maxSkippedPackets
-		}
-		log.Printf("dropping DBGp packet while waiting for %s (tx %s): <%s transaction_id=%q>", name, want, r.XMLName.Local, r.TransactionID)
-		skipped++
-	}
-	s.applyRespLocked(&r)
-	return &r, xmlStr, r.err(name)
-}
-
 // cmd sends one DBGp command and returns its response. It does not hold s.mu
 // while waiting, so another MCP call (e.g. stop) can run at the same time.
 func (s *session) cmd(name, args string) (*xResp, string, error) {
-	if err := s.seqMu.RLockPaused(); err != nil {
+	c, unlock, err := s.lockCurrent(false)
+	if err != nil {
 		return nil, "", err
 	}
-	defer s.seqMu.RUnlock()
-	return s.cmdLocked(name, args, 0)
+	defer unlock()
+	return c.send(name, args, 0)
 }
 
 // cmdWithin is cmd with an optional deadline. A non-zero timeout bounds both
@@ -1442,390 +1167,32 @@ func (s *session) cmdWithin(name, args string, timeout time.Duration) (*xResp, s
 	return s.cmdLocked(name, args, timeout)
 }
 
-// cmdLocked sends one DBGp command without taking seqMu. Callers hold seqMu
-// (read for cmd, write for PropertyGet) or are control commands (cmdWithin);
-// the function itself does not take seqMu.
+// cmdLocked sends one DBGp command on the current connection without taking
+// seqMu; the caller sends a control command.
 func (s *session) cmdLocked(name, args string, timeout time.Duration) (*xResp, string, error) {
-	// Read conn under mu so adopt (which holds mu for the whole handshake)
-	// cannot race with a command issued mid-handshake.
-	s.mu.Lock()
-	conn := s.conn
-	s.mu.Unlock()
-	return s.cmdOnLocked(conn, name, args, timeout)
+	// current waits for adopt (which holds mu for the whole handshake), so a
+	// command cannot race with a connection mid-handshake.
+	return s.current().send(name, args, timeout)
 }
 
-// cmdOn is cmd bound to conn: it fails without sending anything when the reader
-// of conn is no longer running. Use it for arguments that are valid only in one
-// engine session, such as breakpoint ids.
-func (s *session) cmdOn(conn net.Conn, name, args string) (*xResp, string, error) {
-	if err := s.seqMu.RLockPaused(); err != nil {
+// cmdOn is cmd bound to c: it fails without sending anything when c no longer
+// reads. Use it for arguments that are valid only in one engine session, such
+// as breakpoint ids.
+func (s *session) cmdOn(c *engineConn, name, args string) (*xResp, string, error) {
+	if err := c.seqMu.RLockPaused(); err != nil {
 		return nil, "", err
 	}
-	defer s.seqMu.RUnlock()
-	return s.cmdOnLocked(conn, name, args, 0)
+	defer c.seqMu.RUnlock()
+	return c.send(name, args, 0)
 }
 
-// cmdOnLocked is cmdLocked bound to conn. The identity check is atomic with the
-// waiter registration, and the command is written to conn only.
-func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Duration) (*xResp, string, error) {
-	if conn == nil {
-		return nil, "", fmt.Errorf("no active session")
-	}
-
-	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{}), continuation: isContinuation(name)}
-	s.wmu.Lock()
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
-		s.wmu.Unlock()
-		return nil, "", fmt.Errorf("no active session")
-	}
-	// Assign the transaction id only once we know the command will be sent, so
-	// a rejected call does not leave a gap. tx is guarded by wmu here; adopt's
-	// handshake writes it under mu but always finishes before a reader starts.
-	s.tx++
-	tx := s.tx
-	s.waiters[tx] = w
-	if w.continuation {
-		// Set before the write, so the reply cannot come first.
-		s.contTx = tx
-		s.seqMu.refuse(errScriptRunning)
-	}
-	s.rmu.Unlock()
-
-	line := name + " -i " + strconv.Itoa(tx)
-	if args != "" {
-		line += " " + args
-	}
-	if timeout > 0 {
-		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
-	}
-	_, werr := conn.Write([]byte(line + "\x00"))
-	if timeout > 0 {
-		_ = conn.SetWriteDeadline(time.Time{})
-	}
-	s.wmu.Unlock()
-	if werr != nil {
-		s.removeWaiter(tx, w)
-		if w.continuation {
-			s.endContinuation() // never sent
-		}
-		close(w.done)
-		s.dropConn(conn)
-		return nil, "", werr
-	}
-	defer close(w.done)
-	defer s.removeWaiter(tx, w)
-
-	var timeoutCh <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
-		defer t.Stop()
-		timeoutCh = t.C
-	}
-	select {
-	case res := <-w.ch:
-		if errors.Is(res.err, errSkippedLimit) {
-			hint := ""
-			if w.continuation {
-				hint = "; the script may still be running: check status, or use stop or detach to end the session"
-			}
-			res.err = fmt.Errorf("%s: %w%s", name, res.err, hint)
-		}
-		return s.finishRead(name, strconv.Itoa(tx), res)
-	case <-timeoutCh:
-		return nil, "", fmt.Errorf("%s: no response within %s", name, timeout)
-	}
-}
-
-// finishRead parses a reply delivered by the reader and applies it to the
-// session. It mirrors the matching rawLocked does during the handshake.
-func (s *session) finishRead(name, wantTx string, res readResult) (*xResp, string, error) {
-	if res.err != nil {
-		if res.xml != "" {
-			hint := ""
-			if isContinuation(name) {
-				hint = "; the state is now unknown: if status stays unknown, use stop or detach to end the session"
-			}
-			return nil, res.xml, fmt.Errorf("parse %s response: %w%s", name, res.err, hint)
-		}
-		return nil, "", res.err
-	}
-	var r xResp
-	if err := unmarshal(res.xml, &r); err != nil {
-		return nil, res.xml, fmt.Errorf("parse %s response: %w", name, err)
-	}
-	if r.XMLName.Local != "response" || r.TransactionID != wantTx {
-		return nil, res.xml, fmt.Errorf("%s: unexpected DBGp packet <%s transaction_id=%q>", name, r.XMLName.Local, r.TransactionID)
-	}
-	// The reader has applied the reply of a continuation command already; a
-	// newer one may run by now.
-	if !isContinuation(name) {
-		s.applyResp(&r)
-	}
-	return &r, res.xml, r.err(name)
-}
-
-// applyResp records the state and location carried by a response.
-func (s *session) applyResp(r *xResp) {
+// dropConn drops c when it is still the current connection.
+func (s *session) dropConn(c *engineConn) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.applyRespLocked(r)
-}
-
-// applyRespLocked records the state, location and exception details carried by
-// a response. Caller holds s.mu (or is adopt before the reader starts).
-func (s *session) applyRespLocked(r *xResp) {
-	if r.Status != "" {
-		s.state = r.Status
-		if r.Status != "break" {
-			s.clearLocationLocked()
-		}
-		if r.Message != nil {
-			s.excClass = r.Message.Exception
-			s.excCode = r.Message.Code
-			s.excMsg = strings.TrimSpace(r.Message.Text)
-		} else {
-			s.excClass, s.excCode, s.excMsg = "", "", ""
-		}
-		s.shutdown = s.excClass == "Fatal error"
-	}
-	if r.Message != nil && r.Message.Filename != "" {
-		s.file, s.line = s.toHost(r.Message.Filename), r.Message.Lineno
-	}
-}
-
-// removeWaiter drops tx from the waiter table when it is still ours.
-func (s *session) removeWaiter(tx int, w *waiter) {
-	s.rmu.Lock()
-	if s.waiters != nil && s.waiters[tx] == w {
-		delete(s.waiters, tx)
-	}
-	s.rmu.Unlock()
-}
-
-// dropConn closes the session when conn is still the active connection.
-func (s *session) dropConn(conn net.Conn) {
-	s.mu.Lock()
-	if s.conn == conn {
+	if s.liveLocked() == c {
 		s.dropLocked()
 	}
 	s.mu.Unlock()
-}
-
-// --- reader goroutine -------------------------------------------------------
-
-// startReader launches the goroutine that owns reading for conn. It is called
-// at the end of a successful adopt, after the synchronous handshake is done, so
-// the reader never steals the <init> or handshake replies. Each connection gets
-// a fresh waiter table, so a late reader for an old connection cannot disturb
-// the current one.
-//
-// Replacing the reader also orphans any command still waiting on the previous
-// connection: its reader now sees a readerConn mismatch and returns without
-// failing them. Fail them here with a connection-closed error so a command such
-// as a timeout-less run cannot block forever.
-func (s *session) startReader(conn net.Conn, r *bufio.Reader) {
-	s.rmu.Lock()
-	previous := s.waiters
-	s.readerConn = conn
-	s.waiters = make(map[int]*waiter)
-	s.setContLocked(0, nil)
-	s.rmu.Unlock()
-	for _, w := range previous {
-		deliver(w, readResult{err: fmt.Errorf("connection closed")})
-	}
-	go s.readLoop(conn, r, s.stdout)
-}
-
-// readLoop reads packets and routes each <response> to its waiter by
-// transaction_id. stdout streams go to out, the buffer of this connection.
-// Other stream, notify and unsolicited packets are logged and dropped, as
-// rawLocked did (#33), and counted against each pending command; a malformed
-// packet fails every waiter because it cannot be attributed. When the
-// connection ends, every pending waiter is failed and the session is dropped.
-func (s *session) readLoop(conn net.Conn, r *bufio.Reader, out *stdoutBuffer) {
-	for {
-		xmlStr, err := readPacketFrom(r)
-		if err != nil {
-			s.finishReader(conn, err)
-			return
-		}
-		var resp xResp
-		if perr := unmarshal(xmlStr, &resp); perr != nil {
-			log.Printf("dropping malformed DBGp packet: %v", perr)
-			s.failWaiters(conn, perr, xmlStr)
-			continue
-		}
-		// Stored before a later reply is delivered, so the command sees it.
-		if out.collect(resp.XMLName.Local, xmlStr) {
-			continue
-		}
-		if resp.XMLName.Local == "response" && resp.TransactionID != "" {
-			// Before the delivery: the command must find the new state.
-			s.settleContinuation(conn, &resp)
-			if s.deliverResponse(conn, resp.TransactionID, xmlStr) {
-				continue
-			}
-		}
-		log.Printf("dropping DBGp packet while waiting: <%s transaction_id=%q>", resp.XMLName.Local, resp.TransactionID)
-		// A delivered response does not reach this line; every dropped packet counts.
-		s.countSkipped(conn)
-	}
-}
-
-// deliverResponse hands a response to the waiter for tx, if one is registered
-// for the current connection. It reports whether a waiter existed. The waiter is
-// no longer pending afterwards.
-func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
-	tx, err := strconv.Atoi(txStr)
-	if err != nil {
-		return false
-	}
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
-		return false
-	}
-	w := s.waiters[tx]
-	delete(s.waiters, tx)
-	s.rmu.Unlock()
-	if w == nil {
-		return false
-	}
-	deliver(w, readResult{xml: xmlStr})
-	return true
-}
-
-// countSkipped counts one dropped packet against every pending command and
-// fails the commands that reached maxSkippedPackets. A later reply for a failed
-// command finds no waiter, so it is dropped too. For a continuation command,
-// contTx stays set without a waiter, which makes the state "unknown".
-func (s *session) countSkipped(conn net.Conn) {
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
-		return
-	}
-	stuck := make(map[int]*waiter)
-	for tx, w := range s.waiters {
-		w.skipped++
-		if w.skipped >= maxSkippedPackets {
-			stuck[tx] = w
-			delete(s.waiters, tx)
-			if w.continuation {
-				s.seqMu.refuse(errStateUnknown)
-			}
-		}
-	}
-	s.rmu.Unlock()
-	for tx, w := range stuck {
-		deliver(w, readResult{err: fmt.Errorf("no response with transaction_id %d %w", tx, errSkippedLimit)})
-	}
-}
-
-// settleContinuation ends the running state when r is the reply to the
-// continuation command, also a late reply to one that already failed. The new
-// state is visible before other commands are accepted again.
-func (s *session) settleContinuation(conn net.Conn, r *xResp) {
-	// Other replies must not wait for mu here.
-	s.rmu.Lock()
-	mine := s.contTx != 0 && r.TransactionID == strconv.Itoa(s.contTx)
-	s.rmu.Unlock()
-	if !mine {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	if s.conn != conn || s.readerConn != conn || s.contTx == 0 || r.TransactionID != strconv.Itoa(s.contTx) {
-		return
-	}
-	s.applyRespLocked(r)
-	s.setContLocked(0, nil)
-}
-
-// setContLocked records the continuation command without a reply and what
-// seqMu answers meanwhile. Caller holds s.rmu.
-func (s *session) setContLocked(tx int, refusal error) {
-	s.contTx = tx
-	s.seqMu.refuse(refusal)
-}
-
-func (s *session) endContinuation() {
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	s.setContLocked(0, nil)
-}
-
-// stateLocked is the state of the session, including a continuation command
-// without a reply. Caller holds s.mu.
-func (s *session) stateLocked() string {
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	switch {
-	case s.contTx == 0:
-		return s.state
-	case s.waiters[s.contTx] != nil:
-		return "running"
-	default:
-		return "unknown"
-	}
-}
-
-// failWaiters fails every registered waiter with err and clears the table.
-func (s *session) failWaiters(conn net.Conn, err error, xmlStr string) {
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
-		return
-	}
-	ws := s.waiters
-	s.waiters = make(map[int]*waiter)
-	// A malformed packet cannot be shown to be the reply to the continuation
-	// command, so contTx stays: the state becomes "unknown".
-	if ws[s.contTx] != nil {
-		s.seqMu.refuse(errStateUnknown)
-	}
-	s.rmu.Unlock()
-	for _, w := range ws {
-		deliver(w, readResult{xml: xmlStr, err: err})
-	}
-}
-
-// finishReader drops the session (when conn is still active) and then fails the
-// pending waiters, so a caller woken by the failure observes state=no session.
-func (s *session) finishReader(conn net.Conn, err error) {
-	s.rmu.Lock()
-	if s.readerConn != conn {
-		s.rmu.Unlock()
-		return
-	}
-	ws := s.waiters
-	s.waiters = nil
-	s.readerConn = nil
-	s.setContLocked(0, nil)
-	s.rmu.Unlock()
-
-	s.mu.Lock()
-	if s.conn == conn {
-		s.dropLocked()
-	}
-	s.mu.Unlock()
-
-	for _, w := range ws {
-		deliver(w, readResult{err: err})
-	}
-}
-
-// deliver sends res to w without ever blocking: if the command already stopped
-// waiting, w.done is closed and the result is dropped.
-func deliver(w *waiter, res readResult) {
-	select {
-	case w.ch <- res:
-	case <-w.done:
-	}
 }
 
 // --- path translation -------------------------------------------------------
@@ -1883,27 +1250,16 @@ func fileURI(containerPath string) string {
 
 // --- public command methods (used by both MCP and HTTP front-ends) ----------
 
-func (s *session) clearLocationLocked() {
-	s.file, s.line = "", 0
-}
-
-// location is the paused location, "-" if there is none or the last one is
-// stale. Caller holds s.mu.
-func (s *session) location() string {
-	state := s.stateLocked()
-	if s.file == "" || state == "running" || state == "unknown" {
-		return "-"
-	}
-	return fmt.Sprintf("%s:%d", s.file, s.line)
-}
-
 func (s *session) Status() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.stateLocked(), s.location(), len(s.pending))
-	if n := s.stdout.size(); n > 0 {
+	c := s.cur
+	c.mu.Lock()
+	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", c.stateLocked(), c.location(), len(s.pending))
+	if n := c.stdout.size(); n > 0 {
 		out += fmt.Sprintf("\nstdout_buffered=%d bytes", n)
 	}
+	c.mu.Unlock()
 	s.rejMu.Lock()
 	defer s.rejMu.Unlock()
 	if s.rejected > 0 {
@@ -1931,36 +1287,39 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 }
 
 // addBreakpoint appends b to the pending list. In a live session it first sets
-// b in the engine, and reports applied=true with the engine id. The id is
-// recorded only while the connection that issued it is still current. If that
-// connection was replaced or ended, adopt did not see b, so it is set again on
-// the new session or stays queued. While the script runs, b is only queued and
-// note tells the caller why the current session does not get it.
-func (s *session) addBreakpoint(b bp) (_ bp, applied bool, note string, _ error) {
+// b in the engine, and returns the engine id; the id is "" when b is only
+// queued. The id is recorded only while the connection that issued it is still
+// current. If that connection was replaced or ended, adopt did not see b, so it
+// is set again on the new session or stays queued. While the script runs, b is
+// only queued and note tells the caller why the current session does not get it.
+func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.conn != nil && (s.stateLocked() == "started" || s.stateLocked() == "break") {
-		conn := s.conn
+	for c := s.liveLocked(); c != nil; c = s.liveLocked() {
+		if state := c.currentState(); state != "started" && state != "break" {
+			break
+		}
 		s.mu.Unlock()
-		r, _, err := s.cmdOn(conn, "breakpoint_set", b.setArgs())
+		r, _, err := s.cmdOn(c, "breakpoint_set", b.setArgs())
 		s.mu.Lock()
 		if isRefusal(err) {
 			continue // a run started meanwhile
 		}
-		if err != nil && (s.conn == conn || s.conn == nil) {
-			return b, false, "", err
+		now := s.liveLocked()
+		if err != nil && (now == c || now == nil) {
+			return "", false, "", err
 		}
-		if err == nil && s.conn == conn {
-			b.id = r.ID
+		if err == nil && now == c {
+			c.setEngineBP(b.qid, engineBP{id: r.ID})
 			s.pending = append(s.pending, b)
-			return b, true, "", nil
+			return r.ID, true, "", nil
 		}
 	}
-	if state := s.stateLocked(); state == "running" || state == "unknown" {
+	if state := s.cur.currentState(); state == "running" || state == "unknown" {
 		note = fmt.Sprintf("\nnote: not set in the current session because the script is running (state=%s); to use it there, call breakpoint_remove %s and set it again when the script is paused", state, b.qid)
 	}
 	s.pending = append(s.pending, b)
-	return b, false, note, nil
+	return "", false, note, nil
 }
 
 func (s *session) SetBreakpoint(b bp) (string, error) {
@@ -1984,14 +1343,14 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	b, applied, queuedNote, err := s.addBreakpoint(b)
+	id, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
 		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s%s", b.qid, b.describe(identity), note, queuedNote), nil
 	}
-	return fmt.Sprintf("breakpoint set id=%s %s%s", b.id, b.describe(identity), note), nil
+	return fmt.Sprintf("breakpoint set id=%s %s%s", id, b.describe(identity), note), nil
 }
 
 // SetExceptionBreakpoint sets an exception breakpoint for name, which is an
@@ -2015,14 +1374,14 @@ func (s *session) SetExceptionBreakpoint(name string, hitValue int, hitCond stri
 	s.nextQID++
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
-	b, applied, queuedNote, err := s.addBreakpoint(b)
+	id, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
 		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)%s", name, queuedNote), nil
 	}
-	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)", b.id, name), nil
+	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)", id, name), nil
 }
 
 // SetFunctionBreakpoint sets a breakpoint on a function or method call or
@@ -2063,19 +1422,19 @@ func (s *session) SetFunctionBreakpoint(function, class, on string, hitValue int
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	b, applied, queuedNote, err := s.addBreakpoint(b)
+	id, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
 		return fmt.Sprintf("function breakpoint queued %s (applied on next session)%s", b.describe(identity), queuedNote), nil
 	}
-	return fmt.Sprintf("function breakpoint set id=%s %s", b.id, b.describe(identity)), nil
+	return fmt.Sprintf("function breakpoint set id=%s %s", id, b.describe(identity)), nil
 }
 
 func (s *session) BreakpointList() (string, error) {
 	s.mu.Lock()
-	hasConn := s.conn != nil
+	hasConn := s.cur.live()
 	s.mu.Unlock()
 	var b strings.Builder
 	note := ""
@@ -2097,9 +1456,9 @@ func (s *session) BreakpointList() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range s.pending {
-		if p.err != "" {
-			fmt.Fprintf(&b, "rejected %s %s: %s\n", p.qid, p.describe(s.toHost), p.err)
-		} else if s.conn == nil || p.id == "" {
+		if e := s.cur.engineBP(p.qid); e.err != "" {
+			fmt.Fprintf(&b, "rejected %s %s: %s\n", p.qid, p.describe(s.toHost), e.err)
+		} else if !s.cur.live() || e.id == "" {
 			fmt.Fprintf(&b, "queued %s %s\n", p.qid, p.describe(s.toHost))
 		}
 	}
@@ -2129,8 +1488,8 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 	s.mu.Lock()
 	found, qid, engineID := false, "", id
 	for _, p := range s.pending {
-		if p.qid == id || p.id == id {
-			found, qid, engineID = true, p.qid, p.id
+		if e := s.cur.engineBP(p.qid); p.qid == id || e.id == id {
+			found, qid, engineID = true, p.qid, e.id
 			break
 		}
 	}
@@ -2140,22 +1499,23 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 			return "", err
 		}
 	}
-	conn := s.conn
+	c := s.liveLocked()
 	// Without an engine command, update the list in this critical section, so
 	// adopt cannot apply the entry in between.
-	if found && (conn == nil || engineID == "") {
+	if found && (c == nil || engineID == "") {
 		s.removePendingLocked(qid)
 		s.mu.Unlock()
 		return "removed " + id, nil
 	}
 	s.mu.Unlock()
-	if conn == nil {
+	if c == nil {
 		return "", fmt.Errorf("no active session")
 	}
-	_, _, err := s.cmdOn(conn, "breakpoint_remove", "-d "+engineID)
+	_, _, err := s.cmdOn(c, "breakpoint_remove", "-d "+engineID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	replaced := s.conn != nil && s.conn != conn
+	now := s.liveLocked()
+	replaced := now != nil && now != c
 	// adopt applied a still listed entry to the new engine: keep it.
 	if replaced && found && slices.ContainsFunc(s.pending, func(p bp) bool { return p.qid == qid }) {
 		return "", fmt.Errorf("session was replaced during the removal; breakpoint %s is still set, retry with %s", qid, qid)
@@ -2177,6 +1537,7 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 func (s *session) removePendingLocked(qid string) {
 	if i := slices.IndexFunc(s.pending, func(p bp) bool { return p.qid == qid }); i >= 0 {
 		s.pending = slices.Delete(s.pending, i, i+1)
+		s.cur.forgetBP(qid)
 	}
 }
 
@@ -2185,23 +1546,25 @@ func (s *session) removePendingLocked(qid string) {
 func (s *session) BreakpointClearAll() (string, error) {
 	// The gate comes first: a session that is replaced during this wait has the
 	// entries applied again, and the snapshot below must see that.
-	refused := s.seqMu.RLockPaused()
+	_, unlock, refused := s.lockCurrent(false)
 	if refused == nil {
-		defer s.seqMu.RUnlock()
+		defer unlock()
 	}
 	s.mu.Lock()
+	var ids []string // engine ids of the applied entries
 	for _, p := range s.pending {
-		if p.id != "" {
-			if err := validateBreakpointID(p.id); err != nil {
+		if id := s.cur.engineBP(p.qid).id; id != "" {
+			if err := validateBreakpointID(id); err != nil {
 				s.mu.Unlock()
 				return "", err
 			}
+			ids = append(ids, id)
 		}
 	}
-	conn := s.conn
+	c := s.liveLocked()
 	// A running script keeps the applied breakpoints, so a refused clear changes
 	// nothing. Queued entries need no engine command.
-	if refused != nil && conn != nil && slices.ContainsFunc(s.pending, func(p bp) bool { return p.id != "" }) {
+	if refused != nil && c != nil && len(ids) > 0 {
 		s.mu.Unlock()
 		return "", refused
 	}
@@ -2209,18 +1572,21 @@ func (s *session) BreakpointClearAll() (string, error) {
 	// entry that is about to go.
 	pending := s.pending
 	s.pending = nil
+	for _, p := range pending {
+		s.cur.forgetBP(p.qid)
+	}
 	s.mu.Unlock()
 	// If a session is active, tell the engine to drop each applied breakpoint.
-	// The ids belong to conn: a replacement engine must not receive them.
-	for _, p := range pending {
-		if conn != nil && p.id != "" {
-			s.cmdOnLocked(conn, "breakpoint_remove", "-d "+p.id, 0) //nolint:errcheck // best-effort cleanup
+	// The ids belong to c: a replacement engine must not receive them.
+	for _, id := range ids {
+		if c != nil {
+			c.send("breakpoint_remove", "-d "+id, 0) //nolint:errcheck // best-effort cleanup
 		}
 	}
 	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if conn != nil && s.conn != nil && s.conn != conn {
+	if now := s.liveLocked(); c != nil && now != nil && now != c {
 		out += "\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)"
 	}
 	return out, nil
@@ -2272,19 +1638,24 @@ func (s *session) WatchClear() (string, error) {
 // evaluates each watch and shows the values.
 func (s *session) WatchList() (string, error) {
 	// A running script only refuses the values, not the list.
-	refused := s.seqMu.RLockPaused()
+	c, unlock, refused := s.lockCurrent(false)
 	if refused == nil {
-		defer s.seqMu.RUnlock()
+		defer unlock()
 	}
 	s.mu.Lock()
 	ws := append([]watch(nil), s.watches...)
-	paused := refused == nil && s.conn != nil && s.state == "break"
 	s.mu.Unlock()
+	paused := false
+	if refused == nil {
+		c.mu.Lock()
+		paused = c.live() && c.state == "break"
+		c.mu.Unlock()
+	}
 	if len(ws) == 0 {
 		return "(no watches)", nil
 	}
 	if paused {
-		return s.watchesLocked(ws), nil
+		return c.watchesLocked(ws), nil
 	}
 	var b strings.Builder
 	for _, w := range ws {
@@ -2305,10 +1676,10 @@ func escapeWatchLine(sv string) string {
 }
 
 // watchesLocked evaluates a snapshot of the watches and renders the watches
-// block. It returns "" when the snapshot is empty. The caller holds seqMu for
+// block. It returns "" when the snapshot is empty. The caller holds c.seqMu for
 // reading or writing. An error in one watch is shown in its line and does not
 // stop the other watches.
-func (s *session) watchesLocked(ws []watch) string {
+func (c *engineConn) watchesLocked(ws []watch) string {
 	if len(ws) == 0 {
 		return ""
 	}
@@ -2316,7 +1687,7 @@ func (s *session) watchesLocked(ws []watch) string {
 	b.WriteString("watches:")
 	for _, w := range ws {
 		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, escapeWatchLine(w.expr))
-		p, err := s.evalPropLocked(w.expr)
+		p, err := c.evalPropLocked(w.expr)
 		switch {
 		case err != nil:
 			b.WriteString(escapeWatchLine(err.Error()))
@@ -2353,9 +1724,10 @@ type watch struct {
 // top-level local variables of frame 0.
 func (s *session) step(cmd string, withLocals bool) (out string, err error) {
 	if cmd == "break" {
-		s.mu.Lock()
-		async := s.asyncBreak
-		s.mu.Unlock()
+		c := s.current()
+		c.mu.Lock()
+		async := c.asyncBreak
+		c.mu.Unlock()
 		if !async {
 			return "", fmt.Errorf("engine does not support async break (supports_async=0)")
 		}
@@ -2364,28 +1736,32 @@ func (s *session) step(cmd string, withLocals bool) (out string, err error) {
 	// another command cannot run between them. Pause (break) is a control
 	// command that bypasses seqMu, so it is sent also while a run is pending.
 	var r *xResp
+	var c *engineConn
 	if cmd == "break" {
-		r, _, err = s.cmdWithin("break", "", 0)
+		c = s.current()
+		r, _, err = c.send("break", "", 0)
 	} else {
 		// Refused while a continuation has no reply: the engine would queue cmd
 		// and resume the script past its next stop.
-		if err := s.seqMu.LockPaused(); err != nil {
-			return "", fmt.Errorf("%s: %w", cmd, err)
+		locked, unlock, lerr := s.lockCurrent(true)
+		if lerr != nil {
+			return "", fmt.Errorf("%s: %w", cmd, lerr)
 		}
-		defer s.seqMu.Unlock()
+		defer unlock()
+		c = locked
 		// pause takes no output: it would steal it from the pending run.
-		conn, output := s.current()
+		output := c.output()
 		defer func() { out, err = withStdout(out, err, output.take()) }()
-		r, _, err = s.cmdOnLocked(conn, cmd, "", 0)
+		r, _, err = c.send(cmd, "", 0)
 	}
 	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	out = s.stepOutputLocked(r)
-	s.mu.Unlock()
+	c.mu.Lock()
+	out = c.stepOutputLocked(r)
+	c.mu.Unlock()
 	if withLocals && r.Status == "break" {
-		out += "\n" + s.stepLocalsLocked()
+		out += "\n" + c.stepLocalsLocked()
 	}
 	// Watches are evaluated only after a run/step that stops at a break, not
 	// after pause or any other status. The non-break branch holds seqMu here.
@@ -2393,7 +1769,7 @@ func (s *session) step(cmd string, withLocals bool) (out string, err error) {
 		s.mu.Lock()
 		ws := append([]watch(nil), s.watches...)
 		s.mu.Unlock()
-		if block := s.watchesLocked(ws); block != "" {
+		if block := c.watchesLocked(ws); block != "" {
 			out += "\n" + block
 		}
 	}
@@ -2433,26 +1809,26 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 
 // stepOutputLocked renders the state, reason, location, exception details,
 // fired breakpoint, return value and script-finished marker of a step/run
-// response. The caller holds s.mu.
-func (s *session) stepOutputLocked(r *xResp) string {
-	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, s.location())
-	if s.excClass != "" {
-		out += "\nexception=" + s.excClass
-		if s.excCode != "" {
-			out += " (code " + s.excCode + ")"
+// response. The caller holds c.mu.
+func (c *engineConn) stepOutputLocked(r *xResp) string {
+	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, c.location())
+	if c.excClass != "" {
+		out += "\nexception=" + c.excClass
+		if c.excCode != "" {
+			out += " (code " + c.excCode + ")"
 		}
-		if s.excMsg != "" {
-			out += ": " + truncateBytes(s.excMsg, 500)
+		if c.excMsg != "" {
+			out += ": " + truncateBytes(c.excMsg, 500)
 		}
 	}
 	if len(r.Breakpoints) == 1 {
-		out += "\nbreakpoint=id=" + r.Breakpoints[0].ID + " " + describeEngineBkpt(r.Breakpoints[0], s.toHost)
+		out += "\nbreakpoint=id=" + r.Breakpoints[0].ID + " " + describeEngineBkpt(r.Breakpoints[0], c.s.toHost)
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
 		out += "\nreturn_value=(" + p.Type + ") " + summarize(p)
 	}
-	if s.shutdown {
+	if c.shutdown {
 		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
 	}
 	if r.Status == "stopping" {
@@ -2470,40 +1846,39 @@ func (s *session) RunToLine(file string, line int) (out string, err error) {
 	// Hold the write lock across breakpoint_set, run and breakpoint_remove so
 	// no other command runs between them. Pause (break) bypasses seqMu and is
 	// sent also while the run is pending.
-	if err := s.seqMu.LockPaused(); err != nil {
+	// The temporary breakpoint id is valid only on this connection.
+	c, unlock, err := s.lockCurrent(true)
+	if err != nil {
 		return "", fmt.Errorf("run_to_line: %w", err)
 	}
-	defer s.seqMu.Unlock()
-	s.mu.Lock()
-	if s.conn == nil || (s.state != "started" && s.state != "break") {
-		state := s.state
-		s.mu.Unlock()
+	defer unlock()
+	c.mu.Lock()
+	if !c.live() || (c.state != "started" && c.state != "break") {
+		state := c.state
+		c.mu.Unlock()
 		return "", fmt.Errorf("run_to_line needs a paused session (state=%s)", state)
 	}
 	cpath := s.toContainer(file)
-	conn := s.conn // the temporary breakpoint id is valid only on this connection
-	output := s.stdout
-	s.mu.Unlock()
+	output := c.stdout
+	c.mu.Unlock()
 	defer func() { out, err = withStdout(out, err, output.take()) }()
 	b := bp{file: cpath, line: line, temporary: true}
-	r, _, err := s.cmdOnLocked(conn, "breakpoint_set", b.setArgs(), 0)
+	r, _, err := c.send("breakpoint_set", b.setArgs(), 0)
 	if err != nil {
 		return "", err
 	}
 	id := r.ID
-	r, _, err = s.cmdOnLocked(conn, "run", "", 0)
+	r, _, err = c.send("run", "", 0)
 	// Remove the temporary breakpoint whenever the session is still paused,
 	// also when run returned an error: Xdebug leaves it disabled after a hit
 	// and still armed when another breakpoint stopped first.
 	unknown := false
 	if id != "" {
-		s.mu.Lock()
-		state := s.stateLocked()
-		paused := s.conn == conn && (state == "break" || state == "started")
+		state := c.currentState()
+		paused := c.live() && (state == "break" || state == "started")
 		unknown = state == "unknown"
-		s.mu.Unlock()
 		if paused {
-			_, _, _ = s.cmdOnLocked(conn, "breakpoint_remove", "-d "+id, 0)
+			_, _, _ = c.send("breakpoint_remove", "-d "+id, 0)
 		}
 	}
 	if err != nil && unknown {
@@ -2512,10 +1887,10 @@ func (s *session) RunToLine(file string, line int) (out string, err error) {
 	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	out = s.stepOutputLocked(r)
-	state, curFile, curLine := s.state, s.file, s.line
-	s.mu.Unlock()
+	c.mu.Lock()
+	out = c.stepOutputLocked(r)
+	state, curFile, curLine := c.state, c.file, c.line
+	c.mu.Unlock()
 	if r.Status == "stopping" {
 		out += fmt.Sprintf("\nnote: the script finished before line %d", line)
 	}
@@ -2531,25 +1906,25 @@ func (s *session) RunToLine(file string, line int) (out string, err error) {
 const fatalContextErr = "context not available: script is in shutdown after a fatal error (Xdebug 3.5 crashes on context_get here); use eval"
 
 // stepLocalsLocked lists frame-0 locals with max_depth 0 and always restores
-// the session default depth. The caller holds seqMu for writing. It does not
+// the session default depth. The caller holds c.seqMu for writing. It does not
 // return an error: the step itself succeeded, so a locals failure becomes an
 // output line.
-func (s *session) stepLocalsLocked() string {
-	s.mu.Lock()
-	shutdown := s.shutdown
-	s.mu.Unlock()
+func (c *engineConn) stepLocalsLocked() string {
+	c.mu.Lock()
+	shutdown := c.shutdown
+	c.mu.Unlock()
 	if shutdown {
 		return "locals: (error: " + fatalContextErr + ")"
 	}
 	restore := func() {
-		_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
+		_, _, _ = c.send("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
 	}
-	if _, _, err := s.cmdLocked("feature_set", "-n max_depth -v 0", 0); err != nil {
+	if _, _, err := c.send("feature_set", "-n max_depth -v 0", 0); err != nil {
 		restore()
 		return "locals: (error: " + err.Error() + ")"
 	}
 	defer restore()
-	r, _, err := s.cmdLocked("context_get", "-d 0 -c 0", 0)
+	r, _, err := c.send("context_get", "-d 0 -c 0", 0)
 	if err != nil {
 		return "locals: (error: " + err.Error() + ")"
 	}
@@ -2596,14 +1971,15 @@ func (s *session) Stack() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	c := s.current()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var b strings.Builder
 	for _, st := range r.Stacks {
 		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, st.Where, s.toHost(st.Filename), st.Lineno)
 	}
 	if b.Len() == 0 {
-		if s.shutdown {
+		if c.shutdown {
 			return "(no stack: script is in shutdown after a fatal error)", nil
 		}
 		return "(no stack — not paused?)", nil
@@ -2626,13 +2002,14 @@ func (s *session) Context(stackDepth, context int) (string, error) {
 	}
 	// Hold the read lock across the shutdown check and context_get, so a
 	// concurrent step cannot reach a Fatal error break in between.
-	if err := s.seqMu.RLockPaused(); err != nil {
+	c, unlock, err := s.lockCurrent(false)
+	if err != nil {
 		return "", err
 	}
-	defer s.seqMu.RUnlock()
-	s.mu.Lock()
-	shutdown := s.shutdown
-	s.mu.Unlock()
+	defer unlock()
+	c.mu.Lock()
+	shutdown := c.shutdown
+	c.mu.Unlock()
 	if shutdown {
 		return "", errors.New(fatalContextErr)
 	}
@@ -2640,7 +2017,7 @@ func (s *session) Context(stackDepth, context int) (string, error) {
 	if context != 0 {
 		args += " -c " + strconv.Itoa(context)
 	}
-	r, _, err := s.cmdLocked("context_get", args, 0)
+	r, _, err := c.send("context_get", args, 0)
 	if err != nil {
 		return "", err
 	}
@@ -2657,10 +2034,10 @@ func (s *session) Context(stackDepth, context int) (string, error) {
 	return b.String(), nil
 }
 
-// evalPropLocked sends one DBGp eval command. The caller holds seqMu.
-func (s *session) evalPropLocked(expr string) (*xProp, error) {
+// evalPropLocked sends one DBGp eval command. The caller holds c.seqMu.
+func (c *engineConn) evalPropLocked(expr string) (*xProp, error) {
 	enc := base64.StdEncoding.EncodeToString([]byte(expr))
-	r, _, err := s.cmdLocked("eval", "-- "+enc, 0)
+	r, _, err := c.send("eval", "-- "+enc, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -2673,25 +2050,15 @@ func (s *session) evalPropLocked(expr string) (*xProp, error) {
 	return &r.Props[0], nil
 }
 
-// current returns the connection and its output buffer, both nil without a
-// session.
-func (s *session) current() (net.Conn, *stdoutBuffer) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.conn == nil {
-		return nil, nil
-	}
-	return s.conn, s.stdout
-}
-
 func (s *session) Eval(expr string) (out string, err error) {
-	if err := s.seqMu.RLockPaused(); err != nil {
+	c, unlock, err := s.lockCurrent(false)
+	if err != nil {
 		return "", err
 	}
-	defer s.seqMu.RUnlock()
-	_, output := s.current()
+	defer unlock()
+	output := c.output()
 	defer func() { out, err = withStdout(out, err, output.take()) }()
-	p, err := s.evalPropLocked(expr)
+	p, err := c.evalPropLocked(expr)
 	if err != nil {
 		return "", err
 	}
@@ -2708,23 +2075,24 @@ func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, con
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("name must not contain NUL")
 	}
-	if err := s.seqMu.LockPaused(); err != nil {
+	c, unlock, err := s.lockCurrent(true)
+	if err != nil {
 		return "", err
 	}
-	defer s.seqMu.Unlock()
-	s.mu.Lock()
-	shutdown := s.shutdown
-	s.mu.Unlock()
+	defer unlock()
+	c.mu.Lock()
+	shutdown := c.shutdown
+	c.mu.Unlock()
 	if shutdown {
 		return "", errors.New(fatalContextErr)
 	}
 	if depth != defaultMaxDepth {
-		if _, _, err := s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(depth), 0); err != nil {
+		if _, _, err := c.send("feature_set", "-n max_depth -v "+strconv.Itoa(depth), 0); err != nil {
 			return "", err
 		}
 		defer func() {
 			// best-effort restore: the session keeps the temporary depth otherwise
-			_, _, _ = s.cmdLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
+			_, _, _ = c.send("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth), 0)
 		}()
 	}
 	args := fmt.Sprintf("-d %d", stackDepth)
@@ -2732,7 +2100,7 @@ func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, con
 		args += " -c " + strconv.Itoa(context)
 	}
 	args += fmt.Sprintf(" -p %d -m %d -n %s", page, maxData, quoteArg(name))
-	r, _, err := s.cmdLocked("property_get", args, 0)
+	r, _, err := c.send("property_get", args, 0)
 	if err != nil {
 		return "", err
 	}
@@ -3011,7 +2379,7 @@ func (s *session) dropOrphan(attempt *acceptAttempt, ready <-chan struct{}) {
 		s.acceptedConn.Close()
 		s.acceptedConn = nil
 	}
-	if s.conn != nil {
+	if s.cur.live() {
 		s.dropLocked()
 	}
 }
@@ -3126,7 +2494,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		}
 	}
 	s.mu.Lock()
-	state := s.stateLocked()
+	state := s.cur.currentState()
 	output := attempt.stdout
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {

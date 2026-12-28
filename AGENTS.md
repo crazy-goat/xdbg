@@ -17,6 +17,7 @@ stdio server. It is a single Go module, `github.com/crazy-goat/xdbg`, with one
 | `main.go` | CLI entry point (cobra): flags and the `mcp` command |
 | `mcp.go` | MCP JSON-RPC server over stdio and the tool definitions |
 | `session.go` | DBGp session: listener, commands, breakpoints, path translation, container commands |
+| `engine.go` | One DBGp connection (`engineConn`): packets, transactions, reader goroutine, state, captured output |
 | `dbgp.go` | DBGp XML response structs and decoding helpers |
 | `httpreq.go` | HTTP request sender used by the `request` tools |
 | `*_test.go` | Unit tests (package `main`, run with `go test`) |

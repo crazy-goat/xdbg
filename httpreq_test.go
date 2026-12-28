@@ -241,7 +241,7 @@ func TestDoRequestPausedWithBreakpoints(t *testing.T) {
 	if err != nil || out != "request fired; session paused at script start — call run/step to drive" {
 		t.Fatalf("DoRequest() = %q, %v", out, err)
 	}
-	if s.pending[0].id != "1" {
+	if engineIDAt(s, 0) != "1" {
 		t.Fatalf("pending breakpoint not applied: %+v", s.pending)
 	}
 	if _, err := s.Detach(); err != nil {

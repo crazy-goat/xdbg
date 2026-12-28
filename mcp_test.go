@@ -306,7 +306,7 @@ func TestToolsCallSetBreakpointEngineError(t *testing.T) {
 
 func TestToolsCallBreakpointRemoveEngineError(t *testing.T) {
 	s, eng := newActivePipe(t)
-	s.pending = []bp{{file: "/d/a.php", line: 3, id: "1001", qid: "q1"}}
+	s.pending = []bp{applied(s, "1001", bp{file: "/d/a.php", line: 3, qid: "q1"})}
 	go eng.respond(`<response command="breakpoint_remove"><error code="205"><message>no such breakpoint</message></error></response>`)
 	m := newMCP(s)
 
@@ -321,7 +321,7 @@ func TestToolsCallBreakpointRemoveEngineError(t *testing.T) {
 	if text := fmt.Sprint(res["content"]); !strings.Contains(text, "breakpoint_remove error 205: no such breakpoint") {
 		t.Fatalf("breakpoint_remove result = %v; want the engine code and message", res)
 	}
-	if len(s.pending) != 1 || s.pending[0].id != "1001" || s.pending[0].qid != "q1" {
+	if len(s.pending) != 1 || engineIDAt(s, 0) != "1001" || s.pending[0].qid != "q1" {
 		t.Fatalf("pending = %+v; an engine error must retain the local breakpoint", s.pending)
 	}
 }
@@ -543,10 +543,9 @@ func TestServeIOLogsWriteErrors(t *testing.T) {
 func TestServeIOConcurrentCalls(t *testing.T) {
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "started"
-	s.startReader(conn, s.r)
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "started"
+	s.cur.startReader()
 	m := newMCP(s)
 
 	inR, inW := io.Pipe()
