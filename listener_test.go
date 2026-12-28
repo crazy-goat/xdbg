@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -34,7 +35,7 @@ func TestIsAddrInUse(t *testing.T) {
 
 func TestPortHolderBadAddr(t *testing.T) {
 	for _, addr := range []string{"", "nohostport", "127.0.0.1"} {
-		if got := portHolder(addr); got != "" {
+		if got := testHolder(t, addr); got != "" {
 			t.Errorf("portHolder(%q) = %q, want empty", addr, got)
 		}
 	}
@@ -49,7 +50,7 @@ func TestPortHolderFindsListener(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	got := portHolder(ln.Addr().String())
+	got := testHolder(t, ln.Addr().String())
 	if !strings.Contains(got, "pid="+strconv.Itoa(os.Getpid())) {
 		t.Fatalf("portHolder = %q, want our pid %d", got, os.Getpid())
 	}
@@ -62,7 +63,7 @@ func TestPortHolderFreePort(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	if got := portHolder(addr); got != "" {
+	if got := testHolder(t, addr); got != "" {
 		t.Fatalf("portHolder(free port) = %q, want empty", got)
 	}
 }
@@ -182,4 +183,16 @@ func TestCloseLn(t *testing.T) {
 		c.Close()
 		t.Fatal("dial succeeded after closeLn")
 	}
+}
+
+// testHolder is portHolder with a generous time limit.
+func testHolder(t *testing.T, addr string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	got, err := portHolder(ctx, addr)
+	if err != nil {
+		t.Fatalf("portHolder(%q): %v", addr, err)
+	}
+	return got
 }
