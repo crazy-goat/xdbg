@@ -316,7 +316,7 @@ func TestDropOrphanCancelsLateAccept(t *testing.T) {
 	attempt := &acceptAttempt{}
 	s.acceptAttempt = attempt
 
-	s.dropOrphan(s.ready)
+	s.dropOrphan(attempt, s.ready)
 
 	conn, engine := net.Pipe()
 	defer engine.Close()
@@ -335,5 +335,48 @@ func TestDropOrphanCancelsLateAccept(t *testing.T) {
 	<-done
 	if len(acceptResult) != 0 || s.conn != nil {
 		t.Fatal("the late connection was adopted")
+	}
+}
+
+// TestDropOrphanKeepsNewerAttempt covers a second tool call that opened its own
+// attempt before the first one gave up.
+func TestDropOrphanKeepsNewerAttempt(t *testing.T) {
+	s := newHTTPSession()
+	first := &acceptAttempt{}
+	ready := s.ready
+	second, acceptResult, err := s.openOnce(5*time.Second, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.closeLn)
+	accepted, peer := net.Pipe() // accepted for the second call, not adopted yet
+	defer accepted.Close()
+	defer peer.Close()
+	s.mu.Lock()
+	s.acceptedConn = accepted
+	s.mu.Unlock()
+
+	s.dropOrphan(first, ready)
+
+	s.mu.Lock()
+	cancelled, kept := second.cancelled, s.acceptedConn == accepted
+	s.acceptedConn = nil
+	s.mu.Unlock()
+	if !first.cancelled || cancelled || !kept {
+		t.Fatalf("first cancelled = %t, second cancelled = %t, second connection kept = %t; want true, false, true", first.cancelled, cancelled, kept)
+	}
+	if err := dialCommandEngine(listenerAddr(s)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-acceptResult; err != nil {
+		t.Fatalf("accept = %v", err)
+	}
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second attempt did not adopt")
+	}
+	if err := s.handshakeError(); err != nil {
+		t.Fatal(err)
 	}
 }

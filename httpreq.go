@@ -31,7 +31,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 	// connection arrives at an open port. The port is closed once the session
 	// ends (adopt finishes), preventing stray browser requests from connecting.
 	// If the port is busy (another debugger), acquireListener waits up to 10s.
-	acceptResult, err := s.openOnce(timeout, 10*time.Second)
+	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -63,7 +63,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
 	}()
 
-	err = s.waitForSession(ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
+	err = s.waitForSession(attempt, ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
 	if err == nil {
 		// A client error may have raced a handshake failure on the interrupt path.
 		err = s.handshakeError()
@@ -90,13 +90,13 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 // error. A closed ready means adopt already finished; an accepted connection
 // (acceptResult nil) means the handshake is still running and its result must
 // win over the client error.
-func (s *session) requestErrorUnlessReady(ready <-chan struct{}, acceptResult <-chan error, err error) error {
+func (s *session) requestErrorUnlessReady(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, err error) error {
 	select {
 	case <-ready:
 		return nil
 	case aerr := <-acceptResult:
 		if aerr == nil {
-			return s.awaitHandshake(ready)
+			return s.awaitHandshake(attempt, ready)
 		}
 	default:
 	}
@@ -106,7 +106,7 @@ func (s *session) requestErrorUnlessReady(ready <-chan struct{}, acceptResult <-
 			return nil
 		default:
 		}
-		return s.awaitHandshake(ready)
+		return s.awaitHandshake(attempt, ready)
 	}
 	return fmt.Errorf("request failed: %w", err)
 }

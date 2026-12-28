@@ -146,7 +146,7 @@ func TestAcquireListenerBadAddress(t *testing.T) {
 func TestOpenOnceAcceptTimeoutClosesListener(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
-	if _, err := s.openOnce(200*time.Millisecond, 0); err != nil {
+	if _, _, err := s.openOnce(200*time.Millisecond, 0); err != nil {
 		t.Fatal(err)
 	}
 	addr := listenerAddr(s)
@@ -170,7 +170,7 @@ func TestCloseLn(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.closeLn() // no listener: must not panic
 	s.dbgAddr = "127.0.0.1:0"
-	if _, err := s.openOnce(time.Minute, 0); err != nil {
+	if _, _, err := s.openOnce(time.Minute, 0); err != nil {
 		t.Fatal(err)
 	}
 	addr := listenerAddr(s)

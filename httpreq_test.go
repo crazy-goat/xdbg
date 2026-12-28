@@ -529,7 +529,7 @@ func TestRequestErrorUnlessReady(t *testing.T) {
 			reqErr := make(chan error, 1)
 			reqErr <- io.EOF
 			// Both results exist before this error-selected path runs.
-			err = s.requestErrorUnlessReady(ready, nil, <-reqErr)
+			err = s.requestErrorUnlessReady(&acceptAttempt{}, ready, nil, <-reqErr)
 			if isReady {
 				if err != nil {
 					t.Fatalf("a ready DBGp result must win over the client error: %v", err)
@@ -569,7 +569,7 @@ func TestRequestErrorClosesAcceptedConnectionBeforeItIsReported(t *testing.T) {
 	s.mu.Unlock()
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(&acceptAttempt{}, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
@@ -600,7 +600,7 @@ func TestRequestErrorBeforeAcceptPublicationDropsLateConnection(t *testing.T) {
 	t.Cleanup(s.closeLn)
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(attempt, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
