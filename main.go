@@ -90,12 +90,16 @@ func newRootCmd() *cobra.Command {
 		xdebugStatusCmd  string
 		containerExec    string
 		captureStdout    bool
+		maxSessions      int
 	)
 
 	mcpCmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Run as MCP stdio server (default command)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if maxSessions < 1 {
+				return fmt.Errorf("invalid --max-sessions %d: must be at least 1", maxSessions)
+			}
 			s, err := mcpSession(listenAddr, dbgPort, localRoot, dockerRoot)
 			if err != nil {
 				return err
@@ -105,6 +109,7 @@ func newRootCmd() *cobra.Command {
 			s.statusCmd = xdebugStatusCmd
 			s.containerExec = containerExec
 			s.captureStdout = captureStdout
+			s.maxSessions = maxSessions
 			s.projectDir = s.localRoot
 			log.Printf("MCP stdio server ready (xdbg tools)")
 			newMCP(s).serve()
@@ -133,6 +138,7 @@ func newRootCmd() *cobra.Command {
 	f.StringVar(&xdebugStatusCmd, "xdebug-status-cmd", "", `command run inside the container (after --container-exec) to print the Xdebug status, e.g. "xdebug-status"`)
 	f.StringVar(&containerExec, "container-exec", "docker compose exec -T php", "prefix for run_command and the --xdebug-*-cmd commands (they run in --local-root)")
 	f.BoolVar(&captureStdout, "capture-stdout", true, "return the script output (DBGp stdout copy) in tool results")
+	f.IntVar(&maxSessions, "max-sessions", 3, "how many Xdebug connections to debug at once; more are rejected")
 
 	return root
 }

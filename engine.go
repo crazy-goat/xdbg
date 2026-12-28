@@ -16,34 +16,41 @@ import (
 	"time"
 )
 
-// engineConn is the state of one DBGp connection. A session has one current
-// engineConn (session.cur); adopt makes a new one for each connection, and it
-// stays current after it ends, so that status and the breakpoint list can still
-// read what it left. Before the first connection cur is an empty engineConn
-// without conn.
+// engineConn is the state of one DBGp connection. A session has one active
+// engineConn (session.cur) and up to --max-sessions-1 others (session.others);
+// adopt makes a new one for each connection. The last one stays current after it
+// ends, so that status and the breakpoint list can still read what it left.
+// Before the first connection cur is an empty engineConn without conn.
 //
 // Lock order, outermost first:
 //
 //	session.mu -> engineConn.mu -> engineConn.wmu -> engineConn.rmu -> seqGate.mu
 //
-// session.rejMu is a leaf below session.mu. Never take session.mu while
+// session.rejMu is a leaf below session.mu, and session.openMu is above it. The
+// mu of two connections is never held at once. Never take session.mu while
 // engineConn.mu, wmu or rmu is held. The gate itself (seqMu, taken with
 // LockPaused and RLockPaused) is held across commands: take it while no other
 // lock is held; its holder can take any of the locks above. A gate holder takes
 // session.mu, for example in finishRead -> applyResp and in step. So no code
 // may wait on a gate while it holds session.mu: that would deadlock.
 //
-// session.mu guards which engineConn is current and the data shared by all of
+// session.mu guards the registry of connections and the data shared by all of
 // them. engineConn.mu guards the state of one connection, so that a blocked
 // connection does not block the others. wmu serializes the writes, rmu guards
 // the reader bookkeeping, and one reader goroutine per connection, from
 // startReader until the connection ends, owns reading.
 type engineConn struct {
-	s    *session // for the path translation and to drop the current connection
+	s    *session // for the path translation, the registry and the pause events
+	id   int      // session id, set before the connection is published
 	conn net.Conn // nil only before the first connection
 	r    *bufio.Reader
 	// closed is set when the connection is dropped or replaced.
 	closed atomic.Bool
+	// quiet marks a run without breakpoints: a stop in it ends no waiting call.
+	quiet atomic.Bool
+	// answered counts the replies to continuation commands.
+	answered  atomic.Int64
+	pausedSeq int // session.pauseSeq of the last breakpoint stop; guarded by session.mu
 
 	mu       sync.Mutex
 	state    string // "no session" | "started" | "break" | "stopping"; read it with stateLocked
@@ -53,6 +60,8 @@ type engineConn struct {
 	excCode  string // DBGp error code of the exception or PHP error, if any
 	excMsg   string // exception or PHP error message
 	shutdown bool   // stopped on "Fatal error"; stack and context are unavailable
+	lastRun  string // result of a run or step that returned early; status shows it once
+	dropped  bool   // the connection ended; a replaced one is only closed
 	fileuri  string // script of <init>
 	appid    string // process id of <init>; not unique across containers
 	// stdout is the script output of this connection; nil without capture.
@@ -163,17 +172,16 @@ func (c *engineConn) output() *stdoutBuffer {
 	return c.stdout
 }
 
-// handshake reads <init>, sets the features and applies the pending
-// breakpoints, all before the reader goroutine starts. Without pending
-// breakpoints it runs the script to its end and drops the connection. On a
-// failure it returns the failed step and the error; the caller drops the
-// connection. Caller holds session.mu, not c.mu.
-func (c *engineConn) handshake(pending []bp) (string, error) {
+// initError marks an <init> that was read but is not one.
+type initError struct{ error }
+
+// readInit reads the <init> packet.
+func (c *engineConn) readInit() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	initXML, err := c.readPacket()
 	if err != nil {
-		return "read init", err
+		return err
 	}
 	var ir struct {
 		XMLName xml.Name
@@ -181,14 +189,23 @@ func (c *engineConn) handshake(pending []bp) (string, error) {
 		Appid   string `xml:"appid,attr"`
 	}
 	if err := unmarshal(initXML, &ir); err != nil {
-		return "parse init", err
+		return initError{err}
 	}
 	if ir.XMLName.Local != "init" {
-		return "parse init", fmt.Errorf("unexpected DBGp packet <%s>", ir.XMLName.Local)
+		return initError{fmt.Errorf("unexpected DBGp packet <%s>", ir.XMLName.Local)}
 	}
 	c.state = "started"
 	c.fileuri, c.appid = ir.Fileuri, ir.Appid
-	log.Printf("session started: %s", c.s.toHost(ir.Fileuri))
+	return nil
+}
+
+// setup sets the features and applies the pending breakpoints, after readInit
+// and before the reader goroutine starts. On a failure it returns the failed
+// step and the error. Caller holds session.mu, not c.mu.
+func (c *engineConn) setup(pending []bp) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	log.Printf("session started: %s", c.s.toHost(c.fileuri))
 
 	c.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
 	c.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
@@ -213,19 +230,6 @@ func (c *engineConn) handshake(pending []bp) (string, error) {
 		}
 		c.setEngineBPLocked(p.qid, engineBP{id: r.ID})
 	}
-
-	// No breakpoints: run the script to completion and finalize the session so
-	// the request isn't left blocked. After `run` the engine reaches "stopping"
-	// (script done) and waits for one more command before it tears down and
-	// releases the connection — send `stop` to let the request return. This also
-	// unblocks external requests (browser, curl) that no one drives explicitly.
-	if len(pending) == 0 {
-		r, _, _ := c.rawLocked("run", "")
-		if r != nil && r.Status == "stopping" {
-			c.rawLocked("stop", "") //nolint:errcheck // best-effort stop
-		}
-		c.dropLocked()
-	}
 	return "", nil
 }
 
@@ -233,6 +237,7 @@ func (c *engineConn) handshake(pending []bp) (string, error) {
 // c.mu.
 func (c *engineConn) dropLocked() {
 	c.close()
+	c.dropped = true
 	c.state = "no session"
 	c.endContinuation()
 	c.clearLocationLocked()
@@ -568,7 +573,11 @@ func (c *engineConn) applyResp(r *xResp) {
 	defer c.s.mu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.applyRespLocked(r)
+	// The engine can close right after its reply (to stop, for example): a
+	// dropped connection keeps its reset state.
+	if !c.dropped {
+		c.applyRespLocked(r)
+	}
 }
 
 // applyRespLocked records the state, location and exception details carried by
@@ -657,7 +666,9 @@ func (c *engineConn) readLoop(r *bufio.Reader, out *stdoutBuffer) {
 		}
 		if resp.XMLName.Local == "response" && resp.TransactionID != "" {
 			// Before the delivery: the command must find the new state.
-			c.settleContinuation(&resp)
+			if c.settleContinuation(&resp) && resp.Status == "break" && !c.quiet.Load() {
+				c.s.pausedNow(c)
+			}
 			if c.deliverResponse(resp.TransactionID, xmlStr) {
 				continue
 			}
@@ -720,24 +731,27 @@ func (c *engineConn) countSkipped() {
 
 // settleContinuation ends the running state when r is the reply to the
 // continuation command, also a late reply to one that already failed. The new
-// state is visible before other commands are accepted again.
-func (c *engineConn) settleContinuation(r *xResp) {
+// state is visible before other commands are accepted again. It reports whether
+// r was that reply.
+func (c *engineConn) settleContinuation(r *xResp) bool {
 	// Other replies must not wait for mu here.
 	c.rmu.Lock()
 	mine := c.contTx != 0 && r.TransactionID == strconv.Itoa(c.contTx)
 	c.rmu.Unlock()
 	if !mine {
-		return
+		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	if !c.live() || !c.reading || c.contTx == 0 || r.TransactionID != strconv.Itoa(c.contTx) {
-		return
+		return false
 	}
 	c.applyRespLocked(r)
 	c.setContLocked(0, nil)
+	c.answered.Add(1)
+	return true
 }
 
 // setContLocked records the continuation command without a reply and what

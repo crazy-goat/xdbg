@@ -17,7 +17,9 @@ import (
 )
 
 // doAndWait fires a pre-built HTTP request in a goroutine, then waits for the
-// Xdebug engine connection on the listener. When no breakpoints are set, the
+// Xdebug engine connection on the listener. With several sessions it also
+// returns when a session pauses at a breakpoint after that connection (see
+// acceptAttempt.ready). When no breakpoints are set, the
 // script runs to completion. When breakpoints are set, the session pauses at
 // script start with breakpoints applied — call run/step to drive, and
 // stop/detach when done so the HTTP request can finish.
@@ -26,13 +28,9 @@ import (
 // the request and its body read are cancelled. Otherwise the request stays alive
 // with no deadline until it finishes by itself.
 func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, error) {
-	s.mu.Lock()
-	ready := s.ready
-	s.mu.Unlock()
-
 	// Open the ephemeral listener before firing the request so the Xdebug
-	// connection arrives at an open port. The port is closed once the session
-	// ends (adopt finishes), preventing stray browser requests from connecting.
+	// connection arrives at an open port. The port is closed when this call
+	// returns, preventing stray browser requests from connecting.
 	// If the port is busy (another debugger), acquireListener waits up to 10s.
 	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
 	if err != nil {
@@ -66,10 +64,10 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
 	}()
 
-	err = s.waitForSession(attempt, ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
+	err = s.waitForSession(attempt, attempt.ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
 	if err == nil {
 		// A client error may have raced a handshake failure on the interrupt path.
-		err = s.handshakeError()
+		err = s.attemptError(attempt)
 	}
 	if err != nil {
 		cancel()
@@ -80,16 +78,17 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 	// is done. Otherwise the engine is paused at the start of the script
 	// (state="started") with breakpoints applied — return without detaching
 	// so the caller can drive: run / step_* / eval / …
+	c, state := s.outcome(attempt)
 	s.mu.Lock()
-	s.cur.mu.Lock()
-	state := s.cur.state
-	s.cur.mu.Unlock()
 	output := attempt.stdout
 	s.mu.Unlock()
+	if state == "running" {
+		return s.waitText("request", c, state), nil
+	}
 	if state == "stopping" || state == "no session" {
 		return withStdout("request fired; script ran to completion", nil, output.take())
 	}
-	return withStdout("request fired; session paused at script start — call run/step to drive", nil, output.take())
+	return withStdout(s.waitText("request", c, state), nil, output.take())
 }
 
 // requestErrorUnlessReady preserves a completed DBGp result after a late client
