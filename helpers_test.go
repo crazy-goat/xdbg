@@ -71,3 +71,8 @@ func newActiveSession(t *testing.T, state string) (*session, *fakeEngine) {
 	s.startReader(conn, s.r)
 	return s, eng
 }
+
+// Lock takes the write lock of seqMu and ignores a refusal, to park a call.
+func (g *seqGate) Lock() {
+	_ = g.acquire(true, false) // never refused
+}

@@ -224,8 +224,8 @@ func isContinuation(name string) bool {
 // command has no reply: it is pending (state=running) or it failed
 // (state=unknown).
 var (
-	errScriptRunning = errors.New("the script is running; use pause, or wait for the pending call")
-	errStateUnknown  = errors.New("state=unknown, the script may still be running; use status, pause, stop or detach")
+	errScriptRunning = errors.New("the script is running; wait for the pending call, or use stop or detach")
+	errStateUnknown  = errors.New("state=unknown, the script may still be running; use status to check, or stop or detach to end the session")
 )
 
 func isRefusal(err error) bool {
@@ -247,7 +247,6 @@ type seqGate struct {
 func (g *seqGate) acquire(write, refusable bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.changed.L = &g.mu
 	if write {
 		g.writersWaiting++
 		defer func() {
@@ -268,11 +267,6 @@ func (g *seqGate) acquire(write, refusable bool) error {
 		}
 		g.changed.Wait()
 	}
-}
-
-// Lock takes the write lock and ignores a refusal.
-func (g *seqGate) Lock() {
-	_ = g.acquire(true, false) // never refused
 }
 
 // LockPaused takes the write lock for commands that need a paused engine.
@@ -299,7 +293,6 @@ func (g *seqGate) RUnlock() {
 func (g *seqGate) refuse(err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.changed.L = &g.mu
 	g.refusal = err
 	g.changed.Broadcast()
 }
@@ -340,7 +333,8 @@ type session struct {
 	waiters    map[int]*waiter // transaction_id -> waiting command
 	// contTx is the continuation command of readerConn that has no reply yet, 0
 	// if none. The state is "running" while its waiter is registered, and
-	// "unknown" after the command failed at the skipped-packet limit.
+	// "unknown" after the command failed without its reply (skipped-packet
+	// limit or malformed packet).
 	contTx int
 
 	// acceptedConn is the freshly accepted engine connection between Accept and
@@ -370,13 +364,15 @@ func newSession(localRoot, dockerRoot string) *session {
 	if dockerRoot != "" {
 		dockerRoot = path.Clean(dockerRoot)
 	}
-	return &session{
+	s := &session{
 		state:      "no session",
 		ready:      make(chan struct{}),
 		asyncBreak: true, // assume the engine can break while running until it says otherwise
 		localRoot:  localRoot,
 		dockerRoot: dockerRoot,
 	}
+	s.seqMu.changed.L = &s.seqMu.mu
+	return s
 }
 
 // openOnce opens the DBGp port and accepts exactly one Xdebug connection. As
@@ -1016,7 +1012,7 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 }
 
 // cmd sends one DBGp command and returns its response. It does not hold s.mu
-// while waiting, so another MCP call (e.g. pause) can run at the same time.
+// while waiting, so another MCP call (e.g. stop) can run at the same time.
 func (s *session) cmd(name, args string) (*xResp, string, error) {
 	if err := s.seqMu.RLockPaused(); err != nil {
 		return nil, "", err
@@ -1123,7 +1119,7 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 		if errors.Is(res.err, errSkippedLimit) {
 			hint := ""
 			if w.continuation {
-				hint = "; the script may still be running: check status, call pause to interrupt it, or stop or detach to end the session"
+				hint = "; the script may still be running: check status, or use stop or detach to end the session"
 			}
 			res.err = fmt.Errorf("%s: %w%s", name, res.err, hint)
 		}
@@ -1369,10 +1365,10 @@ func (s *session) failWaiters(conn net.Conn, err error, xmlStr string) {
 	}
 	ws := s.waiters
 	s.waiters = make(map[int]*waiter)
-	// The packet may be the reply to the continuation command, so keep the
-	// previous state. After the limit failure, only its own reply ends it.
-	if w := ws[s.contTx]; w != nil {
-		s.setContLocked(0, nil)
+	// A malformed packet cannot be shown to be the reply to the continuation
+	// command, so contTx stays: the state becomes "unknown".
+	if ws[s.contTx] != nil {
+		s.seqMu.refuse(errStateUnknown)
 	}
 	s.rmu.Unlock()
 	for _, w := range ws {
@@ -1534,7 +1530,7 @@ func (s *session) addBreakpoint(b bp) (_ bp, applied bool, note string, _ error)
 		}
 	}
 	if state := s.stateLocked(); state == "running" || state == "unknown" {
-		note = fmt.Sprintf("\nnote: not set in the current session because the script is running (state=%s); to use it there, call breakpoint_remove %s and set it again at the next stop", state, b.qid)
+		note = fmt.Sprintf("\nnote: not set in the current session because the script is running (state=%s); to use it there, call breakpoint_remove %s and set it again when the script is paused", state, b.qid)
 	}
 	s.pending = append(s.pending, b)
 	return b, false, note, nil
@@ -1655,9 +1651,14 @@ func (s *session) BreakpointList() (string, error) {
 	hasConn := s.conn != nil
 	s.mu.Unlock()
 	var b strings.Builder
+	note := ""
 	if hasConn {
 		r, _, err := s.cmd("breakpoint_list", "")
-		if err != nil {
+		switch {
+		case isRefusal(err):
+			note = "note: breakpoints that the engine has are not listed: " + err.Error() + "\n"
+			r = &xResp{}
+		case err != nil:
 			return "", err
 		}
 		s.mu.Lock()
@@ -1675,6 +1676,7 @@ func (s *session) BreakpointList() (string, error) {
 			fmt.Fprintf(&b, "queued %s %s\n", p.qid, p.describe(s.toHost))
 		}
 	}
+	b.WriteString(note)
 	if b.Len() == 0 {
 		return "(none)", nil
 	}
@@ -1763,31 +1765,31 @@ func (s *session) BreakpointClearAll() (string, error) {
 			}
 		}
 	}
-	pending := s.pending
-	s.pending = nil
+	pending := slices.Clone(s.pending)
 	conn := s.conn
+	if conn != nil && slices.ContainsFunc(pending, func(p bp) bool { return p.id != "" }) {
+		// The entries stay listed until the engine can be told to drop them. A
+		// running script keeps them, so a refused clear changes nothing.
+		s.mu.Unlock()
+		if err := s.seqMu.RLockPaused(); err != nil {
+			return "", err
+		}
+		defer s.seqMu.RUnlock()
+		s.mu.Lock()
+	}
+	for _, p := range pending {
+		s.removePendingLocked(p.qid)
+	}
+	if len(s.pending) == 0 {
+		s.pending = nil
+	}
 	s.mu.Unlock()
 	// If a session is active, tell the engine to drop each applied breakpoint.
 	// The ids belong to conn: a replacement engine must not receive them.
-	if conn != nil && slices.ContainsFunc(pending, func(p bp) bool { return p.id != "" }) {
-		if err := s.seqMu.RLockPaused(); err != nil {
-			// The engine keeps them, so the list must keep them too.
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.conn != conn {
-				for i := range pending {
-					pending[i].id = ""
-				}
-			}
-			s.pending = append(pending, s.pending...)
-			return "", err
+	for _, p := range pending {
+		if conn != nil && p.id != "" {
+			s.cmdOnLocked(conn, "breakpoint_remove", "-d "+p.id, 0) //nolint:errcheck // best-effort cleanup
 		}
-		for _, p := range pending {
-			if p.id != "" {
-				s.cmdOnLocked(conn, "breakpoint_remove", "-d "+p.id, 0) //nolint:errcheck // best-effort cleanup
-			}
-		}
-		s.seqMu.RUnlock()
 	}
 	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
 	s.mu.Lock()
@@ -1934,7 +1936,7 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	}
 	// Hold the write lock across the step and the optional locals lookup, so
 	// another command cannot run between them. Pause (break) is a control
-	// command that bypasses seqMu, so it can still interrupt a pending run.
+	// command that bypasses seqMu, so it is sent also while a run is pending.
 	var r *xResp
 	var err error
 	if cmd == "break" {
@@ -2038,8 +2040,8 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 		return "", fmt.Errorf("file and line>0 required")
 	}
 	// Hold the write lock across breakpoint_set, run and breakpoint_remove so
-	// no other command runs between them. Pause (break) bypasses seqMu and can
-	// still interrupt the pending run.
+	// no other command runs between them. Pause (break) bypasses seqMu and is
+	// sent also while the run is pending.
 	if err := s.seqMu.LockPaused(); err != nil {
 		return "", fmt.Errorf("run_to_line: %w", err)
 	}
@@ -2063,16 +2065,18 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 	// Remove the temporary breakpoint whenever the session is still paused,
 	// also when run returned an error: Xdebug leaves it disabled after a hit
 	// and still armed when another breakpoint stopped first.
+	unknown := false
 	if id != "" {
 		s.mu.Lock()
 		state := s.stateLocked()
 		paused := s.conn == conn && (state == "break" || state == "started")
+		unknown = state == "unknown"
 		s.mu.Unlock()
 		if paused {
 			_, _, _ = s.cmdOnLocked(conn, "breakpoint_remove", "-d "+id, 0)
 		}
 	}
-	if errors.Is(err, errSkippedLimit) && id != "" {
+	if err != nil && unknown {
 		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, id)
 	}
 	if err != nil {

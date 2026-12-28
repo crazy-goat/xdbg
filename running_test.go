@@ -10,7 +10,7 @@ import (
 
 const (
 	runningStatus = "state=running\nlocation=-\nbreakpoints=1"
-	runningErr    = "the script is running; use pause, or wait for the pending call"
+	runningErr    = "the script is running; wait for the pending call, or use stop or detach"
 )
 
 // await returns the next value of ch, or fails the test when none arrives.
@@ -57,7 +57,6 @@ func refusedCalls(s *session) map[string]func() (string, error) {
 		"context":           func() (string, error) { return s.Context(0, 0) },
 		"property_get":      func() (string, error) { return s.PropertyGet("$a", 0, 0, 1, 10, 0) },
 		"property_set":      func() (string, error) { return s.PropertySet("$a", "1") },
-		"breakpoint_list":   s.BreakpointList,
 		"breakpoint_remove": func() (string, error) { return s.BreakpointRemove("q1") },
 		"breakpoint_clear":  s.BreakpointClearAll,
 		"run":               func() (string, error) { return s.step("run", false) },
@@ -75,6 +74,18 @@ func TestCommandsWhileRunning(t *testing.T) {
 		if got := await(t, callAsync(call)); !strings.HasPrefix(got, "error: ") || !strings.HasSuffix(got, runningErr) {
 			t.Errorf("%s = %q; want the running error", name, got)
 		}
+	}
+
+	// breakpoint_list shows the local entries only.
+	s.mu.Lock()
+	s.pending = append(s.pending, bp{file: "/d/c.php", line: 7, qid: "q0"})
+	s.mu.Unlock()
+	wantList := "queued q0 /l/c.php:7\nnote: breakpoints that the engine has are not listed: " + runningErr + "\n"
+	if got := await(t, callAsync(s.BreakpointList)); got != wantList {
+		t.Errorf("breakpoint_list = %q; want %q", got, wantList)
+	}
+	if got := await(t, callAsync(func() (string, error) { return s.BreakpointRemove("q0") })); got != "removed q0" {
+		t.Errorf("remove of a queued breakpoint = %q", got)
 	}
 
 	// Queued-only changes and watches keep working and send nothing.
@@ -133,7 +144,6 @@ func TestStatusAfterRunEnds(t *testing.T) {
 		"engine error": {func(_ *session, eng *fakeEngine, tx string) {
 			eng.send(xmlProlog + withTx(`<response command="run"><error code="5"><message>no</message></error></response>`, tx))
 		}, before},
-		"malformed reply": {func(_ *session, eng *fakeEngine, _ string) { eng.send("<response") }, before},
 		"connection lost": {func(_ *session, eng *fakeEngine, _ string) { _ = eng.conn.Close() }, gone},
 		"detach": {func(s *session, eng *fakeEngine, _ string) {
 			eng.drain()
@@ -160,6 +170,51 @@ func TestStatusAfterRunEnds(t *testing.T) {
 	}
 }
 
+// A malformed packet may be the reply or not, so the state is unknown until
+// the reply arrives.
+func TestMalformedPacketDuringRunIsUnknown(t *testing.T) {
+	s, eng, tx, run := startRun(t)
+	eng.send("<response")
+	if got := await(t, run); !strings.HasPrefix(got, "error: parse run response") {
+		t.Errorf("run = %q", got)
+	}
+	if got := s.Status(); got != "state=unknown\nlocation=-\nbreakpoints=1" {
+		t.Errorf("status = %q; want unknown", got)
+	}
+	if got := await(t, callAsync(func() (string, error) { return s.Eval("1") })); got != "error: "+errStateUnknown.Error() {
+		t.Errorf("eval = %q; want it refused", got)
+	}
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, tx))
+	eng.flood(1) // read only after the late reply was applied
+	if got := s.Status(); !strings.HasPrefix(got, "state=stopping\n") {
+		t.Errorf("status = %q; want the state of the reply", got)
+	}
+}
+
+// R3: a new engine is adopted while the old one has not answered run.
+func TestSessionReplacedWhileRunning(t *testing.T) {
+	s, _, _, run := startRun(t)
+	commands := replaceSession(t, s)
+	if got := await(t, run); got != "error: connection closed" && !strings.Contains(got, "closed") {
+		t.Errorf("run = %q; want the closed connection", got)
+	}
+	if got := s.Status(); !strings.HasPrefix(got, "state=started\n") {
+		t.Errorf("status = %q; want the new session", got)
+	}
+	s.rmu.Lock()
+	contTx := s.contTx
+	s.rmu.Unlock()
+	if contTx != 0 {
+		t.Errorf("contTx = %d on the new connection; want 0", contTx)
+	}
+	if got := await(t, callAsync(func() (string, error) { return s.Eval("1") })); got != "(no result)" {
+		t.Errorf("eval on the new engine = %q", got)
+	}
+	if cmd := await(t, commands); !strings.HasPrefix(cmd, "eval ") {
+		t.Errorf("new engine got %q; want eval", cmd)
+	}
+}
+
 // A call that waits for the sequence lock when a continuation is sent must not
 // stay blocked behind it.
 func TestWaitingCallIsRefusedWhenRunStarts(t *testing.T) {
@@ -168,6 +223,8 @@ func TestWaitingCallIsRefusedWhenRunStarts(t *testing.T) {
 	s.seqMu.Lock()
 	waiting := callAsync(func() (string, error) { return s.Eval("1") })
 	waitBlockedOnSeq(t, "Eval")
+	writer := callAsync(func() (string, error) { return s.PropertyGet("$a", 0, 0, 1, 10, 0) })
+	waitBlockedOnSeq(t, "PropertyGet")
 	go func() {
 		_, _, err := s.cmdLocked("run", "", 0)
 		got <- fmt.Sprint(err)
@@ -175,6 +232,9 @@ func TestWaitingCallIsRefusedWhenRunStarts(t *testing.T) {
 	_, tx := eng.readCmd()
 	if out := await(t, waiting); out != "error: "+runningErr {
 		t.Errorf("eval = %q; want the running error", out)
+	}
+	if out := await(t, writer); out != "error: "+runningErr {
+		t.Errorf("property_get = %q; want the running error", out)
 	}
 	eng.send(xmlProlog + withTx(`<response command="run" status="break"/>`, tx))
 	await(t, got)

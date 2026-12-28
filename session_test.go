@@ -3945,7 +3945,7 @@ func TestSkippedPacketLimitIsPerCommand(t *testing.T) {
 	eng.flood(maxSkippedPackets - 600)
 
 	want := fmt.Sprintf("run: no response with transaction_id %s after %d other packets; "+
-		"the script may still be running: check status, call pause to interrupt it, or stop or detach to end the session",
+		"the script may still be running: check status, or use stop or detach to end the session",
 		stuckTx, maxSkippedPackets)
 	select {
 	case err := <-stuck:
@@ -4010,7 +4010,7 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 	}
 
 	for _, cmd := range []string{"run", "step_into", "step_over", "step_out"} {
-		want := cmd + ": state=unknown, the script may still be running; use status, pause, stop or detach"
+		want := cmd + ": state=unknown, the script may still be running; use status to check, or stop or detach to end the session"
 		if _, err := s.step(cmd, false); err == nil || err.Error() != want {
 			t.Fatalf("%s = %v; want %q", cmd, err, want)
 		}

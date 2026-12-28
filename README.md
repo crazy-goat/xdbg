@@ -270,20 +270,21 @@ state.
 |---|---|---|---|
 | `no session` | No engine is connected. | `request`, `request_from_files`, `run_command`, `listen`. Breakpoints are queued, listed and removed locally. Watch tools. Other engine commands return `no active session`. | An engine connects. |
 | `started` | The script is paused at its start. | All engine commands (`stack` is empty), `run`, `step_*`, `run_to_line`, breakpoint and watch tools. | `run`, `step_*`, `run_to_line`, `detach`, `stop`. |
-| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `pause`, `stop`, `detach`, watch tools (`watch_list` shows no values). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives, or `pause`, `stop`, `detach`. |
+| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
 | `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
 | `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
-| `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`. The script may still be running. | As `running`. | The late reply arrives, or `pause`, `stop`, `detach`. |
+| `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may still be running. | As `running`. | The late reply arrives, or `stop`, `detach`. |
 
 In `running` and `unknown`, the other commands that need the engine (`stack`,
-`context`, `eval`, `property_get`, `property_set`, `breakpoint_list`, `run`,
+`context`, `eval`, `property_get`, `property_set`, `run`,
 `step_*`, `run_to_line`, and a removal of a breakpoint that the engine has)
 return an error at once and send nothing. The error is
-`the script is running; use pause, or wait for the pending call`, or in
-`unknown`, `state=unknown, the script may still be running; use status, pause, stop or detach`.
+`the script is running; wait for the pending call, or use stop or detach`, or in
+`unknown`, `state=unknown, the script may still be running; use status to check, or stop or detach to end the session`.
 `run`, `step_*` and `run_to_line` put their tool name before it. A refused
-`breakpoint_clear` removes nothing. After `run_to_line` fails at the packet
-limit, its temporary breakpoint may still be set; the error gives its id for
+`breakpoint_clear` removes nothing. `breakpoint_list` shows the queued and
+rejected entries, and a note that the engine entries are not listed. After
+`run_to_line` fails this way, its temporary breakpoint may still be set; the error gives its id for
 `xdbg_breakpoint_remove`.
 
 ### `xdbg_set_breakpoint(string file, int line, string? condition, int? hit_value, string? hit_condition)`
@@ -667,14 +668,15 @@ any, are evaluated and shown in a `watches:` block after a break. See
 `xdbg_run` for the format and limits.
 
 ### `xdbg_pause()`
-Breaks (pauses) execution immediately, as if a breakpoint were hit at the
-current line. Returns the new state (`break`) and location. Use it to
-interrupt a long-running `xdbg_run` and regain control. Only meaningful while
-a session is active and running. MCP calls are handled concurrently, so
-`xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while an `xdbg_run`
-is still pending. Interrupting a running script needs an engine that supports
-asynchronous `break`; when Xdebug reported `supports_async=0`, `xdbg_pause`
-returns `engine does not support async break (supports_async=0)`.
+Sends the DBGp `break` command. A running script is interrupted only if the
+engine supports asynchronous commands. Xdebug 3.3.2 does not: it does not read
+`break` while the script runs, and `xdbg_pause` returns
+`break error 4: unimplemented command` only after the script stops. So the call
+can wait as long as the run. To get out of a run, wait for the pending call, or
+use `xdbg_stop` or `xdbg_detach`. MCP calls are handled concurrently, so
+`xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while an `xdbg_run` or
+`xdbg_pause` is pending. When Xdebug reported `supports_async=0`, `xdbg_pause`
+returns `engine does not support async break (supports_async=0)` at once.
 
 ### `xdbg_stack()`
 Returns the call stack at the current pause point, with each frame's depth,
