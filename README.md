@@ -206,6 +206,7 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 | `--xdebug-disable-cmd` | — | Command that disables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-off`) |
 | `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
 | `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
+| `--capture-stdout` | `true` | Return the [script output](#script-output) in tool results. `--capture-stdout=false` turns it off |
 
 `--listen-addr 127.0.0.1` keeps the debug port off the network. It works with Colima on macOS, where
 the container reaches the host's loopback (Docker Desktop was not tested). It does **not** work with
@@ -262,11 +263,60 @@ client adds a prefix: opencode shows `xdbg_status`, Claude Code shows
 `mcp__xdbg__status`. This README uses the opencode names; the skill in
 `skills/xdbg/SKILL.md` uses the short names.
 
+### Script output
+
+With `--capture-stdout` (the default), xdbg asks Xdebug for a copy of what the
+script prints (DBGp `stdout -c 1`). The application keeps its output: the HTTP
+response body and the output of a CLI command do not change.
+
+`xdbg_run`, `xdbg_step_*`, `xdbg_run_to_line`, `xdbg_eval`, `xdbg_request`,
+`xdbg_request_from_files`, `xdbg_run_command` and `xdbg_listen` add the output
+that no earlier result showed, at the end of the reply:
+
+```
+state=break reason=ok
+location=/home/me/app/src/Foo.php:42
+--- stdout (20 bytes) ---
+| OUT-start
+| OUT-loop-0
+--- end of stdout ---
+```
+
+The text comes from the debugged application, not from xdbg. Each of its lines
+starts with `| `, so it cannot pass for a line of xdbg. CR and CRLF become line
+breaks. The size in the header counts all the bytes.
+
+- Only the first 64 KiB of the unread output are kept. Then the block has the
+  line `[... <N> bytes dropped ...]`. The cut does not split a UTF-8 character.
+- Output that is not valid UTF-8, or that has a NUL byte, shows as
+  `[<N> bytes of binary output]`.
+- When a command fails, its error has the block.
+- `xdbg_status` shows `stdout_buffered=N bytes` for unread output and keeps it.
+  `xdbg_pause` and the other tools keep it too. The next session drops it.
+- `xdbg_run_command` adds no block when the script ran to the end: the command
+  output that it returns has the same text.
+
+Limits:
+
+- **stderr cannot be captured.** Xdebug answers the DBGp `stderr` command with
+  `success="0"` (checked with 3.3.2). So `STDERR`, `error_log()` and messages
+  that PHP writes to stderr are not in the block. `xdbg_run_command` returns
+  them in the command output when the script runs to the end.
+- Under php-fpm, Xdebug also sends the **response headers** as output (checked
+  with 3.3.2). So the block of a web request starts with them, `Set-Cookie`
+  values too. Use `--capture-stdout=false` if they must not reach the agent.
+- Output that the script writes before xdbg set up the session is not captured.
+- With `ob_start()` or the `output_buffering` setting, Xdebug gets the output
+  only when PHP flushes the buffer. So it can show in a later result.
+- If Xdebug refuses the `stdout` command, the session runs without capture and
+  xdbg logs one line.
+
 ### `xdbg_status()`
 Returns the current debugger state (`no session`, `started`, `break`,
 `running`, `stopping`, `unknown`), the file and line where execution is paused (or `-` when
 not paused), and the number of breakpoints xdbg knows (queued and applied). The
-reply has three lines: `state=…`, `location=…`, `breakpoints=N`. After xdbg
+reply has three lines: `state=…`, `location=…`, `breakpoints=N`. With unread
+[script output](#script-output), a `stdout_buffered=N bytes` line follows. After xdbg
 rejected an extra connection, it has two more lines: `rejected=N` (since the
 xdbg process started) and `last_rejected=…` with the time, `fileuri`, `appid`
 and `idekey` of the last one, for example
@@ -476,6 +526,9 @@ When the request finishes and Xdebug did not connect, the tool returns a
 `no Xdebug connection` error with the HTTP status. It does not wait for `timeoutMs`.
 When the tool fails because of the timeout or the DBGp handshake, it cancels the HTTP request.
 A request with an established session is not cancelled.
+The reply ends with the [script output](#script-output), if there is any. xdbg
+does not add the response body itself: you see the body only as far as the
+script printed it and Xdebug sent it.
 
 ### `xdbg_request_from_files(string url, string? method, string? headers_file, string? body_file, int? timeoutMs)`
 `url` is required. `headers_file` is a path to a JSON object with string values
@@ -501,7 +554,8 @@ returns with `state=started`: the script is paused at its start with
 breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
 to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
 With no breakpoints set, the script runs to completion and the tool returns
-`state=no session`. If no engine connects within the timeout, it returns the
+`state=no session`. The reply ends with the [script output](#script-output), if
+there is any. If no engine connects within the timeout, it returns the
 error `no engine connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
 own 10s deadline; if it does not finish, the connection is dropped and the
 session is left with no session, so a later `xdbg_listen` works instead of
@@ -515,7 +569,7 @@ no breakpoints are set, the script runs to completion and the command output
 is returned. When breakpoints are set, the tool returns `command fired; session
 paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
 first breakpoint. The command output is not available until the script
-finishes. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
+finishes, except for the [script output](#script-output) in later results. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 
@@ -529,6 +583,9 @@ Docker client ends its compose plugin, but `docker exec` and `docker compose
 exec` do not stop the process inside the container. That process keeps running
 and can change data. Check it before you run the command again, for example with
 `docker compose top php`.
+
+With breakpoints set, the output of the script shows in the results of `xdbg_run`
+and `xdbg_step_*` (see [script output](#script-output)).
 
 The output is limited to its last 64 KiB. xdbg stops reading it 1 second after
 the command exits or is killed, even if a child process keeps the pipe open.
@@ -563,6 +620,7 @@ and each value is cut at 120 bytes. Arrays and objects show only their child
 count, for example `$big (array) = array {300 children}`. More variables add
 `  (N more; call context for all)`. The tool restores the session `max_depth`
 after the locals lookup. Without `locals`, the output is the same as before.
+The reply ends with the [script output](#script-output), if there is any.
 No locals appear when the status is `stopping` or `stopped`. If the locals
 lookup fails, the step still succeeds and adds `locals: (error: <text>)`.
 Example with `{locals: true}`:
@@ -723,6 +781,7 @@ Evaluates the expression in the current scope and returns the result. Use it
 to test hypotheses, call methods, inspect computed values, or probe framework
 state. The expression is base64-encoded and sent via the DBGp `eval` command.
 Returns an error if the expression throws.
+What the expression prints shows as [script output](#script-output) after the result.
 The expression runs in the current frame only (frame 0); Xdebug ignores a
 depth argument for `eval`. Side effects are real: `$counter++`, a method call
 that changes state, or a new variable assignment changes the debugged program.

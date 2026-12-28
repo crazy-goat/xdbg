@@ -43,6 +43,12 @@ func (r *xResp) err(cmd string) error {
 	return fmt.Errorf("%s error %s: %s", cmd, r.Error.Code, strings.TrimSpace(r.Error.Message))
 }
 
+// xStream is a <stream> packet with a piece of the script output.
+type xStream struct {
+	Type  string `xml:"type,attr"`
+	Value string `xml:",chardata"` // base64
+}
+
 type xMsg struct {
 	Filename  string `xml:"filename,attr"`
 	Lineno    int    `xml:"lineno,attr"`

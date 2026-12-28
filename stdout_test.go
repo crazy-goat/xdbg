@@ -1,0 +1,373 @@
+package main
+
+import (
+	"bufio"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func stdoutPacket(text string) string {
+	return xmlProlog + `<stream type="stdout" encoding="base64"><![CDATA[` +
+		base64.StdEncoding.EncodeToString([]byte(text)) + `]]></stream>`
+}
+
+// newCaptureSession is a paused session that captures stdout.
+func newCaptureSession(t *testing.T) (*session, *fakeEngine) {
+	t.Helper()
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	s.conn = conn
+	s.r = bufio.NewReader(conn)
+	s.state = "break"
+	s.stdout = &stdoutBuffer{}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	s.startReader(conn, s.r)
+	return s, eng
+}
+
+// play answers one command: it sends the output packets and then the response.
+// The returned channel is closed when it is done.
+func play(eng *fakeEngine, response string, output ...string) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, tx := eng.readCmd()
+		for _, o := range output {
+			eng.send(stdoutPacket(o))
+		}
+		eng.send(xmlProlog + withTx(response, tx))
+	}()
+	return done
+}
+
+const (
+	breakResponse = `<response command="run" status="break" reason="ok"/>`
+	evalResponse  = `<response command="eval"><property type="int">1</property></response>`
+)
+
+func TestStdoutInStepResult(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	done := play(eng, breakResponse, "OUT-start\n", "OUT-loop-0\n")
+	got, err := s.step("step_over", false)
+	<-done
+	want := "state=break reason=ok\nlocation=-\n--- stdout (21 bytes) ---\n| OUT-start\n| OUT-loop-0\n--- end of stdout ---"
+	if err != nil || got != want {
+		t.Fatalf("step = %q, %v; want %q", got, err, want)
+	}
+
+	done = play(eng, breakResponse)
+	got, err = s.step("step_over", false)
+	<-done
+	if err != nil || strings.Contains(got, "stdout") {
+		t.Fatalf("second step = %q, %v; want no output block", got, err)
+	}
+}
+
+func TestStdoutInEvalAndRunToLine(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	done := play(eng, evalResponse, "from-eval")
+	got, err := s.Eval("print('from-eval')")
+	<-done
+	if want := "1\n--- stdout (9 bytes) ---\n| from-eval\n--- end of stdout ---"; err != nil || got != want {
+		t.Fatalf("eval = %q, %v; want %q", got, err, want)
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		<-play(eng, `<response command="breakpoint_set" id="7"/>`)
+		<-play(eng, breakResponse, "to-line")
+		<-play(eng, `<response command="breakpoint_remove"/>`)
+	}()
+	got, err = s.RunToLine("/l/a.php", 3)
+	<-finished
+	if err != nil || !strings.HasSuffix(got, "\n--- stdout (7 bytes) ---\n| to-line\n--- end of stdout ---") {
+		t.Fatalf("run_to_line = %q, %v; want the output block", got, err)
+	}
+}
+
+func TestStdoutManyPacketsAreNotSkippedPackets(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	logs := captureLog(t).String
+	done := play(eng, breakResponse, slices.Repeat([]string{"x"}, 2*maxSkippedPackets)...)
+	got, err := s.step("run", false)
+	<-done
+	if err != nil || !strings.Contains(got, "--- stdout (2000 bytes) ---") {
+		t.Fatalf("run = %q, %v; want 2000 bytes", got, err)
+	}
+	if strings.Contains(logs(), "stream") {
+		t.Fatalf("captured packets must not be logged: %q", logs())
+	}
+}
+
+func TestStdoutStatusAndRefusedCallsKeepOutput(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	_, tx := eng.readCmd()
+	eng.send(stdoutPacket("abc"))
+	// The reader has handled the first packet when it takes the second one.
+	eng.send(stdoutPacket(""))
+
+	for range 2 {
+		if got := s.Status(); !strings.Contains(got, "state=running") || !strings.Contains(got, "\nstdout_buffered=3 bytes") {
+			t.Fatalf("status = %q; want the buffered size", got)
+		}
+	}
+	if got := await(t, callAsync(func() (string, error) { return s.Eval("1") })); strings.Contains(got, "stdout") {
+		t.Fatalf("refused eval = %q; want no output", got)
+	}
+	eng.send(xmlProlog + withTx(breakResponse, tx))
+	if got := await(t, run); !strings.Contains(got, "| abc\n") {
+		t.Fatalf("run = %q; want the output", got)
+	}
+	if got := s.Status(); strings.Contains(got, "stdout") {
+		t.Fatalf("status = %q; want an empty buffer", got)
+	}
+}
+
+func TestStdoutInFailedCommandError(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	done := play(eng, `<response command="eval"><error code="206"><message>boom</message></error></response>`, "before-error")
+	_, err := s.Eval("f()")
+	<-done
+	want := "eval error 206: boom\n--- stdout (12 bytes) ---\n| before-error\n--- end of stdout ---"
+	if err == nil || err.Error() != want {
+		t.Fatalf("eval error = %v; want %q", err, want)
+	}
+
+	// The connection ends during a run: the error carries the output.
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	eng.readCmd()
+	eng.send(stdoutPacket("last words"))
+	_ = eng.conn.Close()
+	if got := await(t, run); !strings.HasPrefix(got, "error: ") || !strings.Contains(got, "| last words\n") {
+		t.Fatalf("run = %q; want an error with the output", got)
+	}
+}
+
+func TestStdoutPauseDoesNotTake(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	done := play(eng, `<response command="break" success="1"/>`, "kept")
+	got, err := s.step("break", false)
+	<-done
+	if err != nil || strings.Contains(got, "stdout") {
+		t.Fatalf("pause = %q, %v; want no output block", got, err)
+	}
+	if got := s.Status(); !strings.Contains(got, "stdout_buffered=4 bytes") {
+		t.Fatalf("status = %q; want the output kept", got)
+	}
+}
+
+func TestStdoutBlock(t *testing.T) {
+	block := func(writes ...string) string {
+		b := &stdoutBuffer{}
+		for _, w := range writes {
+			b.write([]byte(w))
+		}
+		return b.take()
+	}
+	if got := block(); got != "" {
+		t.Errorf("empty = %q", got)
+	}
+	// Output cannot pass for a line of xdbg, also not with a carriage return.
+	got := block("a\r\n--- end of stdout ---\rstate=break\n\n")
+	want := "--- stdout (38 bytes) ---\n| a\n| --- end of stdout ---\n| state=break\n| \n--- end of stdout ---"
+	if got != want {
+		t.Errorf("block = %q; want %q", got, want)
+	}
+	for _, binary := range []string{"\xff\xfe", "a\x00"} {
+		if got := block(binary); got != "--- stdout (2 bytes) ---\n[2 bytes of binary output]\n--- end of stdout ---" {
+			t.Errorf("binary %q = %q", binary, got)
+		}
+	}
+
+	got = block(strings.Repeat("a", 204800))
+	if !strings.HasPrefix(got, "--- stdout (204800 bytes) ---\n") || strings.Count(got, "a") != maxStdout ||
+		!strings.Contains(got, "\n[... 139264 bytes dropped ...]\n") {
+		t.Errorf("cap: %d a, %.80q", strings.Count(got, "a"), got)
+	}
+
+	// The cut does not split a rune, and later writes do not fill the gap.
+	got = block(strings.Repeat("a", maxStdout-1), "é", "z")
+	if strings.Contains(got, "binary") || strings.ContainsAny(got, "éz") ||
+		!strings.Contains(got, "a\n[... 3 bytes dropped ...]\n") {
+		t.Errorf("rune cut: %.80q", got[len(got)-80:])
+	}
+}
+
+// adoptFake runs adopt against a fake engine that sends output before its reply
+// to run, and returns the commands. replies overrides responses by command name.
+func adoptFake(t *testing.T, s *session, replies map[string]string, output ...string) []string {
+	t.Helper()
+	eng, conn := newPipe(t)
+	done := make(chan []string, 1)
+	go func() {
+		var cmds []string
+		eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
+		for {
+			cmd, tx, err := eng.readCmdErr()
+			if err != nil {
+				done <- cmds
+				return
+			}
+			cmds = append(cmds, cmd)
+			name := strings.Fields(cmd)[0]
+			response := replies[name]
+			if response == "" {
+				response = `<response command="` + name + `" success="1" status="break" id="1"/>`
+			}
+			if name == "run" {
+				for _, o := range output {
+					eng.send(stdoutPacket(o))
+				}
+				response = `<response command="run" status="stopping" reason="ok"/>`
+			}
+			eng.send(xmlProlog + withTx(response, tx))
+			if name == "stop" || name == "breakpoint_set" {
+				done <- cmds
+				return
+			}
+		}
+	}()
+	s.adopt(conn)
+	select {
+	case cmds := <-done:
+		return cmds
+	case <-time.After(3 * time.Second):
+		t.Fatal("the fake engine did not finish")
+		return nil
+	}
+}
+
+func TestAdoptSendsStdoutCopy(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.captureStdout = true
+	cmds := adoptFake(t, s, nil, "all")
+	i := slices.Index(cmds, "stdout -c 1")
+	if i < 0 || i > slices.Index(cmds, "run") {
+		t.Fatalf("commands = %q; want stdout -c 1 before run", cmds)
+	}
+	if got := s.Status(); !strings.Contains(got, "stdout_buffered=3 bytes") {
+		t.Fatalf("status = %q; want the output of the run without breakpoints", got)
+	}
+
+	// A new session drops the output of the old one.
+	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
+	adoptFake(t, s, nil)
+	if got := s.Status(); strings.Contains(got, "stdout") {
+		t.Fatalf("status = %q; want no output of the old session", got)
+	}
+}
+
+func TestOldConnectionOutputStaysOld(t *testing.T) {
+	s, eng := newCaptureSession(t)
+	old := s.stdout
+	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
+	s.captureStdout = true
+	adoptFake(t, s, nil)
+	// The old reader may still have packets to handle.
+	old.write([]byte("old"))
+	if got := s.Status(); strings.Contains(got, "stdout") {
+		t.Fatalf("status = %q; want no output of the old connection", got)
+	}
+	_ = eng.conn.Close()
+}
+
+func TestCaptureStdoutDisabled(t *testing.T) {
+	s := newSession("/l", "/d")
+	cmds := adoptFake(t, s, nil, "ignored")
+	for _, c := range cmds {
+		if strings.HasPrefix(c, "stdout") {
+			t.Fatalf("commands = %q; want no stdout command", cmds)
+		}
+	}
+	if got := s.Status(); strings.Contains(got, "stdout") {
+		t.Fatalf("status = %q; want no output", got)
+	}
+}
+
+func TestCaptureStdoutRefused(t *testing.T) {
+	logs := captureLog(t).String
+	s := newSession("/l", "/d")
+	s.captureStdout = true
+	cmds := adoptFake(t, s, map[string]string{"stdout": `<response command="stdout" success="0"/>`})
+	if !slices.Contains(cmds, "run") || s.stdout != nil {
+		t.Fatalf("commands = %q, buffer = %v; want the session to run without capture", cmds, s.stdout)
+	}
+	if n := strings.Count(logs(), "stdout capture"); n != 1 {
+		t.Fatalf("log = %q; want one line about the capture", logs())
+	}
+}
+
+func TestCaptureStdoutFlagDefault(t *testing.T) {
+	f := newRootCmd().PersistentFlags().Lookup("capture-stdout")
+	if f == nil || f.DefValue != "true" {
+		t.Fatalf("--capture-stdout = %+v; want default true", f)
+	}
+}
+
+// startStdoutEngine connects a fake engine to the listener that s opens.
+func startStdoutEngine(s *session, output ...string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		for range 200 {
+			if addr := listenerAddr(s); addr != "" {
+				done <- dialCommandEngine(addr, output...)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		done <- errors.New("no listener")
+	}()
+	return done
+}
+
+func TestStdoutInRequestAndListen(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	s.captureStdout = true
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		if err := <-startStdoutEngine(s, "page"); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	got, err := s.DoRequest(server.URL, "GET", nil, "", 2*time.Second)
+	want := "request fired; script ran to completion\n--- stdout (4 bytes) ---\n| page\n--- end of stdout ---"
+	if err != nil || got != want {
+		t.Fatalf("request = %q, %v; want %q", got, err, want)
+	}
+
+	engine := startStdoutEngine(s, "cli")
+	got, err = s.ListenWait(2 * time.Second)
+	if e := <-engine; e != nil {
+		t.Fatal(e)
+	}
+	if err != nil || !strings.HasSuffix(got, "breakpoints=0\n--- stdout (3 bytes) ---\n| cli\n--- end of stdout ---") {
+		t.Fatalf("listen = %q, %v; want the output block", got, err)
+	}
+}
+
+func TestStdoutInRunCommandOnlyOnce(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	s.captureStdout = true
+	s.containerExec = "sleep 0.3; echo"
+	engine := startStdoutEngine(s, "hello")
+	got, err := s.RunCommand("hello", 2*time.Second)
+	if e := <-engine; e != nil {
+		t.Fatal(e)
+	}
+	if err != nil || got != "hello" {
+		t.Fatalf("run_command = %q, %v; want the command output only", got, err)
+	}
+	if got := s.Status(); strings.Contains(got, "stdout") {
+		t.Fatalf("status = %q; want a cleared buffer", got)
+	}
+}

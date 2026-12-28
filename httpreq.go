@@ -82,11 +82,12 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 	// so the caller can drive: run / step_* / eval / …
 	s.mu.Lock()
 	state := s.state
+	output := attempt.stdout
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {
-		return "request fired; script ran to completion", nil
+		return withStdout("request fired; script ran to completion", nil, output.take())
 	}
-	return "request fired; session paused at script start — call run/step to drive", nil
+	return withStdout("request fired; session paused at script start — call run/step to drive", nil, output.take())
 }
 
 // requestErrorUnlessReady preserves a completed DBGp result after a late client

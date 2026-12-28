@@ -89,6 +89,7 @@ func newRootCmd() *cobra.Command {
 		xdebugDisableCmd string
 		xdebugStatusCmd  string
 		containerExec    string
+		captureStdout    bool
 	)
 
 	mcpCmd := &cobra.Command{
@@ -103,6 +104,7 @@ func newRootCmd() *cobra.Command {
 			s.disableCmd = xdebugDisableCmd
 			s.statusCmd = xdebugStatusCmd
 			s.containerExec = containerExec
+			s.captureStdout = captureStdout
 			s.projectDir = s.localRoot
 			log.Printf("MCP stdio server ready (xdbg tools)")
 			newMCP(s).serve()
@@ -130,6 +132,7 @@ func newRootCmd() *cobra.Command {
 	f.StringVar(&xdebugDisableCmd, "xdebug-disable-cmd", "", `command run inside the container (after --container-exec) to disable Xdebug, e.g. "xdebug-off"`)
 	f.StringVar(&xdebugStatusCmd, "xdebug-status-cmd", "", `command run inside the container (after --container-exec) to print the Xdebug status, e.g. "xdebug-status"`)
 	f.StringVar(&containerExec, "container-exec", "docker compose exec -T php", "prefix for run_command and the --xdebug-*-cmd commands (they run in --local-root)")
+	f.BoolVar(&captureStdout, "capture-stdout", true, "return the script output (DBGp stdout copy) in tool results")
 
 	return root
 }

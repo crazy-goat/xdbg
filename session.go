@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -98,6 +99,116 @@ func (o *commandOutput) String() string {
 		return "(truncated: earlier output dropped) " + strings.ToValidUTF8(out, "")
 	}
 	return out
+}
+
+// maxStdout is how much unread script output is kept for one connection.
+const maxStdout = maxPropertyOutput
+
+// stdoutBuffer holds the script output of one engine connection that no result
+// has shown yet. It keeps the first maxStdout bytes. The reader goroutine writes
+// it, so mu is a leaf that is never held while waiting. collect, size and take
+// work on a nil buffer, which means that output is not captured.
+type stdoutBuffer struct {
+	mu      sync.Mutex
+	data    []byte
+	dropped int
+}
+
+// collect stores the output of packet and reports true when root and the packet
+// say that it is a stdout stream.
+func (b *stdoutBuffer) collect(root, packet string) bool {
+	if b == nil || root != "stream" {
+		return false
+	}
+	var st xStream
+	if err := unmarshal(packet, &st); err != nil || st.Type != "stdout" {
+		return false
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(st.Value))
+	if err != nil {
+		log.Printf("stdout packet: %v", err)
+		return false
+	}
+	b.write(data)
+	return true
+}
+
+func (b *stdoutBuffer) write(p []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	// After the first drop nothing is added, so the text has no gap.
+	if b.dropped == 0 {
+		n = min(len(p), maxStdout-len(b.data))
+		b.data = append(b.data, p[:n]...)
+	}
+	b.dropped += len(p) - n
+}
+
+func (b *stdoutBuffer) size() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.data) + b.dropped
+}
+
+// take empties the buffer and returns it as a result block, or "" when there is
+// no output. The output is data of the debugged application: each of its lines
+// starts with "| ", so it cannot pass for a line of xdbg.
+func (b *stdoutBuffer) take() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	data, dropped := b.data, b.dropped
+	b.data, b.dropped = nil, 0
+	b.mu.Unlock()
+	total := len(data) + dropped
+	if total == 0 {
+		return ""
+	}
+	if dropped > 0 {
+		// The cap can fall inside a rune: drop its first bytes too.
+		for i := len(data) - 1; i >= 0 && i >= len(data)-utf8.UTFMax; i-- {
+			if utf8.RuneStart(data[i]) {
+				if !utf8.FullRune(data[i:]) {
+					dropped += len(data) - i
+					data = data[:i]
+				}
+				break
+			}
+		}
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "--- stdout (%d bytes) ---\n", total)
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		fmt.Fprintf(&out, "[%d bytes of binary output]\n", total)
+	} else {
+		text := strings.ReplaceAll(string(data), "\r\n", "\n")
+		text = strings.ReplaceAll(text, "\r", "\n")
+		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+			out.WriteString("| " + line + "\n")
+		}
+		if dropped > 0 {
+			fmt.Fprintf(&out, "[... %d bytes dropped ...]\n", dropped)
+		}
+	}
+	out.WriteString("--- end of stdout ---")
+	return out.String()
+}
+
+// withStdout adds the output block to a result, or to its error so that the
+// output of a failed command is not lost.
+func withStdout(out string, err error, block string) (string, error) {
+	switch {
+	case block == "":
+		return out, err
+	case err != nil:
+		return out, fmt.Errorf("%w\n%s", err, block)
+	}
+	return out + "\n" + block, nil
 }
 
 // commandExitError marks an error that already reports how the command ended,
@@ -204,6 +315,7 @@ type acceptAttempt struct {
 	ln        net.Listener // the listener of this attempt
 	cancelled bool
 	reported  bool
+	stdout    *stdoutBuffer // output of the adopted connection
 }
 
 // readResult is one packet (or failure) delivered by the reader goroutine to a
@@ -318,12 +430,17 @@ type session struct {
 	excMsg      string // exception or PHP error message
 	shutdown    bool   // stopped on "Fatal error"; stack and context are unavailable
 	pending     []bp
-	nextQID     int           // never reset when breakpoints are removed or cleared
-	watches     []watch       // persists across sessions, like pending
-	nextWatchID int           // last id given; the first watch gets 1
-	ready       chan struct{} // closed on each adopt; lets ListenWait/DoRequest await a connection
-	adoptErr    error         // why the last adopt failed (nil on success); read by the waiters after ready closes
-	asyncBreak  bool          // engine supports `break` while running (supports_async); optimistic by default
+	nextQID     int     // never reset when breakpoints are removed or cleared
+	watches     []watch // persists across sessions, like pending
+	nextWatchID int     // last id given; the first watch gets 1
+	// captureStdout asks the engine for a copy of the script output. stdout is
+	// the buffer of the current connection: each adopt makes a new one, and it
+	// stays after the connection ends, until the next adopt.
+	captureStdout bool
+	stdout        *stdoutBuffer
+	ready         chan struct{} // closed on each adopt; lets ListenWait/DoRequest await a connection
+	adoptErr      error         // why the last adopt failed (nil on success); read by the waiters after ready closes
+	asyncBreak    bool          // engine supports `break` while running (supports_async); optimistic by default
 
 	// Concurrency: seqMu is a read lock for single commands and a write lock for
 	// a multi-command sequence such as a temporary feature_set, so no other
@@ -886,6 +1003,7 @@ func (s *session) adoptAccepted(attempt *acceptAttempt, conn net.Conn) {
 		return
 	}
 	s.adoptLocked(conn)
+	attempt.stdout = s.stdout
 }
 
 // adoptLocked takes over conn while s.mu is already held.
@@ -904,6 +1022,10 @@ func (s *session) adoptLocked(conn net.Conn) {
 	s.excClass, s.excCode, s.excMsg = "", "", ""
 	s.shutdown = false
 	s.adoptErr = nil
+	s.stdout = nil
+	if s.captureStdout {
+		s.stdout = &stdoutBuffer{}
+	}
 	// A stuck or half-connected engine must not hold s.mu forever: the deadline
 	// turns it into a read/write error, which failHandshakeLocked reports.
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
@@ -934,6 +1056,7 @@ func (s *session) adoptLocked(conn net.Conn) {
 	s.rawLocked("feature_set", "-n breakpoint_details -v 1")                     //nolint:errcheck // best-effort, Xdebug >= 3.3
 	s.rawLocked("feature_set", "-n breakpoint_include_return_value -v 1")        //nolint:errcheck // best-effort, Xdebug >= 3.3
 	s.negotiateAsyncBreakLocked()
+	s.copyStdoutLocked()
 	for i := range s.pending {
 		p := &s.pending[i]
 		p.id, p.err = "", ""
@@ -971,6 +1094,24 @@ func (s *session) adoptLocked(conn net.Conn) {
 	}
 
 	s.signalReadyLocked()
+}
+
+// copyStdoutLocked asks the engine to send a copy of the script output. Mode 1
+// (copy) leaves the output of the application unchanged; mode 2 would take it
+// away from the HTTP response and the command. Without support the session
+// runs on without capture. Caller holds mu; only runs during adopt.
+func (s *session) copyStdoutLocked() {
+	if s.stdout == nil {
+		return
+	}
+	r, _, err := s.rawLocked("stdout", "-c 1")
+	if err == nil && r.Success == "0" {
+		err = errors.New(`success="0"`)
+	}
+	if err != nil {
+		log.Printf("stdout capture not available, continuing without it: %v", err)
+		s.stdout = nil
+	}
 }
 
 // negotiateAsyncBreakLocked asks the engine whether it can interrupt a running
@@ -1101,6 +1242,9 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 		}
 		if r.XMLName.Local == "response" && r.TransactionID == want {
 			break
+		}
+		if s.stdout.collect(r.XMLName.Local, xmlStr) {
+			continue // output does not count toward maxSkippedPackets
 		}
 		log.Printf("dropping DBGp packet while waiting for %s (tx %s): <%s transaction_id=%q>", name, want, r.XMLName.Local, r.TransactionID)
 		skipped++
@@ -1324,15 +1468,16 @@ func (s *session) startReader(conn net.Conn, r *bufio.Reader) {
 	for _, w := range previous {
 		deliver(w, readResult{err: fmt.Errorf("connection closed")})
 	}
-	go s.readLoop(conn, r)
+	go s.readLoop(conn, r, s.stdout)
 }
 
 // readLoop reads packets and routes each <response> to its waiter by
-// transaction_id. Stream/notify/unsolicited packets are logged and dropped, as
+// transaction_id. stdout streams go to out, the buffer of this connection.
+// Other stream, notify and unsolicited packets are logged and dropped, as
 // rawLocked did (#33), and counted against each pending command; a malformed
 // packet fails every waiter because it cannot be attributed. When the
 // connection ends, every pending waiter is failed and the session is dropped.
-func (s *session) readLoop(conn net.Conn, r *bufio.Reader) {
+func (s *session) readLoop(conn net.Conn, r *bufio.Reader, out *stdoutBuffer) {
 	for {
 		xmlStr, err := readPacketFrom(r)
 		if err != nil {
@@ -1343,6 +1488,10 @@ func (s *session) readLoop(conn net.Conn, r *bufio.Reader) {
 		if perr := unmarshal(xmlStr, &resp); perr != nil {
 			log.Printf("dropping malformed DBGp packet: %v", perr)
 			s.failWaiters(conn, perr, xmlStr)
+			continue
+		}
+		// Stored before a later reply is delivered, so the command sees it.
+		if out.collect(resp.XMLName.Local, xmlStr) {
 			continue
 		}
 		if resp.XMLName.Local == "response" && resp.TransactionID != "" {
@@ -1585,6 +1734,9 @@ func (s *session) Status() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.stateLocked(), s.location(), len(s.pending))
+	if n := s.stdout.size(); n > 0 {
+		out += fmt.Sprintf("\nstdout_buffered=%d bytes", n)
+	}
 	s.rejMu.Lock()
 	defer s.rejMu.Unlock()
 	if s.rejected > 0 {
@@ -2032,7 +2184,7 @@ type watch struct {
 // step runs run/step_into/step_over/step_out/break and reports the new location.
 // When withLocals is true and the session pauses at a break, it also lists the
 // top-level local variables of frame 0.
-func (s *session) step(cmd string, withLocals bool) (string, error) {
+func (s *session) step(cmd string, withLocals bool) (out string, err error) {
 	if cmd == "break" {
 		s.mu.Lock()
 		async := s.asyncBreak
@@ -2045,7 +2197,6 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	// another command cannot run between them. Pause (break) is a control
 	// command that bypasses seqMu, so it is sent also while a run is pending.
 	var r *xResp
-	var err error
 	if cmd == "break" {
 		r, _, err = s.cmdWithin("break", "", 0)
 	} else {
@@ -2055,13 +2206,16 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 			return "", fmt.Errorf("%s: %w", cmd, err)
 		}
 		defer s.seqMu.Unlock()
-		r, _, err = s.cmdLocked(cmd, "", 0)
+		// pause takes no output: it would steal it from the pending run.
+		conn, output := s.current()
+		defer func() { out, err = withStdout(out, err, output.take()) }()
+		r, _, err = s.cmdOnLocked(conn, cmd, "", 0)
 	}
 	if err != nil {
 		return "", err
 	}
 	s.mu.Lock()
-	out := s.stepOutputLocked(r)
+	out = s.stepOutputLocked(r)
 	s.mu.Unlock()
 	if withLocals && r.Status == "break" {
 		out += "\n" + s.stepLocalsLocked()
@@ -2142,7 +2296,7 @@ func (s *session) stepOutputLocked(r *xResp) string {
 
 // RunToLine continues a paused session until line in file or another
 // breakpoint, using a temporary DBGp breakpoint that is always removed.
-func (s *session) RunToLine(file string, line int) (string, error) {
+func (s *session) RunToLine(file string, line int) (out string, err error) {
 	if file == "" || line <= 0 {
 		return "", fmt.Errorf("file and line>0 required")
 	}
@@ -2161,7 +2315,9 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 	}
 	cpath := s.toContainer(file)
 	conn := s.conn // the temporary breakpoint id is valid only on this connection
+	output := s.stdout
 	s.mu.Unlock()
+	defer func() { out, err = withStdout(out, err, output.take()) }()
 	b := bp{file: cpath, line: line, temporary: true}
 	r, _, err := s.cmdOnLocked(conn, "breakpoint_set", b.setArgs(), 0)
 	if err != nil {
@@ -2190,7 +2346,7 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 		return "", err
 	}
 	s.mu.Lock()
-	out := s.stepOutputLocked(r)
+	out = s.stepOutputLocked(r)
 	state, curFile, curLine := s.state, s.file, s.line
 	s.mu.Unlock()
 	if r.Status == "stopping" {
@@ -2350,11 +2506,24 @@ func (s *session) evalPropLocked(expr string) (*xProp, error) {
 	return &r.Props[0], nil
 }
 
-func (s *session) Eval(expr string) (string, error) {
+// current returns the connection and its output buffer, both nil without a
+// session.
+func (s *session) current() (net.Conn, *stdoutBuffer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil {
+		return nil, nil
+	}
+	return s.conn, s.stdout
+}
+
+func (s *session) Eval(expr string) (out string, err error) {
 	if err := s.seqMu.RLockPaused(); err != nil {
 		return "", err
 	}
 	defer s.seqMu.RUnlock()
+	_, output := s.current()
+	defer func() { out, err = withStdout(out, err, output.take()) }()
 	p, err := s.evalPropLocked(expr)
 	if err != nil {
 		return "", err
@@ -2694,7 +2863,12 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 	if err := s.waitForSession(attempt, ready, acceptResult, nil, timeout, "no engine connected within %s"); err != nil {
 		return "", err
 	}
-	return s.Status(), nil
+	s.mu.Lock()
+	output := attempt.stdout
+	s.mu.Unlock()
+	// Taken first, so that the status does not report it as buffered.
+	block := output.take()
+	return withStdout(s.Status(), nil, block)
 }
 
 // RunCommand executes a command inside the container (e.g. a Symfony console
@@ -2786,8 +2960,10 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	}
 	s.mu.Lock()
 	state := s.stateLocked()
+	output := attempt.stdout
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {
+		output.take() // the command output has it already
 		// Script ran to completion — collect command output. waitForCommand
 		// may have received from resultCh already, so wait for done.
 		select {
@@ -2804,5 +2980,5 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", out), nil
 		}
 	}
-	return "command fired; session paused at script start — call run/step to drive", nil
+	return withStdout("command fired; session paused at script start — call run/step to drive", nil, output.take())
 }
