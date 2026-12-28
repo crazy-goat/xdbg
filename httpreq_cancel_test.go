@@ -125,7 +125,8 @@ func TestDoRequestPausedRequestSurvivesAndFinishes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
-		go func() { engineErr <- servePausedRequestTestEngine(s.dbgAddr, connReady) }()
+		addr := listenerAddr(s)
+		go func() { engineErr <- servePausedRequestTestEngine(addr, connReady) }()
 		select {
 		case <-finish:
 			_, _ = io.WriteString(w, "done")

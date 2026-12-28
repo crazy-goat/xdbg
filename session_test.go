@@ -1542,28 +1542,17 @@ func TestAdoptTruncatedInitPacket(t *testing.T) {
 }
 
 func TestListenWaitFailedHandshake(t *testing.T) {
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("cannot listen: %v", err)
-	}
-	addr := probe.Addr().String()
-	probe.Close()
-
 	s := newSession("/l", "/d")
-	s.dbgAddr = addr
-	go func() {
-		for i := 0; i < 100; i++ { // wait for the listener, then send a truncated init
-			if c, err := net.Dial("tcp", addr); err == nil {
-				_, _ = c.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///d/index.php"`)))
-				t.Cleanup(func() { _ = c.Close() })
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
+	s.dbgAddr = "127.0.0.1:0"
+	requireConnected := startEngine(t, s, func(conn net.Conn) { // send a truncated init
+		if _, err := conn.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///d/index.php"`))); err != nil {
+			t.Errorf("engine init: %v", err)
 		}
-	}()
+	})
 
 	start := time.Now()
-	_, err = s.ListenWait(10 * time.Second)
+	_, err := s.ListenWait(10 * time.Second)
+	requireConnected()
 
 	if err == nil || !strings.Contains(err.Error(), "handshake failed") {
 		t.Fatalf("ListenWait error = %v, want a handshake error", err)
@@ -1573,7 +1562,6 @@ func TestListenWaitFailedHandshake(t *testing.T) {
 	}
 }
 
-// freeAddr returns a currently free 127.0.0.1 address for the DBGp listener.
 // startEngine waits in a goroutine for the DBGp listener of s, dials it and
 // passes the connection to play, which may be nil. It does not dial earlier, so
 // that it cannot connect to anything else. The test cleanup stops the dialing, closes the connection
