@@ -469,7 +469,7 @@ func TestDoAndWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	}
 	// The engine connects at once but finishes the handshake after the accept
 	// timeout. The caller must keep waiting instead of reporting no connection.
-	go slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
+	slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -491,9 +491,7 @@ func TestDoAndWaitStuckEngine(t *testing.T) {
 	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
 
 	s := newRequestTestSession(t)
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
-	go stuckEngine(t, s.dbgAddr, hold)
+	stuckEngine(t, s.dbgAddr)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))

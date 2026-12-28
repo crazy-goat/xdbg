@@ -1659,19 +1659,36 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-// dialEngine waits for the debugger's listener at addr and returns a connection
-// to it, closing the connection at test cleanup.
-func dialEngine(t *testing.T, addr string) net.Conn {
+// startEngine dials addr in a goroutine and passes the connection to play,
+// which may be nil. The test cleanup stops the dialing, closes the connection
+// and joins the goroutine. A missed connection is not a failure here: a caller
+// that gave up first is a valid outcome, and the test judges the result.
+func startEngine(t *testing.T, addr string, play func(net.Conn)) {
 	t.Helper()
-	for i := 0; i < 100; i++ {
-		if c, err := net.Dial("tcp", addr); err == nil {
-			t.Cleanup(func() { _ = c.Close() })
-			return c
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if conn, err := net.Dial("tcp", addr); err == nil {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				if play != nil {
+					play(conn)
+				}
+				<-stop
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("engine could not connect to %s", addr)
-	return nil
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
 }
 
 // slowEngine connects at once, waits delay (past the caller's accept timeout),
@@ -1679,30 +1696,32 @@ func dialEngine(t *testing.T, addr string) net.Conn {
 // breakpoints.
 func slowEngine(t *testing.T, addr string, delay time.Duration, breakpoints int) {
 	t.Helper()
-	conn := dialEngine(t, addr)
-	time.Sleep(delay)
-	eng := &fakeEngine{t: t, conn: conn}
-	eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
-	responses := []string{
-		`<response command="feature_set" success="1"/>`,
-		`<response command="feature_set" success="1"/>`,
-		`<response command="feature_set" success="1"/>`,
-		`<response command="feature_set" success="1"/>`,
-		`<response command="feature_set" success="1"/>`,
-		featureAsyncResponse,
-	}
-	for i := 0; i < breakpoints; i++ {
-		responses = append(responses, `<response command="breakpoint_set" id="7"/>`)
-	}
-	eng.respond(responses...)
+	startEngine(t, addr, func(conn net.Conn) {
+		time.Sleep(delay)
+		// The caller may have dropped the connection already.
+		if _, err := conn.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///d/index.php"/>`))); err != nil {
+			return
+		}
+		responses := []string{
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			`<response command="feature_set" success="1"/>`,
+			featureAsyncResponse,
+		}
+		for i := 0; i < breakpoints; i++ {
+			responses = append(responses, `<response command="breakpoint_set" id="7"/>`)
+		}
+		(&fakeEngine{t: t, conn: conn}).respond(responses...)
+	})
 }
 
 // stuckEngine connects and never sends <init>, holding the connection open
-// until hold is closed.
-func stuckEngine(t *testing.T, addr string, hold <-chan struct{}) {
+// until the test ends.
+func stuckEngine(t *testing.T, addr string) {
 	t.Helper()
-	_ = dialEngine(t, addr)
-	<-hold
+	startEngine(t, addr, nil)
 }
 
 // assertNoOrphan checks that a timeout error did not leave an active session,
@@ -1729,7 +1748,7 @@ func TestListenWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	// The engine connects at once but finishes the handshake after the caller's
 	// accept timeout. The caller must keep waiting for the handshake instead of
 	// reporting "no engine connected" and leaving an orphan paused session.
-	go slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
+	slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
 
 	out, err := s.ListenWait(300 * time.Millisecond)
 	if err != nil {
@@ -1750,9 +1769,7 @@ func TestListenWaitStuckEngine(t *testing.T) {
 
 	s := newSession("/l", "/d")
 	s.dbgAddr = freeAddr(t)
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
-	go stuckEngine(t, s.dbgAddr, hold)
+	stuckEngine(t, s.dbgAddr)
 
 	start := time.Now()
 	_, err := s.ListenWait(300 * time.Millisecond)
@@ -1774,7 +1791,7 @@ func TestRunCommandSlowHandshakeAfterTimeout(t *testing.T) {
 	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
-	go slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
+	slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
 
 	text, err := s.RunCommand("noop", 300*time.Millisecond)
 	if err != nil {
@@ -1794,9 +1811,7 @@ func TestRunCommandStuckEngine(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = freeAddr(t)
 	s.containerExec = "true"
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
-	go stuckEngine(t, s.dbgAddr, hold)
+	stuckEngine(t, s.dbgAddr)
 
 	start := time.Now()
 	_, err := s.RunCommand("noop", 300*time.Millisecond)
