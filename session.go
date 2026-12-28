@@ -48,15 +48,14 @@ const defaultMaxDepth = 3
 // before xdbg cuts it.
 const maxPropertyOutput = 65536
 
-// handshakeTimeout bounds the DBGp handshake (the <init> packet plus the
-// feature/breakpoint round trips) after Xdebug has connected. It is a variable
-// so tests can shorten it.
-var handshakeTimeout = 10 * time.Second
+// defaultHandshakeTimeout bounds the DBGp handshake (the <init> packet plus the
+// feature/breakpoint round trips) after Xdebug has connected.
+const defaultHandshakeTimeout = 10 * time.Second
 
-// handshakeGrace is added to the caller-side wait for a connected engine, so
-// adopt's own handshakeTimeout deadline always fires first and reports the
-// failure instead of the caller racing it.
-var handshakeGrace = 2 * time.Second
+// defaultHandshakeGrace is added to the caller-side wait for a connected engine,
+// so adopt's own handshake deadline always fires first and reports the failure
+// instead of the caller racing it.
+const defaultHandshakeGrace = 2 * time.Second
 
 // commandExitGrace is how long RunCommand and DoRequest keep watching for a
 // DBGp connection after the container command or the HTTP request ends. It
@@ -64,10 +63,10 @@ var handshakeGrace = 2 * time.Second
 // full timeout.
 const commandExitGrace = 500 * time.Millisecond
 
-// commandWaitDelay is how long RunCommand waits for the output pipe after the
-// command exits or is killed, so a child that keeps the pipe open cannot block
-// the reply. It is a variable so tests can shorten it.
-var commandWaitDelay = time.Second
+// defaultCommandWaitDelay is how long RunCommand waits for the output pipe after
+// the command exits or is killed, so a child that keeps the pipe open cannot
+// block the reply.
+const defaultCommandWaitDelay = time.Second
 
 // maxCommandOutput is the maximum size in bytes of the run_command output.
 const maxCommandOutput = maxPropertyOutput
@@ -492,9 +491,17 @@ type session struct {
 	// holds it for reading from its copy of the list until it is published,
 	// and every change of the list holds it for writing (see lockList).
 	setupMu sync.RWMutex
-	// setupStepTimeout limits each feature and breakpoint command of a setup;
-	// handshakeTimeout limits the whole handshake. Guarded by mu.
+	// setupStepTimeout limits each feature and breakpoint command of a setup.
+	// Guarded by mu.
 	setupStepTimeout time.Duration
+
+	// Time limits and the lsof process. newSession sets them; only tests change
+	// them, before they use the session.
+	handshakeTimeout time.Duration // see defaultHandshakeTimeout
+	handshakeGrace   time.Duration // see defaultHandshakeGrace
+	commandWaitDelay time.Duration // see defaultCommandWaitDelay
+	lsofGrace        time.Duration // see defaultLsofGrace
+	lsofCommand      func(ctx context.Context, args ...string) *exec.Cmd
 
 	dbgAddr string       // "host:port" where Xdebug connects (e.g. "0.0.0.0:9003")
 	ln      net.Listener // non-nil only while the ephemeral listener is open; guarded by mu
@@ -530,6 +537,11 @@ func newSession(localRoot, dockerRoot string) *session {
 		maxSessions: 1, // the mcp command sets --max-sessions
 
 		setupStepTimeout: setupStepTimeout,
+		handshakeTimeout: defaultHandshakeTimeout,
+		handshakeGrace:   defaultHandshakeGrace,
+		commandWaitDelay: defaultCommandWaitDelay,
+		lsofGrace:        defaultLsofGrace,
+		lsofCommand:      lsofCommand,
 	}
 	s.cur = newEngineConn(s, nil)
 	return s
@@ -639,7 +651,7 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 		// port to actually be free. lsof is slow, so it runs only when the
 		// cheap check finds something to confirm and name.
 		if probe && mayBeHeld(s.dbgAddr) {
-			holder, err := findHolder(s.dbgAddr, deadline)
+			holder, err := s.findHolder(s.dbgAddr, deadline)
 			// A stalled lsof cannot clear the suspicion, so the port stays busy.
 			if holder != "" || err != nil {
 				if time.Now().After(deadline) {
@@ -657,7 +669,7 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 			return nil, fmt.Errorf("listen %s: %w", s.dbgAddr, err)
 		}
 		if time.Now().After(deadline) {
-			holder, _ := findHolder(s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
+			holder, _ := s.findHolder(s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
 			return nil, busyError(s.dbgAddr, holder)
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -804,22 +816,22 @@ func isWildcardHost(host string) bool {
 // lsofTimeout bounds one lsof run.
 const lsofTimeout = 5 * time.Second
 
-// lsofGrace is the least time lsof gets to name a holder, even when portWait is
-// (almost) used up. Tests shorten it.
-var lsofGrace = 2 * time.Second
+// defaultLsofGrace is the least time lsof gets to name a holder, even when
+// portWait is (almost) used up.
+const defaultLsofGrace = 2 * time.Second
 
-// lsofCommand builds the lsof process; tests replace it.
-var lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+// lsofCommand builds the lsof process.
+func lsofCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "lsof", args...)
 }
 
 // findHolder runs portHolder with a time limit that keeps acquireListener from
-// running more than lsofGrace past deadline.
-func findHolder(addr string, deadline time.Time) (string, error) {
-	limit := min(lsofTimeout, max(time.Until(deadline), lsofGrace))
+// running more than s.lsofGrace past deadline.
+func (s *session) findHolder(addr string, deadline time.Time) (string, error) {
+	limit := min(lsofTimeout, max(time.Until(deadline), s.lsofGrace))
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	return portHolder(ctx, addr)
+	return s.portHolder(ctx, addr)
 }
 
 // portHolder uses lsof to identify the process listening on addr's port that
@@ -827,12 +839,12 @@ func findHolder(addr string, deadline time.Time) (string, error) {
 // --listen-addr does not report a debugger on another address as busy. Returns a
 // human-readable string (COMMAND PID USER), or "" when nothing conflicts or lsof
 // is unavailable. The error is non-nil only when ctx ended before lsof did.
-func portHolder(ctx context.Context, addr string) (string, error) {
+func (s *session) portHolder(ctx context.Context, addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", nil
 	}
-	cmd := lsofCommand(ctx, "-nP", "-iTCP:"+port, "-sTCP:LISTEN")
+	cmd := s.lsofCommand(ctx, "-nP", "-iTCP:"+port, "-sTCP:LISTEN")
 	cmd.WaitDelay = 100 * time.Millisecond
 
 	type result struct {
@@ -1125,7 +1137,7 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 
 // lockList takes s.mu for a change of the pending list. It first waits for the
 // setups that run. A setup ends at its handshake deadline, so in the worst case
-// the wait is handshakeTimeout.
+// the wait is s.handshakeTimeout.
 func (s *session) lockList() {
 	s.setupMu.Lock()
 	s.mu.Lock()
@@ -2541,7 +2553,7 @@ func commandOutcomeError(res commandResult) error {
 }
 
 // awaitHandshake waits for the wait of attempt to end after Xdebug connected.
-// adopt bounds the handshake with handshakeTimeout, so this wait is bounded
+// adopt bounds the handshake with s.handshakeTimeout, so this wait is bounded
 // too; the grace only covers scheduler delay. If adopt still has not finished,
 // the accepted connection is dropped so no orphan paused session remains. With
 // several sessions, a published connection whose script still runs stays: the
@@ -2550,7 +2562,7 @@ func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) 
 	select {
 	case <-ready:
 		return s.attemptError(attempt)
-	case <-time.After(handshakeTimeout + handshakeGrace):
+	case <-time.After(s.handshakeTimeout + s.handshakeGrace):
 	}
 	s.mu.Lock()
 	running := s.maxSessions > 1 && attempt.first != nil
@@ -2564,7 +2576,7 @@ func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) 
 		}
 	}
 	s.dropOrphan(attempt, ready)
-	return fmt.Errorf("xdebug connected but the DBGp handshake did not finish within %s", handshakeTimeout)
+	return fmt.Errorf("xdebug connected but the DBGp handshake did not finish within %s", s.handshakeTimeout)
 }
 
 // dropOrphan drops a connection adopt is still handshaking so a caller timeout
@@ -2673,7 +2685,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	c.Dir = s.projectDir
 	out := &commandOutput{}
 	c.Stdout, c.Stderr = out, out
-	c.WaitDelay = commandWaitDelay
+	c.WaitDelay = s.commandWaitDelay
 	var killed atomic.Bool
 	c.Cancel = func() error {
 		err := c.Process.Kill()

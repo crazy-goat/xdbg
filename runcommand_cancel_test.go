@@ -70,13 +70,6 @@ func assertProcessGone(t *testing.T, pid int) {
 	t.Fatalf("process %d still runs; want the command cancelled", pid)
 }
 
-func shortHandshake(t *testing.T) {
-	t.Helper()
-	oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
-	handshakeTimeout, handshakeGrace = 200*time.Millisecond, 0
-	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
-}
-
 // TestRunCommandCancelsOnFailure checks that a command without a debug session
 // is cancelled and that its output is part of the error (#94).
 func TestRunCommandCancelsOnFailure(t *testing.T) {
@@ -110,10 +103,10 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "handshake timeout" {
-				shortHandshake(t)
-			}
 			s := newSession("/l", "/d")
+			if tc.name == "handshake timeout" {
+				s.handshakeTimeout, s.handshakeGrace = 200*time.Millisecond, 0
+			}
 			s.dbgAddr = "127.0.0.1:0"
 			printed = marker(t.TempDir())
 			s.containerExec = sleeper(printed)
@@ -234,10 +227,6 @@ func TestRunCommandReportsExitBeforeConnect(t *testing.T) {
 // TestRunCommandHeldPipeDoesNotBlock checks that a child that keeps the output
 // pipe open cannot block the reply, both after an exit and after a cancel.
 func TestRunCommandHeldPipeDoesNotBlock(t *testing.T) {
-	old := commandWaitDelay
-	commandWaitDelay = 200 * time.Millisecond
-	t.Cleanup(func() { commandWaitDelay = old })
-
 	// The child of the shell survives the kill and keeps the pipe.
 	const holder = "echo partial; sleep 20 & echo pid=$!; "
 	for _, tc := range []struct{ name, script, want string }{
@@ -248,6 +237,7 @@ func TestRunCommandHeldPipeDoesNotBlock(t *testing.T) {
 			s := newSession("/l", "/d")
 			s.dbgAddr = "127.0.0.1:0"
 			s.containerExec = tc.script
+			s.commandWaitDelay = 200 * time.Millisecond
 
 			start := time.Now()
 			_, err := s.RunCommand("x", time.Second)

@@ -544,7 +544,7 @@ func (s *session) prepare(conn net.Conn) pendingConn {
 	}
 	// A stuck or half-connected engine must not block forever: the deadline
 	// turns it into a read/write error.
-	p := pendingConn{c: c, deadline: time.Now().Add(handshakeTimeout)}
+	p := pendingConn{c: c, deadline: time.Now().Add(s.handshakeTimeout)}
 	conn.SetDeadline(p.deadline) //nolint:errcheck // fails only on a closed connection
 	if err := c.readInit(); err != nil {
 		p.step, p.err = "read init", err

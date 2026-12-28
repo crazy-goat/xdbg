@@ -306,10 +306,6 @@ func TestPortClosedAfterCallerGaveUp(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
-			handshakeTimeout, handshakeGrace = timeout+500*time.Millisecond, 0
-			t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
-
 			release := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
 			t.Cleanup(server.Close)
@@ -317,6 +313,7 @@ func TestPortClosedAfterCallerGaveUp(t *testing.T) {
 
 			s := newSession("/l", "/d")
 			s.dbgAddr = "127.0.0.1:0"
+			s.handshakeTimeout, s.handshakeGrace = timeout+500*time.Millisecond, 0
 			var addr string
 			engineDone := make(chan struct{})
 			go func() {
