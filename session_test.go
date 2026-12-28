@@ -1648,40 +1648,34 @@ func TestOpenOnceClosesListenerAfterFirstAccept(t *testing.T) {
 }
 
 // freeAddr returns a currently free 127.0.0.1 address for the DBGp listener.
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("cannot listen: %v", err)
-	}
-	addr := probe.Addr().String()
-	probe.Close()
-	return addr
-}
-
-// startEngine dials addr in a goroutine and passes the connection to play,
-// which may be nil. The test cleanup stops the dialing, closes the connection
-// and joins the goroutine. A missed connection is not a failure here: a caller
-// that gave up first is a valid outcome, and the test judges the result.
-func startEngine(t *testing.T, addr string, play func(net.Conn)) {
+// startEngine waits in a goroutine for the DBGp listener of s, dials it and
+// passes the connection to play, which may be nil. It does not dial earlier, so
+// that it cannot connect to anything else. The test cleanup stops the dialing, closes the connection
+// and joins the goroutine. The returned function fails the test when the dial
+// did not succeed; call it from the test goroutine, after the caller returned.
+func startEngine(t *testing.T, s *session, play func(net.Conn)) (requireConnected func()) {
 	t.Helper()
 	stop, done := make(chan struct{}), make(chan struct{})
+	connected := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
-			if conn, err := net.Dial("tcp", addr); err == nil {
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-				if play != nil {
-					play(conn)
+			if addr := listenerAddr(s); addr != "" {
+				if conn, err := net.Dial("tcp", addr); err == nil {
+					close(connected)
+					defer conn.Close()
+					_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+					if play != nil {
+						play(conn)
+					}
+					<-stop
+					return
 				}
-				<-stop
-				return
 			}
 			select {
 			case <-stop:
 				return
-			case <-time.After(20 * time.Millisecond):
+			case <-time.After(5 * time.Millisecond):
 			}
 		}
 	}()
@@ -1689,14 +1683,44 @@ func startEngine(t *testing.T, addr string, play func(net.Conn)) {
 		close(stop)
 		<-done
 	})
+	return func() {
+		t.Helper()
+		select {
+		case <-connected:
+		// Accept can return before Dial does.
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("engine did not connect")
+		}
+	}
+}
+
+// The slow handshake tests delay the handshake past the caller's timeout. The
+// timeout is long, so that a loaded machine does not miss the connection.
+const (
+	engineWindow   = time.Second
+	handshakeDelay = engineWindow + 200*time.Millisecond
+)
+
+// assertHandshakeTimeout checks that a stuck engine was reported as such. Either
+// the caller's timer or the read deadline of the handshake can fire first.
+func assertHandshakeTimeout(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("want a handshake timeout, got nil")
+	}
+	msg := err.Error()
+	deadline := strings.Contains(msg, "handshake failed") && strings.Contains(msg, "i/o timeout")
+	if !deadline && !strings.Contains(msg, "did not finish within") {
+		t.Fatalf("error = %v; want a handshake timeout", err)
+	}
 }
 
 // slowEngine connects at once, waits delay (past the caller's accept timeout),
 // then completes the DBGp handshake, applying the given number of queued
 // breakpoints.
-func slowEngine(t *testing.T, addr string, delay time.Duration, breakpoints int) {
+func slowEngine(t *testing.T, s *session, delay time.Duration, breakpoints int) (requireConnected func()) {
 	t.Helper()
-	startEngine(t, addr, func(conn net.Conn) {
+	return startEngine(t, s, func(conn net.Conn) {
 		time.Sleep(delay)
 		// The caller may have dropped the connection already.
 		if _, err := conn.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///d/index.php"/>`))); err != nil {
@@ -1719,9 +1743,9 @@ func slowEngine(t *testing.T, addr string, delay time.Duration, breakpoints int)
 
 // stuckEngine connects and never sends <init>, holding the connection open
 // until the test ends.
-func stuckEngine(t *testing.T, addr string) {
+func stuckEngine(t *testing.T, s *session) (requireConnected func()) {
 	t.Helper()
-	startEngine(t, addr, nil)
+	return startEngine(t, s, nil)
 }
 
 // assertNoOrphan checks that a timeout error did not leave an active session,
@@ -1741,22 +1765,20 @@ func assertNoOrphan(t *testing.T, s *session, err error) {
 
 func TestListenWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newSession("/l", "/d")
-	s.dbgAddr = freeAddr(t)
+	s.dbgAddr = "127.0.0.1:0"
 	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
 	// The engine connects at once but finishes the handshake after the caller's
 	// accept timeout. The caller must keep waiting for the handshake instead of
 	// reporting "no engine connected" and leaving an orphan paused session.
-	slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
+	requireConnected := slowEngine(t, s, handshakeDelay, 1)
 
-	out, err := s.ListenWait(300 * time.Millisecond)
+	out, err := s.ListenWait(engineWindow)
+	requireConnected()
 	if err != nil {
-		// Option B: the caller gave up; it must not leave a session behind.
-		assertNoOrphan(t, s, err)
-		return
+		t.Fatalf("ListenWait = %v; want it to wait for the handshake", err)
 	}
-	// Option A: the handshake finished; the client knows about the session.
 	if !strings.Contains(out, "state=started") {
 		t.Fatalf("ListenWait = %q, want an adopted paused session", out)
 	}
@@ -1768,17 +1790,16 @@ func TestListenWaitStuckEngine(t *testing.T) {
 	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
 
 	s := newSession("/l", "/d")
-	s.dbgAddr = freeAddr(t)
-	stuckEngine(t, s.dbgAddr)
+	s.dbgAddr = "127.0.0.1:0"
+	requireConnected := stuckEngine(t, s)
 
 	start := time.Now()
-	_, err := s.ListenWait(300 * time.Millisecond)
+	_, err := s.ListenWait(engineWindow)
 	elapsed := time.Since(start)
 
-	if err == nil {
-		t.Fatal("ListenWait = nil error, want a handshake timeout")
-	}
-	if elapsed > 300*time.Millisecond+handshakeTimeout+2*time.Second {
+	requireConnected()
+	assertHandshakeTimeout(t, err)
+	if elapsed > engineWindow+handshakeTimeout+2*time.Second {
 		t.Fatalf("ListenWait took %s; a stuck engine must not block forever", elapsed)
 	}
 	assertNoOrphan(t, s, err)
@@ -1786,17 +1807,17 @@ func TestListenWaitStuckEngine(t *testing.T) {
 
 func TestRunCommandSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newSession("/l", "/d")
-	s.dbgAddr = freeAddr(t)
-	s.containerExec = "true"
+	s.dbgAddr = "127.0.0.1:0"
+	s.containerExec = "exec sleep 1.5 #" // an early exit would shorten the window
 	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
-	slowEngine(t, s.dbgAddr, 500*time.Millisecond, 1)
+	requireConnected := slowEngine(t, s, handshakeDelay, 1)
 
-	text, err := s.RunCommand("noop", 300*time.Millisecond)
+	text, err := s.RunCommand("noop", engineWindow)
+	requireConnected()
 	if err != nil {
-		assertNoOrphan(t, s, err)
-		return
+		t.Fatalf("RunCommand = %v; want it to wait for the handshake", err)
 	}
 	if !strings.Contains(text, "paused") || !strings.Contains(s.Status(), "state=started") {
 		t.Fatalf("RunCommand = %q, status %q; want an adopted paused session", text, s.Status())
@@ -1809,18 +1830,17 @@ func TestRunCommandStuckEngine(t *testing.T) {
 	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
 
 	s := newSession("/l", "/d")
-	s.dbgAddr = freeAddr(t)
-	s.containerExec = "true"
-	stuckEngine(t, s.dbgAddr)
+	s.dbgAddr = "127.0.0.1:0"
+	s.containerExec = "exec sleep 1.5 #" // an early exit would shorten the window
+	requireConnected := stuckEngine(t, s)
 
 	start := time.Now()
-	_, err := s.RunCommand("noop", 300*time.Millisecond)
+	_, err := s.RunCommand("noop", engineWindow)
 	elapsed := time.Since(start)
 
-	if err == nil {
-		t.Fatal("RunCommand = nil error, want a handshake timeout")
-	}
-	if elapsed > 300*time.Millisecond+handshakeTimeout+2*time.Second {
+	requireConnected()
+	assertHandshakeTimeout(t, err)
+	if elapsed > engineWindow+handshakeTimeout+2*time.Second {
 		t.Fatalf("RunCommand took %s; a stuck engine must not block forever", elapsed)
 	}
 	assertNoOrphan(t, s, err)
