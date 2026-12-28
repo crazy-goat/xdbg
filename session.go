@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -103,47 +102,115 @@ func (o *commandOutput) String() string {
 }
 
 // maxStdout is how much unread script output is kept for one connection.
-const maxStdout = maxPropertyOutput
+const maxStdout = 64 << 10
 
-// setCookieRE matches a Set-Cookie line of the script output. php-fpm sends the
-// response headers as output.
-var setCookieRE = regexp.MustCompile(`(?im)^(set-cookie:[ \t]*)(.*)$`)
+// maxCookieLine is how much of one Set-Cookie line is kept to find its
+// attributes. The rest of a longer line is hidden.
+const maxCookieLine = 4096
+
+const cookieHeader = "set-cookie:"
 
 // cookieAttributes are the attributes that stay visible in a masked line.
 var cookieAttributes = []string{"domain", "expires", "httponly", "max-age", "partitioned", "path", "priority", "samesite", "secure"}
 
-// maskCookies hides the cookie values in text. It keeps the cookie name and the
-// known attributes. text must be complete: a value can arrive in several packets.
-func maskCookies(text string) string {
-	return setCookieRE.ReplaceAllStringFunc(text, func(line string) string {
-		m := setCookieRE.FindStringSubmatch(line)
-		name, value, ok := strings.Cut(m[2], "=")
-		if !ok || strings.Contains(name, ";") {
-			return m[1] + "<hidden>"
-		}
-		out := m[1] + name + "=<hidden>"
-		// A quoted value can contain ";", so nothing after it is safe to show.
-		if strings.HasPrefix(strings.TrimSpace(value), `"`) {
-			return out
-		}
-		for _, attr := range strings.Split(value, ";")[1:] {
-			key, _, _ := strings.Cut(attr, "=")
-			if slices.Contains(cookieAttributes, strings.ToLower(strings.TrimSpace(key))) {
-				out += ";" + attr
+// The states of a cookieMask.
+const (
+	maskStart  = iota // at the start of a line, which can become a cookie line
+	maskPlain         // inside another line
+	maskCookie        // inside a cookie line, which is held until it ends
+	maskHidden        // inside a line that is dropped
+	maskFold          // after a cookie line: an indented line continues it
+)
+
+// cookieMask hides the cookie values in the output (php-fpm sends the response
+// headers as output). It reads the output as a stream, so a line can arrive in
+// any number of pieces. A cookie line starts with optional spaces or tabs and
+// "Set-Cookie:", and ends at LF. It protects against accidental exposure, not
+// against a hostile script.
+type cookieMask struct {
+	state   int
+	matched int    // bytes of cookieHeader seen, in maskStart
+	held    []byte // the cookie line after cookieHeader, in maskCookie
+}
+
+// filter returns what may be shown of p.
+func (m *cookieMask) filter(p []byte) []byte {
+	out := make([]byte, 0, len(p))
+	for _, c := range p {
+		if m.state == maskFold {
+			m.state, m.matched = maskStart, 0
+			if c == ' ' || c == '\t' {
+				m.state = maskHidden
 			}
 		}
+		switch m.state {
+		case maskHidden:
+			if c == '\n' {
+				m.state = maskFold
+			}
+		case maskCookie:
+			if c == '\n' {
+				out = append(append(out, m.release()...), c)
+				m.state = maskFold
+			} else if len(m.held) < maxCookieLine {
+				m.held = append(m.held, c)
+			}
+		default:
+			out = append(out, c)
+			switch {
+			case c == '\n' || c == '\r':
+				m.state, m.matched = maskStart, 0
+			case m.state == maskPlain || m.matched == 0 && (c == ' ' || c == '\t'):
+			case bytes.EqualFold([]byte{c}, []byte{cookieHeader[m.matched]}):
+				if m.matched++; m.matched == len(cookieHeader) {
+					m.state = maskCookie
+				}
+			default:
+				m.state = maskPlain
+			}
+		}
+	}
+	return out
+}
+
+// release returns the held cookie line with its value hidden. It keeps the
+// cookie name and the known attributes. Text after a CR is hidden.
+func (m *cookieMask) release() string {
+	if len(m.held) == 0 {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(m.held), "\r")
+	m.held = nil
+	space := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+	name, value, ok := strings.Cut(line[len(space):], "=")
+	if !ok || strings.Contains(name, ";") {
+		return space + "<hidden>"
+	}
+	out := space + name + "=<hidden>"
+	// A quoted value can contain ";", so nothing after it is safe to show.
+	if strings.HasPrefix(strings.TrimSpace(value), `"`) {
 		return out
-	})
+	}
+	for _, attr := range strings.Split(value, ";")[1:] {
+		key, _, _ := strings.Cut(attr, "=")
+		if slices.Contains(cookieAttributes, strings.ToLower(strings.TrimSpace(key))) {
+			out += ";" + attr
+		}
+	}
+	return out
 }
 
 // stdoutBuffer holds the script output of one engine connection that no result
-// has shown yet. It keeps the first maxStdout bytes. The reader goroutine writes
-// it, so mu is a leaf that is never held while waiting. collect, size and take
-// work on a nil buffer, which means that output is not captured.
+// has shown yet, with cookie values already masked. It keeps the first
+// maxStdout bytes. The reader goroutine writes it, so mu is a leaf that is never
+// held while waiting. collect, size and take work on a nil buffer, which means
+// that output is not captured.
 type stdoutBuffer struct {
 	mu      sync.Mutex
+	mask    cookieMask
 	data    []byte
-	dropped int
+	total   int // bytes of output received
+	dropped int // bytes over maxStdout
 }
 
 // collect stores the output of packet and reports true when root and the packet
@@ -168,6 +235,11 @@ func (b *stdoutBuffer) collect(root, packet string) bool {
 func (b *stdoutBuffer) write(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.total += len(p)
+	b.storeLocked(b.mask.filter(p))
+}
+
+func (b *stdoutBuffer) storeLocked(p []byte) {
 	n := 0
 	// After the first drop nothing is added, so the text has no gap.
 	if b.dropped == 0 {
@@ -183,36 +255,53 @@ func (b *stdoutBuffer) size() int {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.data) + b.dropped
+	return b.total
+}
+
+// incompleteRune returns where an unfinished UTF-8 sequence at the end of p
+// starts, or len(p).
+func incompleteRune(p []byte) int {
+	for i := len(p) - 1; i >= 0 && i >= len(p)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(p[i]) {
+			if !utf8.FullRune(p[i:]) {
+				return i
+			}
+			break
+		}
+	}
+	return len(p)
 }
 
 // take empties the buffer and returns it as a result block, or "" when there is
 // no output. The output is data of the debugged application: each of its lines
-// starts with "| ", so it cannot pass for a line of xdbg. Cookie values are
-// masked; the size in the header counts the real bytes.
+// starts with "| ", so it cannot pass for a line of xdbg. The size in the header
+// counts the real bytes.
 func (b *stdoutBuffer) take() string {
 	if b == nil {
 		return ""
 	}
 	b.mu.Lock()
-	data, dropped := b.data, b.dropped
+	// An unfinished cookie line is shown now; the rest of it is hidden.
+	if len(b.mask.held) > 0 {
+		b.storeLocked([]byte(b.mask.release()))
+		b.mask.state = maskHidden
+	}
+	data, total, dropped := b.data, b.total, b.dropped
 	b.data, b.dropped = nil, 0
+	// A character can be split over two writes: its start waits for the next
+	// take. At the cap, its start is dropped with the rest.
+	end := incompleteRune(data)
+	if dropped == 0 {
+		b.data = slices.Clone(data[end:])
+		total -= len(b.data)
+	} else {
+		dropped += len(data) - end
+	}
+	data = data[:end]
+	b.total = len(b.data)
 	b.mu.Unlock()
-	total := len(data) + dropped
 	if total == 0 {
 		return ""
-	}
-	if dropped > 0 {
-		// The cap can fall inside a rune: drop its first bytes too.
-		for i := len(data) - 1; i >= 0 && i >= len(data)-utf8.UTFMax; i-- {
-			if utf8.RuneStart(data[i]) {
-				if !utf8.FullRune(data[i:]) {
-					dropped += len(data) - i
-					data = data[:i]
-				}
-				break
-			}
-		}
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "--- stdout (%d bytes) ---\n", total)
@@ -220,9 +309,16 @@ func (b *stdoutBuffer) take() string {
 		fmt.Fprintf(&out, "[%d bytes of binary output]\n", total)
 	} else {
 		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		text = maskCookies(strings.ReplaceAll(text, "\r", "\n"))
-		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-			out.WriteString("| " + line + "\n")
+		text = strings.Map(func(r rune) rune {
+			if r == '\n' || r == '\t' {
+				return r
+			}
+			return printableRune(r)
+		}, strings.ReplaceAll(text, "\r", "\n"))
+		if text != "" {
+			for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+				out.WriteString("| " + line + "\n")
+			}
 		}
 		if dropped > 0 {
 			fmt.Fprintf(&out, "[... %d bytes dropped ...]\n", dropped)
@@ -695,13 +791,16 @@ func (s *session) rejectConn(c net.Conn) {
 // line: it drops control and other non-printing characters and cuts the rest at
 // maxBytes.
 func cleanClientText(text string, maxBytes int) string {
-	text = strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
-			return -1
-		}
-		return r
-	}, text)
-	return truncateBytes(text, maxBytes)
+	return truncateBytes(strings.Map(printableRune, text), maxBytes)
+}
+
+// printableRune is a strings.Map filter that drops control and other
+// non-printing characters.
+func printableRune(r rune) rune {
+	if !unicode.IsPrint(r) {
+		return -1
+	}
+	return r
 }
 
 // acquireListener tries to open the DBGp port. If our own listener is already

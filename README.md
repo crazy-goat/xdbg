@@ -284,7 +284,8 @@ location=/home/me/app/src/Foo.php:42
 
 The text comes from the debugged application, not from xdbg. Each of its lines
 starts with `| `, so it cannot pass for a line of xdbg. CR and CRLF become line
-breaks. The size in the header counts all the bytes.
+breaks. Other control and non-printing characters, except tab, are dropped. The
+size in the header counts all the bytes that the script printed.
 
 - Only the first 64 KiB of the unread output are kept. Then the block has the
   line `[... <N> bytes dropped ...]`. The cut does not split a UTF-8 character.
@@ -294,7 +295,8 @@ breaks. The size in the header counts all the bytes.
 - `xdbg_status` shows `stdout_buffered=N bytes` for unread output and keeps it.
   `xdbg_pause` and the other tools keep it too. The next session drops it.
 - `xdbg_run_command` adds no block when the script ran to the end: the command
-  output that it returns has the same text.
+  output that it returns has the same stdout text. stderr is only in the command
+  output.
 
 Limits:
 
@@ -304,17 +306,22 @@ Limits:
   them in the command output when the script runs to the end.
 - Under php-fpm, Xdebug also sends the **response headers** as output (checked
   with 3.3.2). So the block of a web request starts with them.
-- xdbg masks cookie values, and only those. In each line of the block that
-  starts with `Set-Cookie:` (any case) it shows the cookie name and the usual
-  attributes: `Set-Cookie: PHPSESSID=<hidden>; path=/`. A line of that form in
-  the response body or in CLI output is masked too.
+- xdbg masks cookie values **in the stdout block only**. A line that starts
+  with `Set-Cookie:` (any case, spaces or tabs before it are allowed) shows the
+  cookie name and the usual attributes: `Set-Cookie: PHPSESSID=<hidden>; path=/`.
+  Indented continuation lines of it are dropped. A line that the script prints
+  in this form is masked too, but `x Set-Cookie: …` is not. The mask protects
+  against accidental exposure, not against a hostile script.
 - **All other secrets that the script sends or prints are shown**, for example
-  an `Authorization` or `X-Auth-Token` response header, a token in a `Location`
-  URL, or a cookie value in the body. `--capture-stdout=false` turns the
-  capture off.
+  an `Authorization` or `X-Auth-Token` response header, or a token in a
+  `Location` URL. The command output that `xdbg_run_command` returns is shown as
+  printed, with no mask. `--capture-stdout=false` turns the capture off.
 - Output that the script writes before xdbg set up the session is not captured.
 - With `ob_start()` or the `output_buffering` setting, Xdebug gets the output
-  only when PHP flushes the buffer. So it can show in a later result.
+  only when PHP flushes its buffer. So it can show in a later result. To send it
+  at once, call `ob_flush()`; `flush()` alone does not empty the PHP buffer.
+- `xdbg_detach` and `xdbg_stop` add no block. Output that the script writes
+  after them is not captured.
 - If Xdebug refuses the `stdout` command, the session runs without capture and
   xdbg logs one line.
 

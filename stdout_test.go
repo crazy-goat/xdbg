@@ -231,8 +231,66 @@ func TestStdoutMasksCookies(t *testing.T) {
 	head := strings.Repeat("x", maxStdout-22) + "\n"
 	b.write([]byte(head + "Set-Cookie: s=secretsecretsecret; path=/\r\n"))
 	got := b.take()
-	if strings.Contains(got, "secr") || !strings.Contains(got, "\n| Set-Cookie: s=<hidden>\n[... ") {
+	if strings.Contains(got, "secr") || !strings.Contains(got, "\n| Set-Cookie: s=<hidden\n[... ") {
 		t.Errorf("cut value: %q", got[len(got)-120:])
+	}
+}
+
+// takes writes each group and takes the buffer after it.
+func takes(groups ...[]string) []string {
+	b := &stdoutBuffer{}
+	var out []string
+	for _, group := range groups {
+		for _, w := range group {
+			b.write([]byte(w))
+		}
+		// The lines of the block, without its header and end.
+		lines := strings.Split(b.take(), "\n")
+		if len(lines) > 1 {
+			out = append(out, strings.Join(lines[1:len(lines)-1], "\n"))
+		} else {
+			out = append(out, "")
+		}
+	}
+	return out
+}
+
+func TestStdoutCookieLines(t *testing.T) {
+	for name, tc := range map[string]struct {
+		groups [][]string
+		want   []string
+	}{
+		"folded with space":   {[][]string{{"Set-Cookie: s=abc\r\n SECRET\r\n SECRET2\r\nX: y\r\n"}}, []string{"| Set-Cookie: s=<hidden>\n| X: y"}},
+		"folded with tab":     {[][]string{{"Set-Cookie: s=abc\r\n", "\tSECRET\r\nX: y"}}, []string{"| Set-Cookie: s=<hidden>\n| X: y"}},
+		"bare CR":             {[][]string{{"Set-Cookie: a=sec\rSECRET\nX: y"}}, []string{"| Set-Cookie: a=<hidden>\n| X: y"}},
+		"CR in attributes":    {[][]string{{"Set-Cookie: a=1; path=/\rSECRET\n"}}, []string{"| Set-Cookie: a=<hidden>; path=/"}},
+		"after a bare CR":     {[][]string{{"x\rSet-Cookie: a=SECRET\n"}}, []string{"| x\n| Set-Cookie: a=<hidden>"}},
+		"indented with space": {[][]string{{"  Set-Cookie: a=SECRET\n"}}, []string{"|   Set-Cookie: a=<hidden>"}},
+		"indented with tab":   {[][]string{{"\tset-cookie: b=SECRET\n"}}, []string{"| \tset-cookie: b=<hidden>"}},
+		"two takes": {
+			[][]string{{"Set-Cookie: s=sec"}, {"retvalue"}, {"SECRET\r\n SECRET\r\nX: y\r\n"}},
+			[]string{"| Set-Cookie: s=<hidden>", "", "| X: y"},
+		},
+		"split name": {
+			[][]string{{"a\n Set-Coo"}, {"kie: s=SECRET\n"}},
+			[]string{"| a\n|  Set-Coo", "| kie: s=<hidden>"},
+		},
+		"not a cookie": {[][]string{{"Set-Coo"}, {"l\n"}}, []string{"| Set-Coo", "| l"}},
+		"take before the value": {
+			[][]string{{"Set-Cookie:"}, {" s=SECRET\n"}},
+			[]string{"| Set-Cookie:", "|  s=<hidden>"},
+		},
+		"controls": {
+			[][]string{{"\x1b[2Ja\x07b\u2028c\u202ed\te\x1b]0;t\x07\n"}},
+			[]string{"| [2Jabcd\te]0;t"},
+		},
+		"rune split over takes":  {[][]string{{"a\xc3"}, {"\xa9"}}, []string{"| a", "| é"}},
+		"rune split over writes": {[][]string{{"\xc3", "\xa9"}}, []string{"| é"}},
+		"only half a rune":       {[][]string{{"\xc3"}, {"\xa9"}}, []string{"", "| é"}},
+	} {
+		if got := takes(tc.groups...); !slices.Equal(got, tc.want) {
+			t.Errorf("%s = %q; want %q", name, got, tc.want)
+		}
 	}
 }
 
@@ -284,9 +342,19 @@ func TestAdoptSendsStdoutCopy(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.captureStdout = true
 	cmds := adoptFake(t, s, nil, "all")
-	i := slices.Index(cmds, "stdout -c 1")
-	if i < 0 || i > slices.Index(cmds, "run") {
-		t.Fatalf("commands = %q; want stdout -c 1 before run", cmds)
+	want := []string{
+		"feature_set -n max_depth -v 3",
+		"feature_set -n max_children -v 100",
+		"feature_set -n max_data -v 4096",
+		"feature_set -n breakpoint_details -v 1",
+		"feature_set -n breakpoint_include_return_value -v 1",
+		"feature_get -n supports_async",
+		"stdout -c 1",
+		"run",
+		"stop",
+	}
+	if !slices.Equal(cmds, want) {
+		t.Fatalf("commands = %q; want %q", cmds, want)
 	}
 	if got := s.Status(); !strings.Contains(got, "stdout_buffered=3 bytes") {
 		t.Fatalf("status = %q; want the output of the run without breakpoints", got)
@@ -303,6 +371,7 @@ func TestAdoptSendsStdoutCopy(t *testing.T) {
 func TestOldConnectionOutputStaysOld(t *testing.T) {
 	s, eng := newCaptureSession(t)
 	old := s.stdout
+	old.write([]byte("Set-Cookie: s=x"))
 	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
 	s.captureStdout = true
 	adoptFake(t, s, nil)
@@ -310,6 +379,10 @@ func TestOldConnectionOutputStaysOld(t *testing.T) {
 	old.write([]byte("old"))
 	if got := s.Status(); strings.Contains(got, "stdout") {
 		t.Fatalf("status = %q; want no output of the old connection", got)
+	}
+	s.stdout.write([]byte("new"))
+	if got := s.stdout.take(); !strings.Contains(got, "| new\n") {
+		t.Fatalf("block = %q; want the line state of a new connection", got)
 	}
 	_ = eng.conn.Close()
 }
