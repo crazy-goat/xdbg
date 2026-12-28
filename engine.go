@@ -29,7 +29,9 @@ import (
 // session.rejMu is a leaf below session.mu. Never take session.mu while
 // engineConn.mu, wmu or rmu is held. The gate itself (seqMu, taken with
 // LockPaused and RLockPaused) is held across commands: take it while no other
-// lock is held; its holder can take any of the locks above.
+// lock is held; its holder can take any of the locks above. A gate holder takes
+// session.mu, for example in finishRead -> applyResp and in step. So no code
+// may wait on a gate while it holds session.mu: that would deadlock.
 //
 // session.mu guards which engineConn is current and the data shared by all of
 // them. engineConn.mu guards the state of one connection, so that a blocked
@@ -372,6 +374,8 @@ func (c *engineConn) negotiateAsyncBreakLocked() {
 	}
 }
 
+// --- wire protocol ----------------------------------------------------------
+
 // readPacket reads one length-prefixed, NUL-terminated DBGp packet: LEN\0XML\0
 func (c *engineConn) readPacket() (string, error) { return readPacketFrom(c.r) }
 
@@ -597,6 +601,8 @@ func (c *engineConn) removeWaiter(tx int, w *waiter) {
 	}
 	c.rmu.Unlock()
 }
+
+// --- reader goroutine -------------------------------------------------------
 
 // startReader launches the goroutine that owns reading for this connection. It
 // is called at the end of a successful adopt, after the synchronous handshake is

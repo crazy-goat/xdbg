@@ -688,3 +688,100 @@ func TestBreakpointRemoveListChangedDuringCommand(t *testing.T) {
 		})
 	}
 }
+
+// A connection that does not answer supports_async starts optimistic, also when
+// the engine before it answered 0.
+func TestAdoptStartsWithAsyncBreakPerConnection(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
+	adoptFake(t, s, map[string]string{
+		"feature_get": `<response command="feature_get"><property name="supports_async" type="int" encoding="none">0</property></response>`,
+	})
+	if _, err := s.step("break", false); err == nil || !strings.Contains(err.Error(), "supports_async=0") {
+		t.Fatalf("pause = %v; want a supports_async=0 error", err)
+	}
+
+	eng, conn := newPipe(t)
+	pauses := make(chan string, 1)
+	go func() {
+		eng.send(xmlProlog + `<init fileuri="file:///d/new.php"/>`)
+		for {
+			command, tx, err := eng.readCmdErr()
+			if err != nil {
+				return
+			}
+			name, _, _ := strings.Cut(command, " ")
+			reply := `<response command="` + name + `" id="1"/>`
+			switch name {
+			case "feature_get":
+				reply = `<response command="feature_get"><error code="3"><message>invalid</message></error></response>`
+			case "break":
+				pauses <- command
+			}
+			eng.send(xmlProlog + withTx(reply, tx))
+		}
+	}()
+	s.adopt(conn)
+
+	if _, err := s.step("break", false); err != nil {
+		t.Fatalf("pause = %v; want it sent to the new engine", err)
+	}
+	<-pauses
+}
+
+// A reply that was read from the old connection, but is applied after the
+// replacement, leaves the new connection alone.
+func TestLateReplyDoesNotChangeReplacedSession(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
+	old := s.cur
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := s.cmd("status", "")
+		result <- err
+	}()
+	_, tx := eng.readCmd()
+
+	s.mu.Lock() // park the waiter after the delivery, before it applies the reply
+	eng.send(xmlProlog + withTx(`<response command="status" status="break">`+
+		`<xdebug:message filename="file:///d/old.php" lineno="9"/></response>`, tx))
+	waitBlocked(t, "sync.Mutex.Lock", "applyResp")
+	commands := replaceSessionLocked(t, s)
+	replacement, wantTx := s.cur, s.cur.tx
+	s.mu.Unlock()
+
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status(); !strings.Contains(got, "state=started\nlocation=-\n") || s.cur != replacement || s.cur.tx != wantTx {
+		t.Errorf("Status = %q, tx = %d; want the new session unchanged, tx = %d", got, s.cur.tx, wantTx)
+	}
+	if got := old.location(); got != "/l/old.php:9" {
+		t.Errorf("old location = %q; want the late reply applied to its own connection", got)
+	}
+	assertNoCommands(t, commands)
+}
+
+// The session is replaced between two commands of one property_get: the rest of
+// the sequence stays on the old connection and does not reach the new engine.
+func TestPropertyGetStaysOnItsConnection(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.PropertyGet("$x", 0, 0, defaultMaxDepth+1, 100, 0)
+		result <- err
+	}()
+	_, tx := eng.readCmd() // feature_set max_depth
+
+	s.mu.Lock() // park the sequence between feature_set and property_get
+	eng.send(xmlProlog + withTx(`<response command="feature_set" success="1"/>`, tx))
+	waitBlocked(t, "sync.Mutex.Lock", "applyResp")
+	commands := replaceSessionLocked(t, s)
+	s.mu.Unlock()
+
+	if err := <-result; err == nil || err.Error() != "no active session" {
+		t.Fatalf("PropertyGet = %v; want no active session", err)
+	}
+	assertNoCommands(t, commands)
+}
