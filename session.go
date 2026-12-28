@@ -2346,7 +2346,7 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // run/step — the command output is not available until the script finishes.
 //
 // When no session is established (no engine connected, or the handshake failed)
-// the local command is killed and the error carries its output so far.
+// the local command process is killed and the error carries its output so far.
 // Otherwise the command stays alive until it finishes by itself. A kill of the
 // local docker client does not stop the process inside the container.
 //
@@ -2419,7 +2419,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		case errors.As(err, &exited):
 			return "", err
 		case killed.Load():
-			return "", fmt.Errorf("%w\nthe command was cancelled: xdbg killed the local --container-exec process, but what it started, in particular the process inside the container, can still be running\noutput so far: %s", err, out)
+			return "", fmt.Errorf("%w\nthe command was cancelled: xdbg killed the local command process, but its child processes and the process inside the container can still be running\noutput so far: %s", err, out)
 		default:
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
 		}

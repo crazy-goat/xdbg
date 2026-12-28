@@ -16,7 +16,7 @@ import (
 )
 
 // sleeper is a --container-exec value that prints its output and pid, creates
-// marker and becomes a long sleep, as sh becomes the docker client. The
+// marker and becomes a long sleep, as sh replaces itself with a program. The
 // trailing # hides the command that RunCommand appends.
 func sleeper(marker string) string {
 	return "echo partial; echo pid=$$; : >'" + marker + "'; exec sleep 20 #"
@@ -103,7 +103,9 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 				return
 			}
 			// The command must have printed before the handshake fails.
-			waitForFile(printed)
+			if !waitForFile(printed) {
+				t.Error("the command did not print")
+			}
 			c.Close()
 		}},
 	} {
@@ -127,7 +129,7 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 			if err == nil {
 				t.Fatal("RunCommand = nil error, want a failure")
 			}
-			for _, want := range []string{tc.want, "partial", "the process inside the container, can still be running"} {
+			for _, want := range []string{tc.want, "partial", "the process inside the container can still be running"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error = %q; want %q in it", err, want)
 				}

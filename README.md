@@ -478,12 +478,11 @@ If no engine connects within the timeout, or the DBGp handshake fails, the tool
 cancels the command and returns the error with the output so far. A command
 with an established session, such as one paused at a breakpoint, stays alive.
 
-**Limit of the cancel:** xdbg kills only the local process that it started: `sh`,
-or the program that `sh` replaced itself with, such as the docker client. If `sh`
-stays (a wrapper script, or a command with `&&` or `;`), its child processes can
-survive. `docker exec` and `docker compose exec` do not stop the process
-inside the container when their client is killed. That process can still run and
-change data. Check it before you run the command again, for example with
+**Limit of the cancel:** xdbg kills only its direct child process: `sh`, or the
+program that replaced `sh`. The child processes of that process can survive. The
+Docker client ends its compose plugin, but `docker exec` and `docker compose
+exec` do not stop the process inside the container. That process keeps running
+and can change data. Check it before you run the command again, for example with
 `docker compose top php`.
 
 The output is limited to its last 64 KiB. xdbg stops reading it 1 second after
