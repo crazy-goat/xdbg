@@ -191,11 +191,36 @@ func TestMalformedPacketDuringRunIsUnknown(t *testing.T) {
 	}
 }
 
+// The damaged packet is the reply itself: no other reply comes, so only stop or
+// detach end the unknown state.
+func TestDamagedRunReplyStaysUnknown(t *testing.T) {
+	s, eng, tx, run := startRun(t)
+	eng.send(`<response command="run" transaction_id="` + tx + `" status="break"`)
+	if got := await(t, run); !strings.Contains(got, "use stop or detach") {
+		t.Errorf("run = %q; want the way out", got)
+	}
+	eng.flood(1)
+	eng.flood(1) // the reader has handled the packet before this one
+	if got := s.Status(); !strings.HasPrefix(got, "state=unknown\n") {
+		t.Errorf("status = %q; want unknown", got)
+	}
+	if got := await(t, callAsync(func() (string, error) { return s.Eval("1") })); got != "error: "+errStateUnknown.Error() {
+		t.Errorf("eval = %q; want it refused", got)
+	}
+	eng.drain()
+	if _, err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status(); !strings.HasPrefix(got, "state=no session\n") {
+		t.Errorf("status = %q; want no session after stop", got)
+	}
+}
+
 // R3: a new engine is adopted while the old one has not answered run.
 func TestSessionReplacedWhileRunning(t *testing.T) {
 	s, _, _, run := startRun(t)
 	commands := replaceSession(t, s)
-	if got := await(t, run); got != "error: connection closed" && !strings.Contains(got, "closed") {
+	if got := await(t, run); !strings.Contains(got, "closed") {
 		t.Errorf("run = %q; want the closed connection", got)
 	}
 	if got := s.Status(); !strings.HasPrefix(got, "state=started\n") {

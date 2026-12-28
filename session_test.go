@@ -2261,6 +2261,17 @@ func TestDetachClearsLocation(t *testing.T) {
 	}
 }
 
+// assertDropped reads under mu: the reader may still drop the session when the
+// command has already returned.
+func assertDropped(t *testing.T, s *session) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != "no session" || s.conn != nil || s.location() != "-" {
+		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
+	}
+}
+
 func TestRawLockedWriteErrorClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.file, s.line = "/l/t.php", 5
@@ -2270,9 +2281,7 @@ func TestRawLockedWriteErrorClearsLocation(t *testing.T) {
 	if err == nil {
 		t.Fatal("command write error = nil, want a closed-connection error")
 	}
-	if s.state != "no session" || s.conn != nil || s.location() != "-" {
-		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
-	}
+	assertDropped(t, s)
 }
 
 func TestRawLockedReadErrorClearsLocation(t *testing.T) {
@@ -2287,9 +2296,7 @@ func TestRawLockedReadErrorClearsLocation(t *testing.T) {
 	if err == nil {
 		t.Fatal("command read error = nil, want an EOF")
 	}
-	if s.state != "no session" || s.conn != nil || s.location() != "-" {
-		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
-	}
+	assertDropped(t, s)
 }
 
 func TestFailHandshakeClearsLocation(t *testing.T) {
@@ -4010,7 +4017,7 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 	}
 
 	for _, cmd := range []string{"run", "step_into", "step_over", "step_out"} {
-		want := cmd + ": state=unknown, the script may still be running; use status to check, or stop or detach to end the session"
+		want := cmd + ": state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session"
 		if _, err := s.step(cmd, false); err == nil || err.Error() != want {
 			t.Fatalf("%s = %v; want %q", cmd, err, want)
 		}

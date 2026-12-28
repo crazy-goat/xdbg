@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - While the state is `running` or `unknown`, `stack`, `context`, `eval`, `property_get`, `property_set`, `run`, `step_*`, `run_to_line`, and `breakpoint_remove` or `breakpoint_clear` of a breakpoint that the engine has, return an error at once. Before, they waited until the script stopped. A refused `breakpoint_clear` removes nothing (#112)
 - `set_breakpoint`, `set_exception_breakpoint` and `set_function_breakpoint` now say in the reply when a running script means that the current session does not get the queued breakpoint (#112)
-- A malformed DBGp packet during `run` or `step_*` now leaves the state `unknown` until the reply arrives, instead of the previous state (#112)
+- A malformed DBGp packet during `run` or `step_*` now leaves the state `unknown` until the reply arrives, instead of the previous state. If the damaged packet was the reply itself, only `stop` or `detach` end this state (#112)
 - `breakpoint_list` in `running` or `unknown` lists only the queued and rejected entries, with a note (#112)
 - The `pause` description and docs no longer promise to interrupt a running script: Xdebug 3.3.2 does not support this (#112)
 - `request` and `request_from_files` now reject header names that differ only in case, such as `X-A` and `x-a`, and send no request (#83)

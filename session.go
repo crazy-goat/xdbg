@@ -225,7 +225,7 @@ func isContinuation(name string) bool {
 // (state=unknown).
 var (
 	errScriptRunning = errors.New("the script is running; wait for the pending call, or use stop or detach")
-	errStateUnknown  = errors.New("state=unknown, the script may still be running; use status to check, or stop or detach to end the session")
+	errStateUnknown  = errors.New("state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session")
 )
 
 func isRefusal(err error) bool {
@@ -1134,7 +1134,11 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 func (s *session) finishRead(name, wantTx string, res readResult) (*xResp, string, error) {
 	if res.err != nil {
 		if res.xml != "" {
-			return nil, res.xml, fmt.Errorf("parse %s response: %w", name, res.err)
+			hint := ""
+			if isContinuation(name) {
+				hint = "; the state is now unknown: if status stays unknown, use stop or detach to end the session"
+			}
+			return nil, res.xml, fmt.Errorf("parse %s response: %w%s", name, res.err, hint)
 		}
 		return nil, "", res.err
 	}
@@ -1756,6 +1760,12 @@ func (s *session) removePendingLocked(qid string) {
 // BreakpointClearAll removes every breakpoint: queued (not yet applied) and
 // applied (active in the engine). Safe to call with or without an active session.
 func (s *session) BreakpointClearAll() (string, error) {
+	// The gate comes first: a session that is replaced during this wait has the
+	// entries applied again, and the snapshot below must see that.
+	refused := s.seqMu.RLockPaused()
+	if refused == nil {
+		defer s.seqMu.RUnlock()
+	}
 	s.mu.Lock()
 	for _, p := range s.pending {
 		if p.id != "" {
@@ -1765,24 +1775,17 @@ func (s *session) BreakpointClearAll() (string, error) {
 			}
 		}
 	}
-	pending := slices.Clone(s.pending)
 	conn := s.conn
-	if conn != nil && slices.ContainsFunc(pending, func(p bp) bool { return p.id != "" }) {
-		// The entries stay listed until the engine can be told to drop them. A
-		// running script keeps them, so a refused clear changes nothing.
+	// A running script keeps the applied breakpoints, so a refused clear changes
+	// nothing. Queued entries need no engine command.
+	if refused != nil && conn != nil && slices.ContainsFunc(s.pending, func(p bp) bool { return p.id != "" }) {
 		s.mu.Unlock()
-		if err := s.seqMu.RLockPaused(); err != nil {
-			return "", err
-		}
-		defer s.seqMu.RUnlock()
-		s.mu.Lock()
+		return "", refused
 	}
-	for _, p := range pending {
-		s.removePendingLocked(p.qid)
-	}
-	if len(s.pending) == 0 {
-		s.pending = nil
-	}
+	// Empty the list in the same critical section, so adopt cannot apply an
+	// entry that is about to go.
+	pending := s.pending
+	s.pending = nil
 	s.mu.Unlock()
 	// If a session is active, tell the engine to drop each applied breakpoint.
 	// The ids belong to conn: a replacement engine must not receive them.

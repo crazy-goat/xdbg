@@ -273,14 +273,17 @@ state.
 | `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
 | `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
 | `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
-| `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may still be running. | As `running`. | The late reply arrives, or `stop`, `detach`. |
+| `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may be running or paused. | As `running`. | The late reply arrives, or `stop`, `detach`. If the damaged packet was the reply, no late reply comes: only `stop` or `detach`. |
 
 In `running` and `unknown`, the other commands that need the engine (`stack`,
 `context`, `eval`, `property_get`, `property_set`, `run`,
 `step_*`, `run_to_line`, and a removal of a breakpoint that the engine has)
 return an error at once and send nothing. The error is
 `the script is running; wait for the pending call, or use stop or detach`, or in
-`unknown`, `state=unknown, the script may still be running; use status to check, or stop or detach to end the session`.
+`unknown`, `state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session`.
+If the damaged packet was the reply of the pending call, the state stays
+`unknown` while the engine is connected, even if the script is paused. Only
+`stop` or `detach` end this state.
 `run`, `step_*` and `run_to_line` put their tool name before it. A refused
 `breakpoint_clear` removes nothing. `breakpoint_list` shows the queued and
 rejected entries, and a note that the engine entries are not listed. After

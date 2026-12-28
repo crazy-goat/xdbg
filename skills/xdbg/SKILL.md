@@ -328,7 +328,7 @@ apart). Only expressions are allowed.
 | Watch shows `null` after `step_into` | Watches run in frame 0 only; a caller variable is not in the callee frame | Expected: frame 0 only. Watch callee variables, or step out to see caller variables. |
 | `context` fails after a `Fatal error` break | The script is in shutdown; Xdebug crashes on `context_get` here, so xdbg guards it and returns an error | Use `eval` instead; stack and context are not available in shutdown. |
 | Error `the script is running; wait for the pending call, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
-| Error `state=unknown, the script may still be running` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Wait and check `status`. `stop` and `detach` end the session. |
+| Error `state=unknown, the script may be running or paused` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Check `status`. If the damaged packet was the reply, the state stays `unknown` while the engine is connected, even if the script is paused. Then only `stop` or `detach` end it. |
 | Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
 
