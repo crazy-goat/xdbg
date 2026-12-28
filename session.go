@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -53,6 +54,49 @@ var handshakeGrace = 2 * time.Second
 // honours an engine that connects just before that end without waiting for the
 // full timeout.
 const commandExitGrace = 500 * time.Millisecond
+
+// commandWaitDelay is how long RunCommand waits for the output pipe after the
+// command exits or is killed, so a child that keeps the pipe open cannot block
+// the reply. It is a variable so tests can shorten it.
+var commandWaitDelay = time.Second
+
+// maxCommandOutput is the maximum size in bytes of the run_command output.
+const maxCommandOutput = maxPropertyOutput
+
+// commandOutput collects the output of a command and keeps only its last
+// maxCommandOutput bytes. It is safe to read while the command still writes.
+type commandOutput struct {
+	mu      sync.Mutex
+	buf     []byte
+	dropped bool
+}
+
+func (o *commandOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.buf = append(o.buf, p...)
+	if n := len(o.buf) - maxCommandOutput; n > 0 {
+		o.buf = append(o.buf[:0], o.buf[n:]...)
+		o.dropped = true
+	}
+	return len(p), nil
+}
+
+func (o *commandOutput) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := strings.TrimSpace(string(o.buf))
+	if o.dropped {
+		return "(truncated: earlier output dropped) " + strings.ToValidUTF8(out, "")
+	}
+	return out
+}
+
+// commandExitError marks an error that already reports how the command ended,
+// with its output.
+type commandExitError struct{ error }
+
+func (e commandExitError) Unwrap() error { return e.error }
 
 // requestResult is how the triggering HTTP request ended: err is the client or
 // body read error, or nil after the whole response with status was read.
@@ -2301,9 +2345,9 @@ func (s *session) adoptedSession() (connected bool, err error) {
 // returns when no Xdebug connection arrived.
 func commandOutcomeError(res commandResult) error {
 	if res.err != nil {
-		return fmt.Errorf("command exited before Xdebug connected: %s: %w", res.out, res.err)
+		return commandExitError{fmt.Errorf("command exited before Xdebug connected: %s: %w", res.out, res.err)}
 	}
-	return fmt.Errorf("command finished without an Xdebug connection — is Xdebug enabled in the container? output: %s", res.out)
+	return commandExitError{fmt.Errorf("command finished without an Xdebug connection — is Xdebug enabled in the container? output: %s", res.out)}
 }
 
 // awaitHandshake waits for adopt to finish after Xdebug connected. adopt bounds
@@ -2372,6 +2416,16 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // script runs to completion and the command output is returned. When
 // breakpoints are set, the session pauses and the caller drives it with
 // run/step — the command output is not available until the script finishes.
+//
+// When no session is established (no engine connected, or the handshake failed)
+// the local command process is killed and the error carries its output so far.
+// Otherwise the command stays alive until it finishes by itself. A kill of the
+// local docker client stops neither every child process nor the process inside
+// the container.
+//
+// The command stays in the process group of xdbg, so that a group signal such
+// as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
+// the program that sh replaced itself with.
 func (s *session) RunCommand(command string, timeout time.Duration) (string, error) {
 	if command == "" {
 		return "", fmt.Errorf("command required")
@@ -2392,31 +2446,66 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		return "", err
 	}
 
-	resultCh := make(chan commandResult, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	c := exec.CommandContext(ctx, "sh", "-c", s.containerExec+" "+command)
+	c.Dir = s.projectDir
+	out := &commandOutput{}
+	c.Stdout, c.Stderr = out, out
+	c.WaitDelay = commandWaitDelay
+	var killed atomic.Bool
+	c.Cancel = func() error {
+		err := c.Process.Kill()
+		if err == nil {
+			killed.Store(true)
+		}
+		return err
+	}
 
+	resultCh := make(chan commandResult, 1)
+	done := make(chan struct{})
+	var result commandResult // read it only after done is closed
 	go func() {
-		fullCmd := s.containerExec + " " + command
-		c := exec.Command("sh", "-c", fullCmd)
-		c.Dir = s.projectDir
-		out, err := c.CombinedOutput()
-		resultCh <- commandResult{strings.TrimSpace(string(out)), err}
-		if err != nil {
+		defer close(done)
+		defer cancel()
+		err := c.Run()
+		// The command succeeded; only a child still holds the output pipe.
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+		result = commandResult{out.String(), err}
+		resultCh <- result
+		switch {
+		case killed.Load():
+			// We gave up: that is not news.
+		case err != nil:
 			log.Printf("command error: %v", err)
-		} else {
+		default:
 			log.Printf("command completed: %s", command)
 		}
 	}()
 
 	if err := s.waitForCommand(attempt, ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
-		return "", err
+		cancel()
+		<-done
+		var exited commandExitError
+		switch {
+		case errors.As(err, &exited):
+			return "", err
+		case killed.Load():
+			return "", fmt.Errorf("%w\nthe command was cancelled: xdbg killed the local command process, but its child processes and the process inside the container can still be running\noutput so far: %s", err, out)
+		default:
+			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
+		}
 	}
 	s.mu.Lock()
 	state := s.state
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {
-		// Script ran to completion — collect command output.
+		// Script ran to completion — collect command output. waitForCommand
+		// may have received from resultCh already, so wait for done.
 		select {
-		case r := <-resultCh:
+		case <-done:
+			r := result
 			if r.err != nil {
 				return r.out, fmt.Errorf("%s: %w", r.out, r.err)
 			}
@@ -2425,7 +2514,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 			}
 			return "command completed", nil
 		case <-time.After(5 * time.Second):
-			return "script ran to completion (command output not captured in time)", nil
+			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", out), nil
 		}
 	}
 	return "command fired; session paused at script start — call run/step to drive", nil

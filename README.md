@@ -493,6 +493,20 @@ finishes. If the command exits before Xdebug connects (a bad service, a typo, or
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 
+If no engine connects within the timeout, or the DBGp handshake fails, the tool
+cancels the command and returns the error with the output so far. A command
+with an established session, such as one paused at a breakpoint, stays alive.
+
+**Limit of the cancel:** xdbg kills only its direct child process: `sh`, or the
+program that replaced `sh`. The child processes of that process can survive. The
+Docker client ends its compose plugin, but `docker exec` and `docker compose
+exec` do not stop the process inside the container. That process keeps running
+and can change data. Check it before you run the command again, for example with
+`docker compose top php`.
+
+The output is limited to its last 64 KiB. xdbg stops reading it 1 second after
+the command exits or is killed, even if a child process keeps the pipe open.
+
 ### `xdbg_run(bool? locals)`
 Resumes execution after a break — the engine runs until the next breakpoint
 or until the script finishes. Returns the new state (`break`/`stopping`) and
