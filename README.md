@@ -35,7 +35,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
 | **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"`, then `xdbg_run` stops at the breakpoint |
 | **Host ↔ container paths** | Breakpoints need container paths; stacks show container paths | Set breakpoints with host paths; stacks come back as host paths |
 | **Port conflicts** | Two debuggers fight over 9003 | A brief listen detects a holder on the same or an overlapping address and lsof names it; xdbg waits up to 10 s for its turn, then tells you who's blocking |
-| **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`); releases when the first connection is set up — PhpStorm, browser Xdebug, and other tools work freely between calls |
+| **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`, `xdbg_run`, `xdbg_step_*`); releases when the call returns — PhpStorm, browser Xdebug, and other tools work freely between calls |
 
 ## How it works (30-second version)
 
@@ -47,16 +47,18 @@ plus CLI/Symfony command debugging and host↔container path translation.
 3. The MCP server is one long-lived process, so the session survives across
    tool calls. Your agent sets a breakpoint, fires the request, inspects
    variables, steps — all in one conversation.
-4. The DBGp port is **ephemeral** — bound only during a tool call. xdbg
-   releases it when the setup of the first connection ends (with no
-   breakpoints, when the script ends), or when no connection arrives before the
-   timeout, so the port is free again while the session is still being driven. Between calls,
-   port 9003 is free for PhpStorm, browser Xdebug, or any other debugger.
+4. The DBGp port is **ephemeral** — bound only during a tool call that waits
+   for Xdebug. xdbg releases it when that call returns, so the port is free
+   again while you inspect a paused script. Between calls, port 9003 is free for
+   PhpStorm, browser Xdebug, or any other debugger. With `--max-sessions 1`,
+   the port closes when the setup of the first connection ends (with no
+   breakpoints, when the script ends).
 
-xdbg debugs one connection at a time. Extra connections that arrive while the
-port is open are accepted, logged and closed, and their script runs on without a
-debugger; [`xdbg_status`](#xdbg_status) counts them. Connections that arrive
-while the port is closed are refused by the OS: xdbg cannot see or count them.
+xdbg debugs up to `--max-sessions` connections at once (default 3), see
+[Multiple sessions](#multiple-sessions). Connections over the limit are
+accepted, logged and closed, and their script runs on without a debugger;
+[`xdbg_status`](#xdbg_status) counts them. Connections that arrive while the
+port is closed are refused by the OS: xdbg cannot see or count them.
 
 DBGp packets have a maximum payload length of 64 MiB and must end with NUL.
 If a packet has an invalid length or terminator, xdbg closes the engine
@@ -207,6 +209,7 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 | `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
 | `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
 | `--capture-stdout` | `true` | Return the [script output](#script-output) in tool results. `--capture-stdout=false` turns it off |
+| `--max-sessions` | `3` | How many Xdebug connections xdbg debugs at once, at least 1. See [Multiple sessions](#multiple-sessions) |
 
 `--listen-addr 127.0.0.1` keeps the debug port off the network. It works with Colima on macOS, where
 the container reaches the host's loopback (Docker Desktop was not tested). It does **not** work with
@@ -255,6 +258,82 @@ xdbg runs each of these commands after the `--container-exec` prefix, in the
 runs `docker compose exec -T php xdebug-on`. Pass only the part that runs inside
 the container. The demo image in `example/docker/php/` has `xdebug-on`,
 `xdebug-off` and `xdebug-status` scripts that you can copy into your own image.
+
+## Multiple sessions
+
+Each PHP process is its own Xdebug connection. xdbg holds up to `--max-sessions`
+of them (default 3) and numbers them 1, 2, 3, … . This covers a script that calls
+another endpoint of the same app, a queued job, and parallel requests.
+
+**A process can join only while a tool call waits:** `xdbg_request`,
+`xdbg_request_from_files`, `xdbg_listen`, `xdbg_run_command`, `xdbg_run`,
+`xdbg_step_*` and `xdbg_run_to_line`. A process that starts at another time gets
+no debugger. When another program holds the port at the start of a run or step,
+the call still works, but no process can join; only the log says so.
+
+- The first session pauses at the script start when breakpoints are set, as
+  before. A process that joins while another session is running or paused gets
+  the breakpoints and runs at once. It stops only at a breakpoint. A session
+  whose script has finished (`stopping`) does not count: when all others have
+  finished, the newcomer pauses at the script start and becomes active. Without
+  breakpoints, every script runs to its end.
+- One session is **active**. All session tools act on it. The first session is
+  active. A session that stops at a breakpoint becomes active when the active one
+  is not paused. When the active session ends, the one with the lowest number
+  becomes active. You cannot select a session yet.
+- `xdbg_run`, `xdbg_step_*` and `xdbg_run_to_line` return early when another
+  session stops at a breakpoint, because the script can wait for that session:
+
+  ```
+  session 1 still running; session 2 paused at /home/me/app/src/Api/B.php:12
+  session 2 is now the active session: call run/step to drive it; status lists all sessions
+  ```
+
+  Drive session 2 to its end, then call `xdbg_stop`: a finished script keeps its
+  request open until you do. Session 1 is active again. When it has stopped in
+  the meantime, `xdbg_status` shows the result once, as `last_run: …`. Its script
+  output comes with its next result.
+- `xdbg_request`, `xdbg_listen` and `xdbg_run_command` follow their first
+  connection. They also return when a session stops at a breakpoint after that
+  connection. Only one of these calls waits for its first connection at a time;
+  another one waits up to 10 s for its turn. When `--max-sessions` sessions are
+  live, they return an error.
+- With more than one session, `xdbg_status` adds `sessions=N` and one line per
+  session (`*` marks the active one):
+
+  ```
+  sessions=2
+    1 state=running location=- fileuri=/home/me/app/public/index.php appid=123
+  * 2 state=break location=/home/me/app/src/Api/B.php:12 fileuri=/home/me/app/public/index.php appid=124
+  ```
+
+- Breakpoints apply to all sessions. With more than one session, xdbg shows and
+  accepts only the handle (`q1`) as the breakpoint id, because two engines can use
+  the same engine id. A session whose script runs does not get a change; the reply
+  says so.
+- `xdbg_stop` and `xdbg_detach` end the active session only.
+
+Cost and limits:
+
+- The port now also opens during `xdbg_run` and the steps, and the default
+  `--listen-addr` `0.0.0.0` accepts connections from the network. Where the
+  container can reach it, use `--listen-addr 127.0.0.1` (see the
+  [flags](#flags-reference)).
+- After its `<init>` packet, an engine gets 2 s to answer each setup command,
+  and the whole handshake has 10 s. A tool that sets or removes a breakpoint
+  waits for a running setup, in the worst case up to these 10 s. `status`, `run`,
+  the steps, `stop` and `detach` do not wait.
+- A connection that stays silent holds a place in `--max-sessions` until it
+  fails these limits.
+- **Every paused or waiting session holds one PHP worker.** Many development
+  images set a small `pm.max_children` (2 to 5). Then three sessions can use the
+  whole pool, and further requests hang. Raise `pm.max_children` or lower
+  `--max-sessions`.
+- PHP locks its session file. Two requests with the same session cookie cannot
+  run at the same time: the second one waits for the first before it reaches
+  your code.
+- `--max-sessions 1` debugs one connection at a time, and `xdbg_run` and the
+  steps do not open the port.
 
 ## Tools (`xdbg_*`)
 
@@ -349,7 +428,10 @@ log then says `init unreadable`). Use it as the
 first call after firing a request or running a command to see whether the
 session was adopted and where the engine stopped. It's safe to call any time,
 with or without an active session. It does not advance execution or mutate
-state.
+state. It reports the active session. With more than one session it adds
+`sessions=N` and one line per session, and after a `run` or step that returned
+early it shows that result once as `last_run: …` (see
+[Multiple sessions](#multiple-sessions)).
 
 | State | Meaning | Allowed | How to leave it |
 |---|---|---|---|
@@ -364,7 +446,8 @@ In `running` and `unknown`, the other commands that need the engine (`stack`,
 `context`, `eval`, `property_get`, `property_set`, `run`,
 `step_*`, `run_to_line`, and a removal of a breakpoint that the engine has)
 return an error at once and send nothing. The error is
-`the script is running; wait for the pending call, or use stop or detach`, or in
+`the script is running; wait for the pending call, or use stop or detach` (with
+several sessions, `session N: ` comes first), or in
 `unknown`, `state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session`.
 If the damaged packet was the reply of the pending call, the state stays
 `unknown` while the engine is connected, even if the script is paused. Only

@@ -196,6 +196,7 @@ adapted to your client's MCP configuration format.
 | `--xdebug-disable-cmd` | — | Command that disables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-off`) |
 | `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
 | `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
+| `--max-sessions` | `3` | How many Xdebug connections xdbg debugs at once, at least 1. Each paused one holds a PHP worker; see "Multiple sessions" in the README |
 
 
 ## Verify the setup
