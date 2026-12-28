@@ -59,26 +59,26 @@ type xStk struct {
 }
 
 type xProp struct {
-	Name        string  `xml:"name,attr"`
-	Fullname    string  `xml:"fullname,attr"`
-	Type        string  `xml:"type,attr"`
-	Classname   string  `xml:"classname,attr"`
-	Facet       string  `xml:"facet,attr"`
-	Encoding    string  `xml:"encoding,attr"`
-	Size        int     `xml:"size,attr"`
-	Page        int     `xml:"page,attr"`
-	PageSize    int     `xml:"pagesize,attr"`
-	NumChildren int     `xml:"numchildren,attr"` // real number of children (all pages)
-	HasChildren string  `xml:"children,attr"`    // "1" or "0"; empty for scalars
-	Value       string  `xml:",chardata"`
-	Children    []xProp `xml:"property"`
+	Name        string     `xml:"name,attr"`
+	Fullname    string     `xml:"fullname,attr"`
+	Type        string     `xml:"type,attr"`
+	Classname   string     `xml:"classname,attr"`
+	Facet       string     `xml:"facet,attr"`
+	Encoding    string     `xml:"encoding,attr"`
+	Size        lenientInt `xml:"size,attr"`
+	Page        lenientInt `xml:"page,attr"`
+	PageSize    lenientInt `xml:"pagesize,attr"`
+	NumChildren lenientInt `xml:"numchildren,attr"` // real number of children (all pages)
+	HasChildren string     `xml:"children,attr"`    // "1" or "0"; empty for scalars
+	Value       string     `xml:",chardata"`
+	Children    []xProp    `xml:"property"`
 }
 
 // lenientInt is an integer XML attribute that never fails decoding: surrounding
 // spaces are trimmed, and a malformed, negative or out-of-range value becomes 0.
-// Real Xdebug always emits valid integers for size, page and pagesize, but other
-// engines occasionally do not (issue #134), and a bad value must not fail the
-// whole property_get response.
+// Real Xdebug always emits valid integers for size, page, pagesize and
+// numchildren, but other engines occasionally do not (issues #100 and #134), and
+// a bad value must not fail the whole property_get response.
 type lenientInt int
 
 // UnmarshalXMLAttr implements xml.UnmarshalerAttr.
@@ -88,69 +88,6 @@ func (n *lenientInt) UnmarshalXMLAttr(attr xml.Attr) error {
 		v = 0
 	}
 	*n = lenientInt(v)
-	return nil
-}
-
-// UnmarshalXMLAttr decodes the numchildren attribute leniently: surrounding
-// spaces are trimmed as encoding/xml does for int fields, and a malformed,
-// negative or out-of-range value falls back to 0 instead of failing the whole
-// response, and
-// summarize then reports len(p.Children). Real Xdebug always emits a valid
-// integer, but other engines occasionally do not (issue #100). UnmarshalXML
-// calls it for every attribute of a property element.
-func (p *xProp) UnmarshalXMLAttr(attr xml.Attr) error {
-	if attr.Name.Local != "numchildren" {
-		return nil
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(attr.Value))
-	if err != nil || n < 0 {
-		return nil
-	}
-	p.NumChildren = n
-	return nil
-}
-
-// UnmarshalXML implements xml.Unmarshaler, so encoding/xml calls it for every
-// property element, nested ones included (Children is []xProp). It decodes the
-// other fields through a local struct without numchildren, so the decoder never
-// parses that attribute as an int, and it takes NumChildren from
-// UnmarshalXMLAttr. A plain DecodeElement into xProp would call UnmarshalXML
-// again and recurse.
-func (p *xProp) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	for _, attr := range start.Attr {
-		if err := p.UnmarshalXMLAttr(attr); err != nil {
-			return err
-		}
-	}
-	var field struct {
-		Name        string     `xml:"name,attr"`
-		Fullname    string     `xml:"fullname,attr"`
-		Type        string     `xml:"type,attr"`
-		Classname   string     `xml:"classname,attr"`
-		Facet       string     `xml:"facet,attr"`
-		Encoding    string     `xml:"encoding,attr"`
-		Size        lenientInt `xml:"size,attr"`
-		Page        lenientInt `xml:"page,attr"`
-		PageSize    lenientInt `xml:"pagesize,attr"`
-		HasChildren string     `xml:"children,attr"`
-		Value       string     `xml:",chardata"`
-		Children    []xProp    `xml:"property"`
-	}
-	if err := d.DecodeElement(&field, &start); err != nil {
-		return err
-	}
-	p.Name = field.Name
-	p.Fullname = field.Fullname
-	p.Type = field.Type
-	p.Classname = field.Classname
-	p.Facet = field.Facet
-	p.Encoding = field.Encoding
-	p.Size = int(field.Size)
-	p.Page = int(field.Page)
-	p.PageSize = int(field.PageSize)
-	p.HasChildren = field.HasChildren
-	p.Value = field.Value
-	p.Children = field.Children
 	return nil
 }
 
@@ -216,7 +153,7 @@ func propName(p xProp) string {
 // summarize renders a property as one readable line.
 func summarize(p xProp) string {
 	if isContainer(p) {
-		n := max(p.NumChildren, len(p.Children)) // numchildren is missing in some engines
+		n := max(int(p.NumChildren), len(p.Children)) // numchildren is missing in some engines
 		return typeLabel(p) + " {" + strconv.Itoa(n) + " children}"
 	}
 	v := decodeVal(p)
@@ -246,19 +183,19 @@ func facetSuffix(p xProp) string {
 // formatTree renders a property and its children up to levels levels deep.
 func formatTree(p xProp, levels int) string {
 	var b strings.Builder
-	n := max(p.NumChildren, len(p.Children))
+	n := max(int(p.NumChildren), len(p.Children))
 	if isContainer(p) {
 		fmt.Fprintf(&b, "%s (%s) %d children", propName(p), typeLabel(p), n)
 		pages := 0
 		if p.PageSize > 0 && n > 0 {
-			pages = (n + p.PageSize - 1) / p.PageSize
+			pages = (n + int(p.PageSize) - 1) / int(p.PageSize)
 		}
 		if pages > 1 {
 			fmt.Fprintf(&b, ", page %d of %d (%d per page)", p.Page, pages, p.PageSize)
 		}
 		b.WriteString("\n")
 		if len(p.Children) == 0 {
-			if pages > 0 && p.Page >= pages {
+			if pages > 0 && int(p.Page) >= pages {
 				b.WriteString("(no children on this page)\n")
 			}
 		} else if levels > 0 {
@@ -266,14 +203,14 @@ func formatTree(p xProp, levels int) string {
 				writeChild(&b, c, 1, levels-1)
 			}
 		}
-		if pages > 1 && p.Page+1 < pages {
+		if pages > 1 && int(p.Page)+1 < pages {
 			fmt.Fprintf(&b, "(more: page=%d)\n", p.Page+1)
 		}
 		return strings.TrimSuffix(b.String(), "\n")
 	}
 	fmt.Fprintf(&b, "%s (%s%s) = %s", propName(p), typeLabel(p), facetSuffix(p), scalarValue(p))
 	if p.Type == "string" {
-		if shown := len(decodeVal(p)); p.Size > shown {
+		if shown := len(decodeVal(p)); int(p.Size) > shown {
 			fmt.Fprintf(&b, " (%d bytes, showing %d; use maxData=0 for all)", p.Size, shown)
 		}
 	}
@@ -284,7 +221,7 @@ func formatTree(p xProp, levels int) string {
 func writeChild(b *strings.Builder, p xProp, indent, levels int) {
 	prefix := strings.Repeat("  ", indent)
 	if isContainer(p) {
-		n := max(p.NumChildren, len(p.Children))
+		n := max(int(p.NumChildren), len(p.Children))
 		fmt.Fprintf(b, "%s%s (%s%s) {%d children}\n", prefix, propName(p), typeLabel(p), facetSuffix(p), n)
 		if levels > 0 {
 			for _, c := range p.Children {
@@ -295,7 +232,7 @@ func writeChild(b *strings.Builder, p xProp, indent, levels int) {
 	}
 	line := fmt.Sprintf("%s%s (%s%s) = %s", prefix, propName(p), typeLabel(p), facetSuffix(p), scalarValue(p))
 	if p.Type == "string" {
-		if shown := len(decodeVal(p)); p.Size > shown {
+		if shown := len(decodeVal(p)); int(p.Size) > shown {
 			line += fmt.Sprintf(" (%d bytes, showing %d; use maxData=0 for all)", p.Size, shown)
 		}
 	}
