@@ -1814,6 +1814,18 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 			return "", err
 		}
 		multi := s.multi()
+		// The DBGp reply to break has only success, no status: the pending
+		// call reports the stop.
+		if r.Status == "" {
+			if r.Success == "0" {
+				return "", errors.New(`the engine did not accept break (success="0")`)
+			}
+			out = "pause sent; if a run or step is pending, that call reports where the script stops"
+			if multi {
+				out += fmt.Sprintf("\nsession=%d", c.id)
+			}
+			return out, nil
+		}
 		c.mu.Lock()
 		out = c.stepOutputLocked(r, multi)
 		c.mu.Unlock()

@@ -695,7 +695,7 @@ func TestAdoptStartsWithAsyncBreakPerConnection(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
 	adoptFake(t, s, map[string]string{
-		"feature_get": `<response command="feature_get"><property name="supports_async" type="int" encoding="none">0</property></response>`,
+		"feature_get": noAsyncResponse,
 	})
 	if _, err := s.step("break", false); err == nil || !strings.Contains(err.Error(), "supports_async=0") {
 		t.Fatalf("pause = %v; want a supports_async=0 error", err)

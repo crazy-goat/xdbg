@@ -22,7 +22,10 @@ const xmlProlog = `<?xml version="1.0" encoding="iso-8859-1"?>`
 
 // featureAsyncResponse answers adopt's `feature_get -n supports_async` with an
 // engine that supports interrupting a running script.
-const featureAsyncResponse = `<response command="feature_get"><property name="supports_async" type="int" encoding="none">1</property></response>`
+const featureAsyncResponse = `<response command="feature_get" feature_name="supports_async" supported="1"><![CDATA[1]]></response>`
+
+// noAsyncResponse is the reply of Xdebug 3.3.2 to the same command.
+const noAsyncResponse = `<response command="feature_get" feature_name="supports_async" supported="1"><![CDATA[0]]></response>`
 
 // fakeEngine is the Xdebug side of an in-memory connection.
 type fakeEngine struct {
@@ -2257,7 +2260,7 @@ func TestPauseInterruptsRun(t *testing.T) {
 				breakTx = tx
 			}
 		}
-		eng.send(xmlProlog + withTx(`<response command="break" status="break" reason="ok"/>`, breakTx))
+		eng.send(xmlProlog + withTx(`<response command="break" success="1"/>`, breakTx))
 		eng.send(xmlProlog + withTx(`<response command="run" status="break" reason="ok"><message filename="file:///d/a.php" lineno="7"/></response>`, runTx))
 	}()
 
@@ -2291,12 +2294,67 @@ func TestPauseInterruptsRun(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("run did not return within 1s after the pause")
 	}
-	if out := <-breakOut; !strings.Contains(out, "state=break") {
-		t.Fatalf("pause output = %q; want state=break", out)
+	if out := <-breakOut; out != pauseSent {
+		t.Fatalf("pause output = %q; want %q", out, pauseSent)
 	}
 	if got := s.Status(); !strings.Contains(got, "state=break") {
 		t.Fatalf("Status = %q; want state=break after the pause", got)
 	}
+}
+
+// TestPauseDuringRunWithoutAsyncBreak checks that pause returns at once when
+// the engine cannot interrupt a run: nothing is sent and the run stays pending.
+func TestPauseDuringRunWithoutAsyncBreak(t *testing.T) {
+	eng, conn := newPipe(t)
+	s := newSession("/l", "/d")
+	// Without a breakpoint, adopt runs the script instead of pausing it.
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	adopted := make(chan struct{})
+	go func() {
+		defer close(adopted)
+		s.adopt(conn)
+	}()
+	eng.send(xmlProlog + `<init fileuri="file:///d/index.php"/>`)
+	for {
+		command, tx := eng.readCmd()
+		if strings.HasPrefix(command, "feature_get ") {
+			eng.send(xmlProlog + withTx(noAsyncResponse, tx))
+			break
+		}
+		eng.send(xmlProlog + withTx(`<response command="feature_set" success="1"/>`, tx))
+	}
+	_, bpTx := eng.readCmd()
+	eng.send(xmlProlog + withTx(`<response command="breakpoint_set" id="7"/>`, bpTx))
+	await(t, adopted)
+
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	_, runTx := eng.readCmd()
+	want := "error: engine does not support async break (supports_async=0)"
+	if got := await(t, callAsync(func() (string, error) { return s.step("break", false) })); got != want {
+		t.Errorf("pause = %q; want %q", got, want)
+	}
+	if got := s.Status(); !strings.HasPrefix(got, "state=running\n") {
+		t.Errorf("status = %q; want the run still pending", got)
+	}
+	select {
+	case got := <-run:
+		t.Fatalf("run = %q; want it pending", got)
+	default:
+	}
+
+	eng.send(xmlProlog + withTx(`<response command="run" status="break" reason="ok"/>`, runTx))
+	await(t, run)
+	// The next command on the wire is stack, so pause sent nothing.
+	stack := callAsync(s.Stack)
+	command, tx := eng.readCmd()
+	if !strings.HasPrefix(command, "stack_get") {
+		t.Errorf("engine got %q; want stack_get", command)
+	}
+	eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, tx))
+	await(t, stack)
 }
 
 // TestPendingCommandsFailOnDisconnect checks that a command blocked on the
@@ -2507,11 +2565,12 @@ func TestPauseRejectedWhenAsyncBreakUnsupported(t *testing.T) {
 func TestAdoptNegotiatesAsyncBreak(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		value string
+		reply string
 		want  bool
 	}{
-		{"supported", "1", true},
-		{"unsupported", "0", false},
+		{"supported", featureAsyncResponse, true},
+		{"unsupported", noAsyncResponse, false},
+		{"unknown feature", `<response command="feature_get" feature_name="supports_async" supported="0"/>`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, conn := newPipe(t)
@@ -2528,14 +2587,14 @@ func TestAdoptNegotiatesAsyncBreak(t *testing.T) {
 					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_set" success="1"/>`,
 					`<response command="feature_set" success="1"/>`,
-					`<response command="feature_get"><property name="supports_async" type="int" encoding="none">`+tc.value+`</property></response>`,
+					tc.reply,
 					`<response command="breakpoint_set" id="7"/>`,
 				)
 			}()
 
 			s.adopt(conn)
 			if s.cur.asyncBreak != tc.want {
-				t.Fatalf("asyncBreak = %v; want %v for supports_async=%s", s.cur.asyncBreak, tc.want, tc.value)
+				t.Fatalf("asyncBreak = %v; want %v for %s", s.cur.asyncBreak, tc.want, tc.reply)
 			}
 		})
 	}

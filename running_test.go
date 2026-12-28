@@ -11,6 +11,7 @@ import (
 const (
 	runningStatus = "state=running\nlocation=-\nbreakpoints=1"
 	runningErr    = "the script is running; wait for the pending call, or use stop or detach"
+	pauseSent     = "pause sent; if a run or step is pending, that call reports where the script stops"
 )
 
 // await returns the next value of ch, or fails the test when none arrives.
@@ -121,7 +122,9 @@ func TestCommandsWhileRunning(t *testing.T) {
 		t.Fatalf("engine got %q; want break", cmd)
 	}
 	eng.send(xmlProlog + withTx(`<response command="break" success="1"/>`, tx))
-	await(t, paused)
+	if got := await(t, paused); got != pauseSent {
+		t.Errorf("pause = %q; want %q", got, pauseSent)
+	}
 	eng.send(xmlProlog + withTx(`<response command="run" status="break"><message filename="file:///d/a.php" lineno="4"/></response>`, runTx))
 	if got := await(t, run); !strings.HasPrefix(got, "state=break") {
 		t.Errorf("run = %q", got)
@@ -129,6 +132,19 @@ func TestCommandsWhileRunning(t *testing.T) {
 	if got := s.Status(); !strings.HasPrefix(got, "state=break\nlocation=/l/a.php:4\n") {
 		t.Errorf("status = %q; want the new state", got)
 	}
+}
+
+func TestPauseRefusedByEngine(t *testing.T) {
+	s, eng, runTx, run := startRun(t)
+	paused := callAsync(func() (string, error) { return s.step("break", false) })
+	_, tx := eng.readCmd()
+	eng.send(xmlProlog + withTx(`<response command="break" success="0"/>`, tx))
+	want := `error: the engine did not accept break (success="0")`
+	if got := await(t, paused); got != want {
+		t.Errorf("pause = %q; want %q", got, want)
+	}
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, runTx))
+	await(t, run)
 }
 
 func TestStatusAfterRunEnds(t *testing.T) {
