@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,10 @@ import (
 // script runs to completion. When breakpoints are set, the session pauses at
 // script start with breakpoints applied — call run/step to drive, and
 // stop/detach when done so the HTTP request can finish.
+//
+// When no session is established (no engine connected, or the handshake failed)
+// the request and its body read are cancelled. Otherwise the request stays alive
+// with no deadline until it finishes by itself.
 func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, error) {
 	s.mu.Lock()
 	ready := s.ready
@@ -31,25 +36,31 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		return "", err
 	}
 
-	reqErr := make(chan error, 1)
+	ctx, cancel := context.WithCancel(req.Context())
+	req = req.WithContext(ctx)
+	reqDone := make(chan requestResult, 1)
 	go func() {
+		defer cancel()
 		// No client timeout: the request legitimately blocks while paused at a breakpoint.
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			log.Printf("request error: %v", err)
-			reqErr <- err
+			reqDone <- requestResult{err: err}
 			return
 		}
 		defer resp.Body.Close()
 		io.Copy(io.Discard, resp.Body)
+		reqDone <- requestResult{status: resp.Status}
 		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
 	}()
 
-	if err := s.waitForSession(ready, acceptResult, reqErr, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
-		return "", err
+	err = s.waitForSession(ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
+	if err == nil {
+		// A client error may have raced a handshake failure on the interrupt path.
+		err = s.handshakeError()
 	}
-	// A client error may have raced a handshake failure on the interrupt path.
-	if err := s.handshakeError(); err != nil {
+	if err != nil {
+		cancel()
 		return "", err
 	}
 

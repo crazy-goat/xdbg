@@ -132,6 +132,12 @@ func serveRequestTestEngine(addr string) error {
 		return fmt.Errorf("engine dial: %w", err)
 	}
 	defer conn.Close()
+	return serveStoppingEngine(conn)
+}
+
+// serveStoppingEngine sends <init> and answers every command with
+// status="stopping" until it gets stop.
+func serveStoppingEngine(conn net.Conn) error {
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := conn.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///index.php"/>`))); err != nil {
 		return fmt.Errorf("engine init: %w", err)
@@ -260,8 +266,7 @@ func TestDoRequestValidation(t *testing.T) {
 
 func TestDoRequestNoXdebugTimeout(t *testing.T) {
 	s := newHTTPSession()
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	t.Cleanup(server.Close)
+	server, _ := newStalledServer(t, false, nil)
 
 	start := time.Now()
 	_, err := s.DoRequest(server.URL, "GET", nil, "", 300*time.Millisecond)

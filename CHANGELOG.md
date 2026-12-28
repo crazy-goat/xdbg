@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- `request` and `request_from_files` now cancel the HTTP request and a stalled response body read when the Xdebug connection times out or the DBGp handshake fails. A request with an established session, such as one paused at a breakpoint, stays alive (#82)
+- `request` and `request_from_files` now return a `no Xdebug connection` error with the HTTP status as soon as the request finishes without an engine connection, instead of waiting for the full timeout (#82)
 - A malformed, negative or out-of-range `size`, `page` or `pagesize` attribute in a DBGp `property` element no longer fails the whole `property_get` response with `parse <cmd> response`. Surrounding spaces are still accepted, and an invalid value is read as 0 (#134)
 - `breakpoint_list` no longer prints an undecodable condition as if it were the condition. When the engine returns an `<expression>` that is not valid base64, the raw text is shown as `if (raw: ...)` and the decode error is logged to stderr (#132)
 - The `set_breakpoint`, `set_exception_breakpoint` and `set_function_breakpoint` schemas now declare `"minimum": 1` for `hit_value`, so MCP clients that validate arguments locally reject `0` instead of it silently meaning "no hit filter" (#131)

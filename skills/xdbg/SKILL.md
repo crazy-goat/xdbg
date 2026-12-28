@@ -310,6 +310,7 @@ apart). Only expressions are allowed.
 | The first `run` after `run_command` returns `(script finished)` | Breakpoint not hit, or command has no Xdebug trigger | Same as above. Try `listen` + manual launch to verify the command actually runs the code. |
 | `listen` returns `no engine connected` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |
 | `request` / `run_command` error: "debug session already active — call detach or stop first" | Stale session from previous run | `detach` or `stop` first. Always check `status` before starting a new session. |
+| `request` returns `no Xdebug connection: the request finished (...)` | The app answered, but Xdebug did not connect | Xdebug off or wrong URL (proxy, cache, static file). Check `container_status`, then `container_enable`. |
 | `step_into` behaves like `step_over` | No function call on current line, or function is internal/native | Normal. Use `step_over` or `run` instead. |
 | Variables show `object {3 children}` | Nested values are collapsed | Call `property_get {name: "$variable"}`. Each child line shows its full name. Pass that full name back to `property_get` to drill in. For large arrays, pass `page`. |
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |

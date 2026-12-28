@@ -49,6 +49,13 @@ var handshakeGrace = 2 * time.Second
 // before the process exits without waiting for the full timeout.
 const commandExitGrace = 500 * time.Millisecond
 
+// requestResult is how the triggering HTTP request ended: err is the client
+// error, or nil after a response with status was read.
+type requestResult struct {
+	status string
+	err    error
+}
+
 // commandResult is the outcome of the container command started by RunCommand.
 type commandResult struct {
 	out string
@@ -1897,18 +1904,18 @@ func (s *session) runShell(cmd string) (string, error) {
 
 // waitForSession blocks until adopt finishes (ready) or the engine fails to
 // connect. acceptResult carries the listener's Accept error (nil once a
-// connection was accepted, before the handshake). interrupt, when non-nil,
-// carries a failure of the triggering request or command. On success it returns
-// nil; otherwise it returns the handshake error or a timeout error. It always
-// closes the listener before returning, so a later listen never sees a stale
-// listener, and it never leaves an orphan paused session behind.
-func (s *session) waitForSession(ready <-chan struct{}, acceptResult <-chan error, interrupt <-chan error, timeout time.Duration, noEngineFmt string) error {
-	err := s.awaitOutcome(ready, acceptResult, interrupt, timeout, noEngineFmt)
+// connection was accepted, before the handshake). reqDone, when non-nil,
+// reports the end of the triggering HTTP request. On success it returns
+// nil; otherwise it returns the handshake, request or no-connection error. It
+// always closes the listener before returning, so a later listen never sees a
+// stale listener, and it never leaves an orphan paused session behind.
+func (s *session) waitForSession(ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
+	err := s.awaitOutcome(ready, acceptResult, reqDone, timeout, noEngineFmt)
 	s.closeLn()
 	return err
 }
 
-func (s *session) awaitOutcome(ready <-chan struct{}, acceptResult <-chan error, interrupt <-chan error, timeout time.Duration, noEngineFmt string) error {
+func (s *session) awaitOutcome(ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
 	select {
 	case <-ready:
 		return s.handshakeError()
@@ -1917,8 +1924,11 @@ func (s *session) awaitOutcome(ready <-chan struct{}, acceptResult <-chan error,
 			return fmt.Errorf(noEngineFmt, timeout)
 		}
 		return s.awaitHandshake(ready)
-	case err := <-interrupt:
-		return s.requestErrorUnlessReady(ready, acceptResult, err)
+	case res := <-reqDone:
+		if res.err != nil {
+			return s.requestErrorUnlessReady(ready, acceptResult, res.err)
+		}
+		return s.awaitExit(ready, acceptResult, fmt.Errorf("no Xdebug connection: the request finished (%s) without one — is Xdebug enabled in the container? (check with container_status, enable with container_enable)", res.status))
 	}
 }
 
@@ -1947,10 +1957,16 @@ func (s *session) awaitCommand(ready <-chan struct{}, acceptResult <-chan error,
 }
 
 // awaitCommandExit is called when the container command exits before an engine
-// connected. It grants commandExitGrace for an engine that connected just before
-// the exit, then reports the command's own outcome: a command failure with its
+// connected. It reports the command's own outcome: a command failure with its
 // output and exit status, or a success without Xdebug with the output.
 func (s *session) awaitCommandExit(ready <-chan struct{}, acceptResult <-chan error, res commandResult) error {
+	return s.awaitExit(ready, acceptResult, commandOutcomeError(res))
+}
+
+// awaitExit is called when the triggering command or request ends before the
+// session is ready. It grants commandExitGrace for an engine that connected just
+// before the end, then returns noEngine.
+func (s *session) awaitExit(ready <-chan struct{}, acceptResult <-chan error, noEngine error) error {
 	select {
 	case <-ready:
 		return s.handshakeError()
@@ -1959,23 +1975,23 @@ func (s *session) awaitCommandExit(ready <-chan struct{}, acceptResult <-chan er
 			return s.awaitHandshake(ready)
 		}
 		// Accept failed (deadline or listener close): no engine connected.
-		return commandOutcomeError(res)
+		return noEngine
 	case <-time.After(commandExitGrace):
 	}
 	// The grace expired, but a connection accepted right at the boundary may
 	// still be adopted after this returns — the orphan-session failure #27
 	// fixed for the other paths. Settle the accept goroutine first so no path
-	// reports the command error while a live session remains.
+	// reports noEngine while a live session remains.
 	connected, err := s.settleAccepted(ready, acceptResult)
 	if err != nil {
 		return err
 	}
 	if connected {
-		// A session was adopted: let RunCommand's existing post-wait state
-		// handling collect the command output or report the paused session.
+		// A session was adopted: let the caller's post-wait state handling
+		// report it.
 		return nil
 	}
-	return commandOutcomeError(res)
+	return noEngine
 }
 
 // settleAccepted closes the listener and waits for the accept goroutine to
