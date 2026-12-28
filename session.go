@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1136,6 +1137,32 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 	return hitCond, nil
 }
 
+// addBreakpoint appends b to the pending list. In a live session it first sets
+// b in the engine, and reports applied=true with the engine id. The id is
+// recorded only while the connection that issued it is still current. If that
+// connection was replaced or ended, adopt did not see b, so it is set again on
+// the new session or stays queued.
+func (s *session) addBreakpoint(b bp) (_ bp, applied bool, _ error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.conn != nil && (s.state == "started" || s.state == "break") {
+		conn := s.conn
+		s.mu.Unlock()
+		r, _, err := s.cmdOn(conn, "breakpoint_set", b.setArgs())
+		s.mu.Lock()
+		if err != nil && (s.conn == conn || s.conn == nil) {
+			return b, false, err
+		}
+		if s.conn == conn {
+			b.id = r.ID
+			s.pending = append(s.pending, b)
+			return b, true, nil
+		}
+	}
+	s.pending = append(s.pending, b)
+	return b, false, nil
+}
+
 func (s *session) SetBreakpoint(b bp) (string, error) {
 	if b.file == "" || b.line <= 0 {
 		return "", fmt.Errorf("file and line>0 required")
@@ -1155,23 +1182,15 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 	s.nextQID++
 	b.file = cpath
 	b.qid = "q" + strconv.Itoa(s.nextQID)
-	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	if !live {
-		s.mu.Lock()
-		s.pending = append(s.pending, b)
-		s.mu.Unlock()
-		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s", b.qid, b.describe(identity), note), nil
-	}
-	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	b, applied, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
-	b.id = r.ID
-	s.mu.Lock()
-	s.pending = append(s.pending, b)
-	s.mu.Unlock()
+	if !applied {
+		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s", b.qid, b.describe(identity), note), nil
+	}
 	return fmt.Sprintf("breakpoint set id=%s %s%s", b.id, b.describe(identity), note), nil
 }
 
@@ -1195,22 +1214,14 @@ func (s *session) SetExceptionBreakpoint(name string, hitValue int, hitCond stri
 	s.mu.Lock()
 	s.nextQID++
 	b.qid = "q" + strconv.Itoa(s.nextQID)
-	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
-	if !live {
-		s.mu.Lock()
-		s.pending = append(s.pending, b)
-		s.mu.Unlock()
-		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)", name), nil
-	}
-	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	b, applied, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
-	b.id = r.ID
-	s.mu.Lock()
-	s.pending = append(s.pending, b)
-	s.mu.Unlock()
+	if !applied {
+		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)", name), nil
+	}
 	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)", b.id, name), nil
 }
 
@@ -1250,23 +1261,15 @@ func (s *session) SetFunctionBreakpoint(function, class, on string, hitValue int
 	s.mu.Lock()
 	s.nextQID++
 	b.qid = "q" + strconv.Itoa(s.nextQID)
-	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	if !live {
-		s.mu.Lock()
-		s.pending = append(s.pending, b)
-		s.mu.Unlock()
-		return fmt.Sprintf("function breakpoint queued %s (applied on next session)", b.describe(identity)), nil
-	}
-	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	b, applied, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
-	b.id = r.ID
-	s.mu.Lock()
-	s.pending = append(s.pending, b)
-	s.mu.Unlock()
+	if !applied {
+		return fmt.Sprintf("function breakpoint queued %s (applied on next session)", b.describe(identity)), nil
+	}
 	return fmt.Sprintf("function breakpoint set id=%s %s", b.id, b.describe(identity)), nil
 }
 
@@ -1318,10 +1321,10 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 		return "", fmt.Errorf("id required")
 	}
 	s.mu.Lock()
-	index, engineID := -1, id
-	for i, p := range s.pending {
+	found, qid, engineID := false, "", id
+	for _, p := range s.pending {
 		if p.qid == id || p.id == id {
-			index, engineID = i, p.id
+			found, qid, engineID = true, p.qid, p.id
 			break
 		}
 	}
@@ -1333,7 +1336,7 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 	}
 	conn := s.conn
 	s.mu.Unlock()
-	if index == -1 && conn == nil {
+	if !found && conn == nil {
 		return "", fmt.Errorf("no active session")
 	}
 	if conn != nil && engineID != "" {
@@ -1343,8 +1346,11 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if index != -1 {
-		s.pending = append(s.pending[:index], s.pending[index+1:]...)
+	// The list can change during the round trip, so find the entry again.
+	if found {
+		if i := slices.IndexFunc(s.pending, func(p bp) bool { return p.qid == qid }); i >= 0 {
+			s.pending = slices.Delete(s.pending, i, i+1)
+		}
 	}
 	return "removed " + id, nil
 }
