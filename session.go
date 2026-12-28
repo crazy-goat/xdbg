@@ -413,8 +413,9 @@ func mayBeHeld(addr string) bool {
 			ln.Close() //nolint:errcheck // probe listener, nothing to lose
 			continue
 		}
-		// Nobody can listen on an address or family this machine does not have.
-		if !errors.Is(err, syscall.EADDRNOTAVAIL) && !errors.Is(err, syscall.EAFNOSUPPORT) {
+		// Only a taken address is a conflict. Other errors (permission, no such
+		// address or family) are left for the real net.Listen to report.
+		if isAddrInUse(err) {
 			return true
 		}
 	}
@@ -507,13 +508,12 @@ func isWildcardHost(host string) bool {
 	return host == "*" || host == "0.0.0.0" || host == "::"
 }
 
-const (
-	// lsofTimeout bounds one lsof run.
-	lsofTimeout = 5 * time.Second
-	// lsofGrace is the least time lsof gets to name a holder, even when
-	// portWait is (almost) used up.
-	lsofGrace = 2 * time.Second
-)
+// lsofTimeout bounds one lsof run.
+const lsofTimeout = 5 * time.Second
+
+// lsofGrace is the least time lsof gets to name a holder, even when portWait is
+// (almost) used up. Tests shorten it.
+var lsofGrace = 2 * time.Second
 
 // lsofCommand builds the lsof process; tests replace it.
 var lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {

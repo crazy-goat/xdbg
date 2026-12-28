@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Binding a free fixed DBGp port no longer runs `lsof`, which took about 0.4-0.8 s on macOS for every `listen`, `request` and `run_command`. xdbg now first tries to listen on each conflicting address, and runs `lsof` only when that finds the port taken (#108)
-- A stalled `lsof` can no longer block the DBGp port check: it is stopped at the end of the port wait (at least 2 s, at most 5 s per run), and the port is then reported as busy without a holder name (#108)
+- A stalled `lsof` can no longer block the DBGp port check: each `lsof` run stops at the end of the port wait, but always gets at least 2 s and never more than 5 s. When `lsof` is stopped, the port is reported as busy without a holder name (#108)
 - `breakpoint_clear`, `breakpoint_remove` and the temporary breakpoint cleanup of `run_to_line` no longer send engine breakpoint ids of a previous session to a replacement engine. When the session is replaced during `breakpoint_clear`, the reply adds a note; breakpoints of the new session stay (#87)
 - `set_breakpoint`, `set_exception_breakpoint` and `set_function_breakpoint` no longer record an engine id of a session that was replaced or ended while the call was in progress. The breakpoint is set again in the new session, or stays queued (#87)
 - A `breakpoint_remove` that runs concurrently with another change of the breakpoint list no longer removes the wrong entry or panics (#87)
