@@ -311,8 +311,10 @@ Limits:
   with 3.3.2). So the block of a web request starts with them.
 - xdbg masks cookie values **in the stdout block only**. From `Set-Cookie:`
   (any case) to the end of its line, wherever it is in the line, the block
-  shows the cookie name and the usual attributes:
-  `Set-Cookie: PHPSESSID=<hidden>; path=/`. So `DEBUG Set-Cookie: …` and the
+  hides the cookie value and shows each usual attribute with its full text, up
+  to the next `;` or the end of the line:
+  `Set-Cookie: PHPSESSID=<hidden>; path=/`. Text after a shown attribute, such
+  as `token=…` after `path=/`, is shown too. `DEBUG Set-Cookie: …` and the
   output of `print_r(headers_list())` are masked too.
 - Indented lines that follow such a line are hidden, with one `<hidden>` line
   for them. In `print_r` output, this also hides the next array items.
