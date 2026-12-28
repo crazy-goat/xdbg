@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -135,19 +138,33 @@ func (s *session) DoRequest(rawurl, method string, headers map[string]string, bo
 	if err != nil {
 		return "", fmt.Errorf("request build: %w", err)
 	}
-	applyHeaders(req, headers)
+	if err := applyHeaders(req, headers); err != nil {
+		return "", fmt.Errorf("headers: %w", err)
+	}
 
 	return s.doAndWait(req, timeout)
 }
 
-func applyHeaders(req *http.Request, h map[string]string) {
-	for k, v := range h {
-		if strings.EqualFold(k, "Host") {
-			req.Host = v
+// applyHeaders sets h on req. Two names that differ only in case target the same
+// header, so they are an error. The error names them but never their values,
+// which can be secrets.
+func applyHeaders(req *http.Request, h map[string]string) error {
+	// Sorted, so that the error is the same on every run.
+	seen := make(map[string]string, len(h))
+	for _, k := range slices.Sorted(maps.Keys(h)) {
+		// Not CanonicalHeaderKey: it leaves invalid names such as "x a" unchanged.
+		key := strings.ToLower(k)
+		if other, ok := seen[key]; ok {
+			return fmt.Errorf("duplicate header names %q and %q differ only in case", other, k)
+		}
+		seen[key] = k
+		if key == "host" {
+			req.Host = h[k]
 		} else {
-			req.Header.Set(k, v)
+			req.Header.Set(k, h[k])
 		}
 	}
+	return nil
 }
 
 // DoRequestFromFiles is like DoRequest but reads headers and body from files on
@@ -156,7 +173,8 @@ func applyHeaders(req *http.Request, h map[string]string) {
 // headers_file accepts a JSON object with string values (one line or multiple
 // lines), or HTTP-style "Name: Value" lines. The line format ignores blank lines
 // and lines that start with #. Header names in the line format must use RFC 7230 token characters.
-// Host sets the request Host, regardless of case.
+// Host sets the request Host, regardless of case. Names that differ only in case
+// are an error; for a repeat of the same spelling, the last value wins.
 // body_file contains raw request body bytes.
 func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile string, timeout time.Duration) (string, error) {
 	if rawurl == "" {
@@ -192,7 +210,9 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 		if err != nil {
 			return "", fmt.Errorf("headers_file parse: %w", err)
 		}
-		applyHeaders(req, headers)
+		if err := applyHeaders(req, headers); err != nil {
+			return "", fmt.Errorf("headers_file: %w", err)
+		}
 	}
 
 	return s.doAndWait(req, timeout)
@@ -200,21 +220,29 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 
 // parseHeadersFile parses a JSON object with string values or HTTP-style
 // "Name: Value" lines. The line format ignores blank lines and lines that start with #.
+// Its errors never quote the file text, which can hold a secret.
 func parseHeadersFile(data []byte) (map[string]string, error) {
 	m := map[string]string{}
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		// JSON null silently becomes an empty string, so inspect the raw values.
 		var values map[string]json.RawMessage
 		if err := json.Unmarshal(data, &values); err != nil {
-			return nil, err
+			// The message of a json error can quote the file.
+			var syntax *json.SyntaxError
+			if errors.As(err, &syntax) {
+				return nil, fmt.Errorf("invalid JSON at byte %d", syntax.Offset)
+			}
+			return nil, errors.New("invalid JSON")
 		}
-		for name, value := range values {
-			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		for _, name := range slices.Sorted(maps.Keys(values)) {
+			// JSON null silently becomes an empty string, so inspect the raw value.
+			if bytes.Equal(bytes.TrimSpace(values[name]), []byte("null")) {
 				return nil, fmt.Errorf("header %q must have a string value, not null", name)
 			}
+			var value string
+			if json.Unmarshal(values[name], &value) != nil {
+				return nil, fmt.Errorf("header %q must have a string value", name)
+			}
+			m[name] = value
 		}
 		return m, nil
 	}
@@ -225,11 +253,11 @@ func parseHeadersFile(data []byte) (map[string]string, error) {
 		}
 		idx := strings.Index(line, ":")
 		if idx < 0 {
-			return nil, fmt.Errorf("invalid header line: %q", line)
+			return nil, fmt.Errorf("invalid header line %d: want \"Name: Value\"", i+1)
 		}
 		name := strings.TrimSpace(line[:idx])
 		if !validHeaderName(name) {
-			return nil, fmt.Errorf("invalid header name %q on line %d", name, i+1)
+			return nil, fmt.Errorf("invalid header name on line %d", i+1)
 		}
 		m[name] = strings.TrimSpace(line[idx+1:])
 	}

@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -41,16 +43,17 @@ func TestGetInt(t *testing.T) {
 
 func TestGetStrMap(t *testing.T) {
 	args := map[string]any{
-		"h":     map[string]any{"A": "1", "B": 2.0, "C": nil},
+		"h":     map[string]any{"A": "1", "B": "2"},
 		"notmp": "x",
 	}
-	if got, want := getStrMap(args, "h"), map[string]string{"A": "1"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("getStrMap(h) = %v, want %v", got, want)
+	got, err := getStrMap(args, "h")
+	if want := map[string]string{"A": "1", "B": "2"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("getStrMap(h) = %v, %v; want %v", got, err, want)
 	}
 	for _, k := range []string{"notmp", "missing"} {
-		got := getStrMap(args, k)
-		if got == nil || len(got) != 0 {
-			t.Errorf("getStrMap(%q) = %#v, want an empty non-nil map", k, got)
+		got, err := getStrMap(args, k)
+		if err != nil || got == nil || len(got) != 0 {
+			t.Errorf("getStrMap(%q) = %#v, %v; want an empty non-nil map", k, got, err)
 		}
 	}
 }
@@ -196,6 +199,29 @@ func TestCallToolsWithoutEngine(t *testing.T) {
 			}
 			if err != nil || out != c.want {
 				t.Fatalf("call = %q, %v; want %q", out, err, c.want)
+			}
+		})
+	}
+}
+
+func TestToolsCallRequestRejectsNonStringHeader(t *testing.T) {
+	for name, value := range map[string]any{"number": 12345.0, "null": nil, "object": map[string]any{"k": "s3cret"}} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the request must not be sent")
+			}))
+			defer server.Close()
+			s := newHTTPSession()
+			ready := s.ready
+			_, err := newMCP(s).call("request", map[string]any{
+				"url":     server.URL,
+				"headers": map[string]any{"X-A": value, "x-a": "2"},
+			})
+			if want := `headers: header "X-A" must have a string value`; err == nil || err.Error() != want {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+			if listenerAddr(s) != "" || s.ready != ready {
+				t.Fatal("the DBGp listener must not be opened")
 			}
 		})
 	}
