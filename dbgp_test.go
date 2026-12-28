@@ -340,7 +340,7 @@ func TestFormatTreeTruncatedString(t *testing.T) {
 }
 
 func TestUnmarshalPropertyDecodeError(t *testing.T) {
-	// An error while decoding a nested property must surface from UnmarshalXML.
+	// An error while decoding a nested property must surface from unmarshal.
 	// The size attribute is lenient (issue #134), so use a mismatched end tag.
 	var r xResp
 	xml := xmlProlog + `<response command="context_get" status="break">` +
@@ -432,7 +432,7 @@ func TestSummarizeTruncatesLongUTF8Value(t *testing.T) {
 func TestUnmarshalMalformedNumChildren(t *testing.T) {
 	for _, tc := range []struct {
 		name, xml, want string
-		wantNum         int
+		wantNum         lenientInt
 	}{
 		{
 			"malformed numchildren",
@@ -507,7 +507,7 @@ func TestUnmarshalMalformedNumChildrenNested(t *testing.T) {
 func TestUnmarshalMalformedSizePageAttrs(t *testing.T) {
 	for _, tc := range []struct {
 		name, attrs          string
-		size, page, pageSize int
+		size, page, pageSize lenientInt
 	}{
 		{"valid", `size="7" page="2" pagesize="32"`, 7, 2, 32},
 		{"space-padded", `size=" 7 " page=" 2 " pagesize=" 32 "`, 7, 2, 32},
