@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- xdbg now captures the script output (DBGp `stdout -c 1`, copy mode) and returns it in a `--- stdout (N bytes) ---` block at the end of the `run`, `step_*`, `run_to_line`, `eval`, `request`, `request_from_files`, `run_command` and `listen` results. `status` shows `stdout_buffered=N bytes`. The HTTP response and the command output do not change. stderr cannot be captured. Under php-fpm the block also has the response headers. In this block only, cookie values after `Set-Cookie:`, anywhere in a line, show as `<hidden>`; other secrets, and the command output of `run_command`, are shown as printed. Control characters except newline and tab are dropped from the block; U+2028 and U+2029 become line breaks. **This changes existing results and is on by default**; `--capture-stdout=false` turns it off (#48)
 - While the DBGp port is open, xdbg now accepts every extra Xdebug connection, logs its `fileuri`, `appid` and `idekey`, and closes it, so its script runs on without a debugger. `status` shows `rejected=N` and `last_rejected=...` when N is more than 0 (#44)
 - `status` reports `state=running`, with no location, while `run`, `step_*` or `run_to_line` is pending (#112)
 

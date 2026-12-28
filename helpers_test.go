@@ -11,8 +11,9 @@ import (
 
 // dialCommandEngine plays Xdebug over TCP: it dials addr, sends <init>, then answers
 // each command. `run` gets status="stopping", every other command a plain
-// response. It returns when the debugger closes the connection.
-func dialCommandEngine(addr string) error {
+// response. It sends output as stdout packets before the reply to `run`. It
+// returns when the debugger closes the connection.
+func dialCommandEngine(addr string, output ...string) error {
 	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return err
@@ -32,6 +33,11 @@ func dialCommandEngine(addr string) error {
 		status := "break"
 		if name == "run" {
 			status = "stopping"
+			for _, o := range output {
+				if _, err := c.Write([]byte(dbgpPacket(stdoutPacket(o)))); err != nil {
+					return nil
+				}
+			}
 		}
 		reply := fmt.Sprintf(`<response command="%s" transaction_id="%d" status="%s" id="1"/>`, name, tx, status)
 		if _, err := c.Write([]byte(dbgpPacket(xmlProlog + reply))); err != nil {
