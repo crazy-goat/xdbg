@@ -131,6 +131,7 @@ type cookieMask struct {
 	state   int
 	matched int    // bytes of cookieHeader seen, in maskStart
 	held    []byte // the cookie line after cookieHeader, in maskCookie
+	folded  bool   // the current run of continuation lines has its marker
 }
 
 // filter returns what may be shown of p.
@@ -141,6 +142,13 @@ func (m *cookieMask) filter(p []byte) []byte {
 			m.state, m.matched = maskStart, 0
 			if c == ' ' || c == '\t' {
 				m.state = maskHidden
+				// One marker for the run, so that no line vanishes silently.
+				if !m.folded {
+					out = append(out, "<hidden>\n"...)
+				}
+				m.folded = true
+			} else {
+				m.folded = false
 			}
 		}
 		switch m.state {
@@ -161,7 +169,7 @@ func (m *cookieMask) filter(p []byte) []byte {
 			case c == '\n' || c == '\r':
 				m.state, m.matched = maskStart, 0
 			case m.state == maskPlain || m.matched == 0 && (c == ' ' || c == '\t'):
-			case bytes.EqualFold([]byte{c}, []byte{cookieHeader[m.matched]}):
+			case unicode.ToLower(rune(c)) == rune(cookieHeader[m.matched]):
 				if m.matched++; m.matched == len(cookieHeader) {
 					m.state = maskCookie
 				}
@@ -171,6 +179,15 @@ func (m *cookieMask) filter(p []byte) []byte {
 		}
 	}
 	return out
+}
+
+// cut releases an unfinished cookie line and hides the rest of it.
+func (m *cookieMask) cut() string {
+	if len(m.held) == 0 {
+		return ""
+	}
+	m.state = maskHidden
+	return m.release()
 }
 
 // release returns the held cookie line with its value hidden. It keeps the
@@ -201,8 +218,8 @@ func (m *cookieMask) release() string {
 }
 
 // stdoutBuffer holds the script output of one engine connection that no result
-// has shown yet, with cookie values already masked. It keeps the first
-// maxStdout bytes. The reader goroutine writes it, so mu is a leaf that is never
+// has shown yet, with cookie values already masked. It keeps the text of the
+// first maxStdout bytes of output. The reader goroutine writes it, so mu is a leaf that is never
 // held while waiting. collect, size and take work on a nil buffer, which means
 // that output is not captured.
 type stdoutBuffer struct {
@@ -210,7 +227,7 @@ type stdoutBuffer struct {
 	mask    cookieMask
 	data    []byte
 	total   int // bytes of output received
-	dropped int // bytes over maxStdout
+	dropped int // bytes of output over maxStdout
 }
 
 // collect stores the output of packet and reports true when root and the packet
@@ -235,18 +252,20 @@ func (b *stdoutBuffer) collect(root, packet string) bool {
 func (b *stdoutBuffer) write(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.total += len(p)
-	b.storeLocked(b.mask.filter(p))
-}
-
-func (b *stdoutBuffer) storeLocked(p []byte) {
-	n := 0
-	// After the first drop nothing is added, so the text has no gap.
+	// The cap counts the received bytes, so shown plus dropped is the total.
+	keep := 0
 	if b.dropped == 0 {
-		n = min(len(p), maxStdout-len(b.data))
-		b.data = append(b.data, p[:n]...)
+		keep = min(len(p), maxStdout-b.total)
 	}
-	b.dropped += len(p) - n
+	b.data = append(b.data, b.mask.filter(p[:keep])...)
+	if keep < len(p) {
+		if b.dropped == 0 {
+			b.data = append(b.data, b.mask.cut()...)
+		}
+		b.mask.filter(p[keep:]) // dropped, but the line state goes on
+	}
+	b.total += len(p)
+	b.dropped += len(p) - keep
 }
 
 func (b *stdoutBuffer) size() int {
@@ -282,9 +301,9 @@ func (b *stdoutBuffer) take() string {
 	}
 	b.mu.Lock()
 	// An unfinished cookie line is shown now; the rest of it is hidden.
-	if len(b.mask.held) > 0 {
-		b.storeLocked([]byte(b.mask.release()))
-		b.mask.state = maskHidden
+	// After a drop it belongs to the dropped part.
+	if line := b.mask.cut(); b.dropped == 0 {
+		b.data = append(b.data, line...)
 	}
 	data, total, dropped := b.data, b.total, b.dropped
 	b.data, b.dropped = nil, 0
@@ -309,12 +328,7 @@ func (b *stdoutBuffer) take() string {
 		fmt.Fprintf(&out, "[%d bytes of binary output]\n", total)
 	} else {
 		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		text = strings.Map(func(r rune) rune {
-			if r == '\n' || r == '\t' {
-				return r
-			}
-			return printableRune(r)
-		}, strings.ReplaceAll(text, "\r", "\n"))
+		text = strings.Map(outputRune, strings.ReplaceAll(text, "\r", "\n"))
 		if text != "" {
 			for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
 				out.WriteString("| " + line + "\n")
@@ -792,6 +806,19 @@ func (s *session) rejectConn(c net.Conn) {
 // maxBytes.
 func cleanClientText(text string, maxBytes int) string {
 	return truncateBytes(strings.Map(printableRune, text), maxBytes)
+}
+
+// outputRune is the strings.Map filter of the script output. It keeps the text
+// readable: line breaks, tabs, all spaces and the zero width joiners stay.
+// Other non-printing characters, such as bidi controls, are dropped.
+func outputRune(r rune) rune {
+	switch {
+	case r == '\n' || r == '\t' || r == '\u200c' || r == '\u200d' || unicode.Is(unicode.Zs, r):
+		return r
+	case r == '\u2028' || r == '\u2029':
+		return '\n'
+	}
+	return printableRune(r)
 }
 
 // printableRune is a strings.Map filter that drops control and other

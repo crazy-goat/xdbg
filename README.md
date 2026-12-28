@@ -284,13 +284,15 @@ location=/home/me/app/src/Foo.php:42
 
 The text comes from the debugged application, not from xdbg. Each of its lines
 starts with `| `, so it cannot pass for a line of xdbg. CR and CRLF become line
-breaks. Other control and non-printing characters, except tab, are dropped. The
-size in the header counts all the bytes that the script printed.
+breaks, as do U+2028 and U+2029. Tabs, spaces and the zero width joiners
+(U+200C, U+200D) stay. Other control and non-printing characters are dropped.
+The size in the header counts the bytes that the script printed.
 
-- Only the first 64 KiB of the unread output are kept. Then the block has the
+- Only the first 64 KiB (as printed) of the unread output are kept. Then the block has the
   line `[... <N> bytes dropped ...]`. The cut does not split a UTF-8 character.
 - Output that is not valid UTF-8, or that has a NUL byte, shows as
-  `[<N> bytes of binary output]`.
+  `[<N> bytes of binary output]`. An incomplete UTF-8 character at the very end
+  of the script is not shown and not counted.
 - When a command fails, its error has the block.
 - `xdbg_status` shows `stdout_buffered=N bytes` for unread output and keeps it.
   `xdbg_pause` and the other tools keep it too. The next session drops it.
@@ -309,7 +311,7 @@ Limits:
 - xdbg masks cookie values **in the stdout block only**. A line that starts
   with `Set-Cookie:` (any case, spaces or tabs before it are allowed) shows the
   cookie name and the usual attributes: `Set-Cookie: PHPSESSID=<hidden>; path=/`.
-  Indented continuation lines of it are dropped. A line that the script prints
+  Indented lines that follow it are hidden, with one `<hidden>` line for them. A line that the script prints
   in this form is masked too, but `x Set-Cookie: …` is not. The mask protects
   against accidental exposure, not against a hostile script.
 - **All other secrets that the script sends or prints are shown**, for example

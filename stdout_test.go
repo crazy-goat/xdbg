@@ -231,7 +231,7 @@ func TestStdoutMasksCookies(t *testing.T) {
 	head := strings.Repeat("x", maxStdout-22) + "\n"
 	b.write([]byte(head + "Set-Cookie: s=secretsecretsecret; path=/\r\n"))
 	got := b.take()
-	if strings.Contains(got, "secr") || !strings.Contains(got, "\n| Set-Cookie: s=<hidden\n[... ") {
+	if strings.Contains(got, "secr") || !strings.Contains(got, "\n| Set-Cookie: s=<hidden>\n[... ") {
 		t.Errorf("cut value: %q", got[len(got)-120:])
 	}
 }
@@ -260,8 +260,8 @@ func TestStdoutCookieLines(t *testing.T) {
 		groups [][]string
 		want   []string
 	}{
-		"folded with space":   {[][]string{{"Set-Cookie: s=abc\r\n SECRET\r\n SECRET2\r\nX: y\r\n"}}, []string{"| Set-Cookie: s=<hidden>\n| X: y"}},
-		"folded with tab":     {[][]string{{"Set-Cookie: s=abc\r\n", "\tSECRET\r\nX: y"}}, []string{"| Set-Cookie: s=<hidden>\n| X: y"}},
+		"folded with space":   {[][]string{{"Set-Cookie: s=abc\r\n SECRET\r\n SECRET2\r\nX: y\r\n"}}, []string{"| Set-Cookie: s=<hidden>\n| <hidden>\n| X: y"}},
+		"folded with tab":     {[][]string{{"Set-Cookie: s=abc\r\n", "\tSECRET\r\nX: y"}}, []string{"| Set-Cookie: s=<hidden>\n| <hidden>\n| X: y"}},
 		"bare CR":             {[][]string{{"Set-Cookie: a=sec\rSECRET\nX: y"}}, []string{"| Set-Cookie: a=<hidden>\n| X: y"}},
 		"CR in attributes":    {[][]string{{"Set-Cookie: a=1; path=/\rSECRET\n"}}, []string{"| Set-Cookie: a=<hidden>; path=/"}},
 		"after a bare CR":     {[][]string{{"x\rSet-Cookie: a=SECRET\n"}}, []string{"| x\n| Set-Cookie: a=<hidden>"}},
@@ -269,7 +269,7 @@ func TestStdoutCookieLines(t *testing.T) {
 		"indented with tab":   {[][]string{{"\tset-cookie: b=SECRET\n"}}, []string{"| \tset-cookie: b=<hidden>"}},
 		"two takes": {
 			[][]string{{"Set-Cookie: s=sec"}, {"retvalue"}, {"SECRET\r\n SECRET\r\nX: y\r\n"}},
-			[]string{"| Set-Cookie: s=<hidden>", "", "| X: y"},
+			[]string{"| Set-Cookie: s=<hidden>", "", "| <hidden>\n| X: y"},
 		},
 		"split name": {
 			[][]string{{"a\n Set-Coo"}, {"kie: s=SECRET\n"}},
@@ -282,8 +282,14 @@ func TestStdoutCookieLines(t *testing.T) {
 		},
 		"controls": {
 			[][]string{{"\x1b[2Ja\x07b\u2028c\u202ed\te\x1b]0;t\x07\n"}},
-			[]string{"| [2Jabcd\te]0;t"},
+			[]string{"| [2Jab\n| cd\te]0;t"},
 		},
+		"indented text after a cookie": {
+			[][]string{{"Set-Cookie: a=1\n    code();\n  Set-Cookie: b=2\nX: y\nSet-Cookie: c=3\n z\n"}},
+			[]string{"| Set-Cookie: a=<hidden>\n| <hidden>\n| X: y\n| Set-Cookie: c=<hidden>\n| <hidden>"},
+		},
+		"spaces and joiners":     {[][]string{{"a\u00a0b\u3000c\u200cd\u200de\n"}}, []string{"| a\u00a0b\u3000c\u200cd\u200de"}},
+		"separators":             {[][]string{{"a\u2028b\u2029c\u202a\u2066d"}}, []string{"| a\n| b\n| cd"}},
 		"rune split over takes":  {[][]string{{"a\xc3"}, {"\xa9"}}, []string{"| a", "| é"}},
 		"rune split over writes": {[][]string{{"\xc3", "\xa9"}}, []string{"| é"}},
 		"only half a rune":       {[][]string{{"\xc3"}, {"\xa9"}}, []string{"", "| é"}},
@@ -291,6 +297,34 @@ func TestStdoutCookieLines(t *testing.T) {
 		if got := takes(tc.groups...); !slices.Equal(got, tc.want) {
 			t.Errorf("%s = %q; want %q", name, got, tc.want)
 		}
+	}
+}
+
+func TestStdoutCountsAgreeAtCap(t *testing.T) {
+	const tail = "\nSet-Cookie: s=SECRETVALUE\nKEEP\n"
+	for _, before := range []int{maxStdout, maxStdout - 20} {
+		b := &stdoutBuffer{}
+		b.write([]byte(strings.Repeat("x", before)))
+		b.write([]byte(tail))
+		got := b.take()
+		total := before + len(tail)
+		if !strings.HasPrefix(got, fmt.Sprintf("--- stdout (%d bytes) ---\n", total)) ||
+			!strings.Contains(got, fmt.Sprintf("\n[... %d bytes dropped ...]\n", total-maxStdout)) ||
+			strings.Contains(got, "SEC") || strings.Contains(got, "KEEP") {
+			t.Errorf("%d bytes before: %q", before, got[len(got)-120:])
+		}
+	}
+
+	// A cookie line that begins in the dropped part stays hidden after a take.
+	b := &stdoutBuffer{}
+	b.write([]byte(strings.Repeat("x", maxStdout)))
+	b.write([]byte("\nSet-Cookie: s=SEC"))
+	if got := b.take(); strings.Contains(got, "Set-Cookie") {
+		t.Errorf("dropped line shown: %q", got[len(got)-120:])
+	}
+	b.write([]byte("RET\nX: y\n"))
+	if got := b.take(); strings.Contains(got, "RET") || !strings.Contains(got, "| X: y\n") {
+		t.Errorf("after the take: %q", got)
 	}
 }
 
