@@ -87,6 +87,13 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 				t.Errorf("set_breakpoint schema is missing %q", name)
 			}
 		}
+		hv, ok := props["hit_value"].(map[string]any)
+		if !ok {
+			t.Fatalf("hit_value schema = %T", props["hit_value"])
+		}
+		if hv["type"] != "integer" || hv["minimum"] != 1 {
+			t.Errorf("hit_value schema = %v; want type integer with minimum 1", hv)
+		}
 		hc, ok := props["hit_condition"].(map[string]any)
 		if !ok {
 			t.Fatalf("hit_condition schema = %T", props["hit_condition"])
@@ -98,6 +105,30 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 		return
 	}
 	t.Fatal("tools/list has no set_breakpoint tool")
+}
+
+func TestBreakpointSchemasRequirePositiveHitValue(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	if resp.Error != nil || resp.Result == nil {
+		t.Fatalf("tools/list failed: %+v", resp)
+	}
+	found := 0
+	for _, tool := range resp.Result.(map[string]any)["tools"].([]mcpTool) {
+		switch tool.Name {
+		case "set_breakpoint", "set_exception_breakpoint", "set_function_breakpoint":
+		default:
+			continue
+		}
+		found++
+		hv, ok := tool.InputSchema["properties"].(map[string]any)["hit_value"].(map[string]any)
+		if !ok || hv["type"] != "integer" || hv["minimum"] != 1 {
+			t.Errorf("%s hit_value schema = %v; want type integer with minimum 1", tool.Name, hv)
+		}
+	}
+	if found != 3 {
+		t.Fatalf("found %d breakpoint tools, want 3", found)
+	}
 }
 
 func TestRunToLineSchemaRequiresFileAndLine(t *testing.T) {

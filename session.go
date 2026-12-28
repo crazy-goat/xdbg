@@ -1531,9 +1531,11 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 		if e.Expression != "" {
 			expr := strings.TrimSpace(e.Expression)
 			if dec, err := base64.StdEncoding.DecodeString(expr); err == nil {
-				expr = string(dec)
+				s += " if " + string(dec)
+			} else {
+				log.Printf("breakpoint %s: condition is not valid base64: %v", e.ID, err)
+				s += " if (raw: " + expr + ")"
 			}
-			s += " if " + expr
 		}
 	}
 	if e.Type != "exception" && e.HitValue > 0 {
