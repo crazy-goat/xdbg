@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
@@ -334,19 +335,22 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 
 	deadline := time.Now().Add(portWait)
 	// A port of 0 asks the OS to pick a free port, so it can never conflict with
-	// another process. Skip the lsof probe then: it is pointless and slow.
+	// another process. Skip the conflict check then.
 	_, port, portErr := net.SplitHostPort(s.dbgAddr)
 	probe := portErr != nil || port != "0"
 	for {
 		// On macOS Go sets SO_REUSEADDR, so net.Listen succeeds even when
-		// another process is already listening on the same port — we'd open a
-		// "ghost" listener that never receives connections. Probe with lsof
-		// first so we detect the conflict and wait for the port to actually be
-		// free.
-		if probe {
-			if holder := portHolder(s.dbgAddr); holder != "" {
+		// another process is listening on an overlapping address (specific vs
+		// wildcard) — we'd open a "ghost" listener that never receives
+		// connections. Check first so we detect the conflict and wait for the
+		// port to actually be free. lsof is slow, so it runs only when the
+		// cheap check finds something to confirm and name.
+		if probe && mayBeHeld(s.dbgAddr) {
+			holder, err := findHolder(s.dbgAddr, deadline)
+			// A stalled lsof cannot clear the suspicion, so the port stays busy.
+			if holder != "" || err != nil {
 				if time.Now().After(deadline) {
-					return nil, fmt.Errorf("xdebug port %s is busy (held by: %s) — another debugger is using it; wait for it to finish or stop that session", s.dbgAddr, holder)
+					return nil, busyError(s.dbgAddr, holder)
 				}
 				time.Sleep(200 * time.Millisecond)
 				continue
@@ -360,14 +364,89 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 			return nil, fmt.Errorf("listen %s: %w", s.dbgAddr, err)
 		}
 		if time.Now().After(deadline) {
-			holder := portHolder(s.dbgAddr)
-			if holder != "" {
-				return nil, fmt.Errorf("xdebug port %s is busy (held by: %s) — another debugger is using it; wait for it to finish or stop that session", s.dbgAddr, holder)
-			}
-			return nil, fmt.Errorf("xdebug port %s is busy — another debugger may be using it; wait for it to finish or stop that session", s.dbgAddr)
+			holder, _ := findHolder(s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
+			return nil, busyError(s.dbgAddr, holder)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// busyError is the error for a port another process holds; holder may be "".
+func busyError(addr, holder string) error {
+	if holder != "" {
+		return fmt.Errorf("xdebug port %s is busy (held by: %s) — another debugger is using it; wait for it to finish or stop that session", addr, holder)
+	}
+	return fmt.Errorf("xdebug port %s is busy — another debugger may be using it; wait for it to finish or stop that session", addr)
+}
+
+// mayBeHeld is the cheap check in front of lsof. It reports whether a socket may
+// already listen on an address that conflicts with addr (see conflicts). It
+// briefly listens on each such address: even with SO_REUSEADDR a second listen
+// on exactly the same address fails, while connections in TIME_WAIT do not make
+// it fail. It never connects, so a debugger holding the port sees nothing.
+func mayBeHeld(addr string) bool {
+	tcp, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		return false // net.Listen reports the bad address
+	}
+	hosts := []string{"0.0.0.0", "::"}
+	switch {
+	case tcp.IP != nil && !tcp.IP.IsUnspecified():
+		hosts = append(hosts, (&net.IPAddr{IP: tcp.IP, Zone: tcp.Zone}).String())
+	default:
+		// A wildcard listener conflicts with a holder on any local address.
+		local, err := localHosts()
+		if err != nil {
+			return true
+		}
+		hosts = append(hosts, local...)
+	}
+	for _, host := range hosts {
+		// tcp4 and tcp6 keep "0.0.0.0" and "::" apart; "tcp" would turn both
+		// into one dual-stack socket.
+		network := "tcp4"
+		if strings.Contains(host, ":") {
+			network = "tcp6"
+		}
+		ln, err := net.Listen(network, net.JoinHostPort(host, strconv.Itoa(tcp.Port)))
+		if err == nil {
+			ln.Close() //nolint:errcheck // probe listener, nothing to lose
+			continue
+		}
+		// Nobody can listen on an address or family this machine does not have.
+		if !errors.Is(err, syscall.EADDRNOTAVAIL) && !errors.Is(err, syscall.EAFNOSUPPORT) {
+			return true
+		}
+	}
+	return false
+}
+
+// localHosts lists the addresses of all network interfaces, with the zone that
+// binding a link-local IPv6 address needs.
+func localHosts() ([]string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var hosts []string
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := net.IPAddr{IP: ipNet.IP}
+			if ipNet.IP.To4() == nil && ipNet.IP.IsLinkLocalUnicast() {
+				ip.Zone = iface.Name
+			}
+			hosts = append(hosts, ip.String())
+		}
+	}
+	return hosts, nil
 }
 
 // isAddrInUse reports whether err is an "address already in use" listen error.
@@ -428,21 +507,61 @@ func isWildcardHost(host string) bool {
 	return host == "*" || host == "0.0.0.0" || host == "::"
 }
 
+const (
+	// lsofTimeout bounds one lsof run.
+	lsofTimeout = 5 * time.Second
+	// lsofGrace is the least time lsof gets to name a holder, even when
+	// portWait is (almost) used up.
+	lsofGrace = 2 * time.Second
+)
+
+// lsofCommand builds the lsof process; tests replace it.
+var lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "lsof", args...)
+}
+
+// findHolder runs portHolder with a time limit that keeps acquireListener from
+// running more than lsofGrace past deadline.
+func findHolder(addr string, deadline time.Time) (string, error) {
+	limit := min(lsofTimeout, max(time.Until(deadline), lsofGrace))
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	return portHolder(ctx, addr)
+}
+
 // portHolder uses lsof to identify the process listening on addr's port that
 // would take the connection addr's listener wants, so binding a specific
 // --listen-addr does not report a debugger on another address as busy. Returns a
 // human-readable string (COMMAND PID USER), or "" when nothing conflicts or lsof
-// is unavailable.
-func portHolder(addr string) string {
+// is unavailable. The error is non-nil only when ctx ended before lsof did.
+func portHolder(ctx context.Context, addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	out, err := exec.Command("lsof", "-nP", "-iTCP:"+port, "-sTCP:LISTEN").CombinedOutput()
-	if err != nil {
-		return ""
+	cmd := lsofCommand(ctx, "-nP", "-iTCP:"+port, "-sTCP:LISTEN")
+	cmd.WaitDelay = 100 * time.Millisecond
+
+	type result struct {
+		out []byte
+		err error
 	}
-	return portHolderFromLsof(host, string(out))
+	done := make(chan result, 1)
+	// Wait in the background: an lsof stuck in the kernel (hung mount) cannot be
+	// killed, and waiting for it here would block past the time limit.
+	go func() {
+		out, err := cmd.CombinedOutput()
+		done <- result{out, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return "", ctx.Err()
+		}
+		return portHolderFromLsof(host, string(r.out)), nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 // portHolderFromLsof picks the holder in lsof's output that would take the
