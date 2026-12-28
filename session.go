@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -779,6 +780,21 @@ func (s *session) cmdLocked(name, args string, timeout time.Duration) (*xResp, s
 	s.mu.Lock()
 	conn := s.conn
 	s.mu.Unlock()
+	return s.cmdOnLocked(conn, name, args, timeout)
+}
+
+// cmdOn is cmd bound to conn: it fails without sending anything when the reader
+// of conn is no longer running. Use it for arguments that are valid only in one
+// engine session, such as breakpoint ids.
+func (s *session) cmdOn(conn net.Conn, name, args string) (*xResp, string, error) {
+	s.seqMu.RLock()
+	defer s.seqMu.RUnlock()
+	return s.cmdOnLocked(conn, name, args, 0)
+}
+
+// cmdOnLocked is cmdLocked bound to conn. The identity check is atomic with the
+// waiter registration, and the command is written to conn only.
+func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Duration) (*xResp, string, error) {
 	if conn == nil {
 		return nil, "", fmt.Errorf("no active session")
 	}
@@ -1121,6 +1137,32 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 	return hitCond, nil
 }
 
+// addBreakpoint appends b to the pending list. In a live session it first sets
+// b in the engine, and reports applied=true with the engine id. The id is
+// recorded only while the connection that issued it is still current. If that
+// connection was replaced or ended, adopt did not see b, so it is set again on
+// the new session or stays queued.
+func (s *session) addBreakpoint(b bp) (_ bp, applied bool, _ error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.conn != nil && (s.state == "started" || s.state == "break") {
+		conn := s.conn
+		s.mu.Unlock()
+		r, _, err := s.cmdOn(conn, "breakpoint_set", b.setArgs())
+		s.mu.Lock()
+		if err != nil && (s.conn == conn || s.conn == nil) {
+			return b, false, err
+		}
+		if s.conn == conn {
+			b.id = r.ID
+			s.pending = append(s.pending, b)
+			return b, true, nil
+		}
+	}
+	s.pending = append(s.pending, b)
+	return b, false, nil
+}
+
 func (s *session) SetBreakpoint(b bp) (string, error) {
 	if b.file == "" || b.line <= 0 {
 		return "", fmt.Errorf("file and line>0 required")
@@ -1140,23 +1182,15 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 	s.nextQID++
 	b.file = cpath
 	b.qid = "q" + strconv.Itoa(s.nextQID)
-	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	if !live {
-		s.mu.Lock()
-		s.pending = append(s.pending, b)
-		s.mu.Unlock()
-		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s", b.qid, b.describe(identity), note), nil
-	}
-	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	b, applied, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
-	b.id = r.ID
-	s.mu.Lock()
-	s.pending = append(s.pending, b)
-	s.mu.Unlock()
+	if !applied {
+		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s", b.qid, b.describe(identity), note), nil
+	}
 	return fmt.Sprintf("breakpoint set id=%s %s%s", b.id, b.describe(identity), note), nil
 }
 
@@ -1180,22 +1214,14 @@ func (s *session) SetExceptionBreakpoint(name string, hitValue int, hitCond stri
 	s.mu.Lock()
 	s.nextQID++
 	b.qid = "q" + strconv.Itoa(s.nextQID)
-	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
-	if !live {
-		s.mu.Lock()
-		s.pending = append(s.pending, b)
-		s.mu.Unlock()
-		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)", name), nil
-	}
-	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	b, applied, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
-	b.id = r.ID
-	s.mu.Lock()
-	s.pending = append(s.pending, b)
-	s.mu.Unlock()
+	if !applied {
+		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)", name), nil
+	}
 	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)", b.id, name), nil
 }
 
@@ -1235,23 +1261,15 @@ func (s *session) SetFunctionBreakpoint(function, class, on string, hitValue int
 	s.mu.Lock()
 	s.nextQID++
 	b.qid = "q" + strconv.Itoa(s.nextQID)
-	live := s.conn != nil && (s.state == "started" || s.state == "break")
 	s.mu.Unlock()
 	identity := func(p string) string { return p }
-	if !live {
-		s.mu.Lock()
-		s.pending = append(s.pending, b)
-		s.mu.Unlock()
-		return fmt.Sprintf("function breakpoint queued %s (applied on next session)", b.describe(identity)), nil
-	}
-	r, _, err := s.cmd("breakpoint_set", b.setArgs())
+	b, applied, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
-	b.id = r.ID
-	s.mu.Lock()
-	s.pending = append(s.pending, b)
-	s.mu.Unlock()
+	if !applied {
+		return fmt.Sprintf("function breakpoint queued %s (applied on next session)", b.describe(identity)), nil
+	}
 	return fmt.Sprintf("function breakpoint set id=%s %s", b.id, b.describe(identity)), nil
 }
 
@@ -1303,10 +1321,10 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 		return "", fmt.Errorf("id required")
 	}
 	s.mu.Lock()
-	index, engineID := -1, id
-	for i, p := range s.pending {
+	found, qid, engineID := false, "", id
+	for _, p := range s.pending {
 		if p.qid == id || p.id == id {
-			index, engineID = i, p.id
+			found, qid, engineID = true, p.qid, p.id
 			break
 		}
 	}
@@ -1316,22 +1334,44 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 			return "", err
 		}
 	}
-	hasConn := s.conn != nil
+	conn := s.conn
+	// Without an engine command, update the list in this critical section, so
+	// adopt cannot apply the entry in between.
+	if found && (conn == nil || engineID == "") {
+		s.removePendingLocked(qid)
+		s.mu.Unlock()
+		return "removed " + id, nil
+	}
 	s.mu.Unlock()
-	if index == -1 && !hasConn {
+	if conn == nil {
 		return "", fmt.Errorf("no active session")
 	}
-	if hasConn && engineID != "" {
-		if _, _, err := s.cmd("breakpoint_remove", "-d "+engineID); err != nil {
-			return "", err
-		}
-	}
+	_, _, err := s.cmdOn(conn, "breakpoint_remove", "-d "+engineID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if index != -1 {
-		s.pending = append(s.pending[:index], s.pending[index+1:]...)
+	replaced := s.conn != nil && s.conn != conn
+	// adopt applied a still listed entry to the new engine: keep it.
+	if replaced && found && slices.ContainsFunc(s.pending, func(p bp) bool { return p.qid == qid }) {
+		return "", fmt.Errorf("session was replaced during the removal; breakpoint %s is still set, retry with %s", qid, qid)
+	}
+	if err != nil {
+		if replaced {
+			return "", fmt.Errorf("session was replaced during the removal; check breakpoint_list and retry")
+		}
+		return "", err
+	}
+	if found {
+		s.removePendingLocked(qid)
 	}
 	return "removed " + id, nil
+}
+
+// removePendingLocked drops the pending entry with handle qid, if it is still
+// listed: the list can change while s.mu is not held. Caller holds s.mu.
+func (s *session) removePendingLocked(qid string) {
+	if i := slices.IndexFunc(s.pending, func(p bp) bool { return p.qid == qid }); i >= 0 {
+		s.pending = slices.Delete(s.pending, i, i+1)
+	}
 }
 
 // BreakpointClearAll removes every breakpoint: queued (not yet applied) and
@@ -1348,14 +1388,22 @@ func (s *session) BreakpointClearAll() (string, error) {
 	}
 	pending := s.pending
 	s.pending = nil
+	conn := s.conn
 	s.mu.Unlock()
 	// If a session is active, tell the engine to drop each applied breakpoint.
+	// The ids belong to conn: a replacement engine must not receive them.
 	for _, p := range pending {
-		if p.id != "" {
-			s.cmd("breakpoint_remove", "-d "+p.id) //nolint:errcheck // best-effort cleanup
+		if conn != nil && p.id != "" {
+			s.cmdOn(conn, "breakpoint_remove", "-d "+p.id) //nolint:errcheck // best-effort cleanup
 		}
 	}
-	return fmt.Sprintf("cleared %d breakpoint(s)", len(pending)), nil
+	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if conn != nil && s.conn != nil && s.conn != conn {
+		out += "\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)"
+	}
+	return out, nil
 }
 
 // WatchAdd adds a watch expression that is evaluated after every break step.
@@ -1602,23 +1650,24 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 		return "", fmt.Errorf("run_to_line needs a paused session (state=%s)", state)
 	}
 	cpath := s.toContainer(file)
+	conn := s.conn // the temporary breakpoint id is valid only on this connection
 	s.mu.Unlock()
 	b := bp{file: cpath, line: line, temporary: true}
-	r, _, err := s.cmdLocked("breakpoint_set", b.setArgs(), 0)
+	r, _, err := s.cmdOnLocked(conn, "breakpoint_set", b.setArgs(), 0)
 	if err != nil {
 		return "", err
 	}
 	id := r.ID
-	r, _, err = s.cmdLocked("run", "", 0)
+	r, _, err = s.cmdOnLocked(conn, "run", "", 0)
 	// Remove the temporary breakpoint whenever the session is still paused,
 	// also when run returned an error: Xdebug leaves it disabled after a hit
 	// and still armed when another breakpoint stopped first.
 	if id != "" {
 		s.mu.Lock()
-		paused := s.conn != nil && (s.state == "break" || s.state == "started")
+		paused := s.conn == conn && (s.state == "break" || s.state == "started")
 		s.mu.Unlock()
 		if paused {
-			_, _, _ = s.cmdLocked("breakpoint_remove", "-d "+id, 0)
+			_, _, _ = s.cmdOnLocked(conn, "breakpoint_remove", "-d "+id, 0)
 		}
 	}
 	if err != nil {

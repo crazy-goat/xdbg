@@ -372,12 +372,17 @@ The tool rejects an empty id without a state change.
 Engine ids must contain only ASCII digits; known local handles such as `q1` remain valid.
 An unknown numeric id goes to the engine if a session is active; otherwise, it returns an error.
 Returns `removed <id>` on success. Call `xdbg_breakpoint_list` first to find the id or handle.
+If a new session replaces the current one during the removal, the call can return
+`session was replaced during the removal; breakpoint <qid> is still set, retry with <qid>`.
 
 ### `xdbg_breakpoint_clear()`
 Removes every breakpoint: queued (not yet applied) and applied (active in
 the engine). Safe to call with or without an active session. Use it to reset
 state between debugging scenarios. Returns the number of breakpoints cleared.
 An invalid engine id returns an error before xdbg clears the local queue.
+Engine ids are sent only to the session that issued them. If a new session
+replaces it during the clear, the reply adds a note, and the breakpoints of
+the new session stay.
 
 ### `xdbg_watch_add(string expression)`
 Adds a watch expression and returns `watch <id> added: <expr>`. xdbg evaluates
