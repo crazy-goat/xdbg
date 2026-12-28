@@ -491,8 +491,8 @@ type session struct {
 	// holds it for reading from its copy of the list until it is published,
 	// and every change of the list holds it for writing (see lockList).
 	setupMu sync.RWMutex
-	// setupStepTimeout limits each feature and breakpoint command of a setup;
-	// handshakeTimeout limits the whole handshake. Guarded by mu.
+	// setupStepTimeout limits each feature and breakpoint command of a setup.
+	// Guarded by mu.
 	setupStepTimeout time.Duration
 
 	// Time limits and the lsof process. newSession sets them; only tests change
@@ -828,7 +828,7 @@ func lsofCommand(ctx context.Context, args ...string) *exec.Cmd {
 // findHolder runs portHolder with a time limit that keeps acquireListener from
 // running more than s.lsofGrace past deadline.
 func (s *session) findHolder(addr string, deadline time.Time) (string, error) {
-	limit := max(min(lsofTimeout, time.Until(deadline)), s.lsofGrace)
+	limit := min(lsofTimeout, max(time.Until(deadline), s.lsofGrace))
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	return s.portHolder(ctx, addr)

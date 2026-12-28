@@ -167,7 +167,6 @@ func TestAcquireListenerBusyMessageNamesHolder(t *testing.T) {
 	addr := holder.Addr().String()
 	s := newSession("/l", "/d")
 	s.dbgAddr = addr
-	s.lsofGrace = loadedLsofGrace
 	calls := stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "printf", "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nphpstorm 42 dev 3u IPv4 1 0t0 TCP %s (LISTEN)\n", addr)
 	})
