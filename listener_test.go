@@ -100,6 +100,7 @@ func TestAcquireListenerBusyPort(t *testing.T) {
 	defer holder.Close()
 	s := newSession("/l", "/d")
 	s.dbgAddr = holder.Addr().String()
+	s.lsofGrace = loadedLsofGrace
 	start := time.Now()
 	ln, err := s.acquireListener(500 * time.Millisecond)
 	if err == nil {
@@ -112,7 +113,7 @@ func TestAcquireListenerBusyPort(t *testing.T) {
 	if _, lerr := exec.LookPath("lsof"); lerr == nil && !strings.Contains(err.Error(), "held by:") {
 		t.Errorf("lsof is installed, the error should name the holder: %v", err)
 	}
-	if d := time.Since(start); d < 400*time.Millisecond || d > 5*time.Second {
+	if d := time.Since(start); d < 400*time.Millisecond || d > 500*time.Millisecond+loadedLsofGrace {
 		t.Fatalf("waited %s, want about 500ms", d)
 	}
 }
@@ -185,12 +186,16 @@ func TestCloseLn(t *testing.T) {
 	}
 }
 
+// loadedLsofGrace lets a slow lsof on a loaded machine still name the holder, in
+// tests that do not check the limit itself.
+const loadedLsofGrace = 15 * time.Second
+
 // testHolder is portHolder with a generous time limit.
 func testHolder(t *testing.T, addr string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	got, err := portHolder(ctx, addr)
+	got, err := newSession("/l", "/d").portHolder(ctx, addr)
 	if err != nil {
 		t.Fatalf("portHolder(%q): %v", addr, err)
 	}

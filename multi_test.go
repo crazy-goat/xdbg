@@ -683,16 +683,14 @@ func TestStepWithBusyPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer holder.Close()
-	old := lsofCommand
-	lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
-		t.Error("lsof was run")
-		return old(ctx, args...)
-	}
-	t.Cleanup(func() { lsofCommand = old })
 	logs := captureLog(t)
 	s, eng := newActiveSession(t, "break")
 	s.maxSessions = 3
 	s.dbgAddr = holder.Addr().String()
+	s.lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+		t.Error("lsof was run")
+		return lsofCommand(ctx, args...)
+	}
 	step := func() {
 		t.Helper()
 		got := callAsync(func() (string, error) { return s.step("step_over", false) })

@@ -12,13 +12,10 @@ import (
 	"time"
 )
 
-// stubLsof replaces lsof for one test and returns the number of runs so far.
-func stubLsof(t *testing.T, cmd func(ctx context.Context, args ...string) *exec.Cmd) *int {
-	t.Helper()
-	orig := lsofCommand
-	t.Cleanup(func() { lsofCommand = orig })
+// stubLsof replaces lsof for s and returns the number of runs so far.
+func stubLsof(s *session, cmd func(ctx context.Context, args ...string) *exec.Cmd) *int {
 	calls := new(int)
-	lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+	s.lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
 		*calls++
 		return cmd(ctx, args...)
 	}
@@ -46,7 +43,6 @@ func portOf(t *testing.T, ln net.Listener) string {
 }
 
 func TestAcquireListenerFreePortSkipsLsof(t *testing.T) {
-	calls := stubLsof(t, lsofCommand)
 	for _, host := range []string{"127.0.0.1", "0.0.0.0", "::1", "::", "localhost", ""} {
 		t.Run(host, func(t *testing.T) {
 			tmp := listenOrSkip(t, "tcp", host)
@@ -54,22 +50,22 @@ func TestAcquireListenerFreePortSkipsLsof(t *testing.T) {
 			tmp.Close()
 			s := newSession("/l", "/d")
 			s.dbgAddr = addr
+			calls := stubLsof(s, lsofCommand)
 			ln, err := s.acquireListener(0)
 			if err != nil {
 				t.Fatalf("acquireListener(%q) = %v", addr, err)
 			}
 			ln.Close()
+			if *calls != 0 {
+				t.Fatalf("lsof ran %d times on a free port, want 0", *calls)
+			}
 		})
-	}
-	if *calls != 0 {
-		t.Fatalf("lsof ran %d times on free ports, want 0", *calls)
 	}
 }
 
 // Connections of the previous session linger in TIME_WAIT on the same port; they
 // are not a holder.
 func TestAcquireListenerAfterTimeWaitSkipsLsof(t *testing.T) {
-	calls := stubLsof(t, lsofCommand)
 	for _, host := range []string{"127.0.0.1", "0.0.0.0"} {
 		t.Run(host, func(t *testing.T) {
 			old := listenOrSkip(t, "tcp", host)
@@ -92,15 +88,16 @@ func TestAcquireListenerAfterTimeWaitSkipsLsof(t *testing.T) {
 
 			s := newSession("/l", "/d")
 			s.dbgAddr = addr
+			calls := stubLsof(s, lsofCommand)
 			ln, err := s.acquireListener(0)
 			if err != nil {
 				t.Fatalf("acquireListener = %v", err)
 			}
 			ln.Close()
+			if *calls != 0 {
+				t.Fatalf("lsof ran %d times, want 0", *calls)
+			}
 		})
-	}
-	if *calls != 0 {
-		t.Fatalf("lsof ran %d times, want 0", *calls)
 	}
 }
 
@@ -114,10 +111,10 @@ func TestAcquireListenerPermissionErrorIsNotBusy(t *testing.T) {
 	} else if !errors.Is(err, syscall.EACCES) {
 		t.Skipf("want a permission error, got %v", err)
 	}
-	calls := stubLsof(t, func(ctx context.Context, _ ...string) *exec.Cmd {
+	s := newSession("/l", "/d")
+	calls := stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "false")
 	})
-	s := newSession("/l", "/d")
 	s.dbgAddr = addr
 	ln, err := s.acquireListener(0)
 	if err == nil {
@@ -168,11 +165,12 @@ func TestMayBeHeldLinkLocalZone(t *testing.T) {
 func TestAcquireListenerBusyMessageNamesHolder(t *testing.T) {
 	holder := listenOrSkip(t, "tcp", "127.0.0.1")
 	addr := holder.Addr().String()
-	calls := stubLsof(t, func(ctx context.Context, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "printf", "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nphpstorm 42 dev 3u IPv4 1 0t0 TCP %s (LISTEN)\n", addr)
-	})
 	s := newSession("/l", "/d")
 	s.dbgAddr = addr
+	s.lsofGrace = loadedLsofGrace
+	calls := stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "printf", "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nphpstorm 42 dev 3u IPv4 1 0t0 TCP %s (LISTEN)\n", addr)
+	})
 	_, err := s.acquireListener(0)
 	want := "xdebug port " + addr + " is busy (held by: phpstorm (pid=42 user=dev)) — another debugger is using it; wait for it to finish or stop that session"
 	if err == nil || err.Error() != want {
@@ -187,11 +185,11 @@ func TestAcquireListenerBusyMessageNamesHolder(t *testing.T) {
 // much past portWait, and must not turn a held port into a free one.
 func TestAcquireListenerStalledLsof(t *testing.T) {
 	holder := listenOrSkip(t, "tcp", "127.0.0.1")
-	grace := lsofGrace
-	t.Cleanup(func() { lsofGrace = grace })
-	lsofGrace = 200 * time.Millisecond
+	s := newSession("/l", "/d")
+	s.dbgAddr = holder.Addr().String()
+	s.lsofGrace = 200 * time.Millisecond
 	stalled := make(chan *os.Process, 1)
-	calls := stubLsof(t, func(ctx context.Context, _ ...string) *exec.Cmd {
+	calls := stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, "sleep", "60")
 		// Model an lsof that cannot be killed: acquireListener must not wait for
 		// it. WaitDelay would kill it 100ms later, but the test binary may exit
@@ -210,8 +208,6 @@ func TestAcquireListenerStalledLsof(t *testing.T) {
 			t.Error("the stalled lsof was never cancelled")
 		}
 	})
-	s := newSession("/l", "/d")
-	s.dbgAddr = holder.Addr().String()
 	portWait := 100 * time.Millisecond
 	start := time.Now()
 	ln, err := s.acquireListener(portWait)
@@ -223,7 +219,7 @@ func TestAcquireListenerStalledLsof(t *testing.T) {
 	if !strings.Contains(err.Error(), "is busy — another debugger may be using it") {
 		t.Fatalf("err = %v", err)
 	}
-	if limit := portWait + lsofGrace + time.Second; elapsed > limit {
+	if limit := portWait + s.lsofGrace + time.Second; elapsed > limit {
 		t.Fatalf("acquireListener took %s, want under %s", elapsed, limit)
 	}
 	if *calls != 1 {
@@ -256,20 +252,21 @@ func TestAcquireListenerDifferingAddresses(t *testing.T) {
 			holder := listenOrSkip(t, tt.network, tt.holder)
 			port := portOf(t, holder)
 			addr := net.JoinHostPort(tt.bind, port)
+			s := newSession("/l", "/d")
+			s.dbgAddr = addr
+			s.lsofGrace = loadedLsofGrace
 			if tt.realLsof {
 				if _, err := exec.LookPath("lsof"); err != nil {
 					t.Skip("lsof not installed")
 				}
 			} else {
-				stubLsof(t, func(ctx context.Context, _ ...string) *exec.Cmd {
+				stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
 					return exec.CommandContext(ctx, "printf", "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nholder 42 dev 3u IPv4 1 0t0 TCP %s (LISTEN)\n", tt.lsofName+":"+port)
 				})
 			}
 			if tt.busy && !mayBeHeld(addr) {
 				t.Fatalf("mayBeHeld(%q) = false with a conflicting holder", addr)
 			}
-			s := newSession("/l", "/d")
-			s.dbgAddr = addr
 			ln, err := s.acquireListener(0)
 			if err == nil {
 				ln.Close()

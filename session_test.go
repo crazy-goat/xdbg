@@ -1711,11 +1711,8 @@ func TestListenWaitSlowHandshakeAfterTimeout(t *testing.T) {
 }
 
 func TestListenWaitStuckEngine(t *testing.T) {
-	oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
-	handshakeTimeout, handshakeGrace = 200*time.Millisecond, 0
-	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
-
 	s := newSession("/l", "/d")
+	s.handshakeTimeout, s.handshakeGrace = 200*time.Millisecond, 0
 	s.dbgAddr = "127.0.0.1:0"
 	requireConnected := stuckEngine(t, s)
 
@@ -1725,7 +1722,7 @@ func TestListenWaitStuckEngine(t *testing.T) {
 
 	requireConnected()
 	assertHandshakeTimeout(t, err)
-	if elapsed > engineWindow+handshakeTimeout+2*time.Second {
+	if elapsed > engineWindow+s.handshakeTimeout+2*time.Second {
 		t.Fatalf("ListenWait took %s; a stuck engine must not block forever", elapsed)
 	}
 	assertNoOrphan(t, s, err)
@@ -1751,11 +1748,8 @@ func TestRunCommandSlowHandshakeAfterTimeout(t *testing.T) {
 }
 
 func TestRunCommandStuckEngine(t *testing.T) {
-	oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
-	handshakeTimeout, handshakeGrace = 200*time.Millisecond, 0
-	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
-
 	s := newSession("/l", "/d")
+	s.handshakeTimeout, s.handshakeGrace = 200*time.Millisecond, 0
 	s.dbgAddr = "127.0.0.1:0"
 	s.containerExec = "exec sleep 1.5 #" // an early exit would shorten the window
 	requireConnected := stuckEngine(t, s)
@@ -1766,7 +1760,7 @@ func TestRunCommandStuckEngine(t *testing.T) {
 
 	requireConnected()
 	assertHandshakeTimeout(t, err)
-	if elapsed > engineWindow+handshakeTimeout+2*time.Second {
+	if elapsed > engineWindow+s.handshakeTimeout+2*time.Second {
 		t.Fatalf("RunCommand took %s; a stuck engine must not block forever", elapsed)
 	}
 	assertNoOrphan(t, s, err)
