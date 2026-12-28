@@ -242,9 +242,12 @@ Example: script A calls endpoint B over HTTP, and the bug is in B.
 6. `stack`, `context`, `eval`, `step_over`. Then `run` until the reply shows
    `(script finished)`.
 7. **`stop {session: 2}`.** A finished script keeps its request open until you
-   stop it. A stays blocked until then.
+   stop it. A stays blocked until then. Xdebug can close a session by itself,
+   for example after an uncaught exception. When a reply says
+   `session 2 ended`, do not stop it.
 8. `status`. `last_run: …` shows where A stopped. While it shows
-   `state=running`, call `status` again.
+   `state=running`, call `status` again. If it stays `running`, the script
+   still runs or waits. `stop` or `detach` ends it.
 9. Drive A, then `stop`. Make sure that `sessions_list` shows
    `(no live sessions)`.
 

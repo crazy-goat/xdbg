@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -113,7 +114,7 @@ func newMCP(s *session) *mcpServer {
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
-		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break. When the script calls another PHP process (sub-request) that stops at a breakpoint, run and step_* return early; the reply names the next call.", obj(stepLocalsSchema())},
+		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break. When the script calls another PHP process (sub-request) that stops at a breakpoint, run, step_* and run_to_line return early; the reply names the next call.", obj(stepLocalsSchema())},
 		{"run_to_line", "Continue a paused session (state started or break) until the given host file and line. Uses a temporary breakpoint and removes it afterwards, so no permanent breakpoint is left behind. Another breakpoint can stop execution first; the reply then shows that location and a note. Returns the state and location (file:line).", obj(map[string]any{
 			"file": prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line": prop("integer", "1-based line"),
@@ -153,7 +154,7 @@ func newMCP(s *session) *mcpServer {
 	}
 	for _, tool := range t {
 		if sessionTools[tool.Name] {
-			desc := "session id from sessions_list; missing or 0 = the active session"
+			desc := "session id from sessions_list (a positive integer, also as a string); missing or 0 = the active session"
 			if tool.Name == "breakpoint_remove" {
 				desc = "breakpoints are global: with several live sessions this is an error, so omit it"
 			}
@@ -161,6 +162,10 @@ func newMCP(s *session) *mcpServer {
 		}
 	}
 	return &mcpServer{sess: s, tools: t}
+}
+
+func (m *mcpServer) hasTool(name string) bool {
+	return slices.ContainsFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
 }
 
 // sessionTools are the tools that act on one session and take `session`.
@@ -172,7 +177,8 @@ var sessionTools = map[string]bool{
 }
 
 // sessionArg reads the `session` argument; 0, also when missing, is the active
-// session. Any other value that is not a positive integer is an error, so that a
+// session. A string with such a number works too, as for the other integer
+// arguments. Any other value that is not a positive integer is an error, so that a
 // wrong value never acts on the active session.
 func sessionArg(a map[string]any) (int, error) {
 	n := -1
@@ -191,7 +197,8 @@ func sessionArg(a map[string]any) (int, error) {
 		}
 	}
 	if n < 0 {
-		return 0, fmt.Errorf("session must be a positive integer (see sessions_list), got %#v", a["session"])
+		got, _ := json.Marshal(a["session"]) //nolint:errcheck // the value came from JSON
+		return 0, fmt.Errorf("session must be a positive integer (see sessions_list), got %s", got)
 	}
 	return n, nil
 }
@@ -296,6 +303,18 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	s := m.sess
 	id := 0
+	// A tool that does not take `session` must not act on every session when the
+	// caller means one.
+	if a["session"] != nil && !sessionTools[name] && name != "session_select" && m.hasTool(name) {
+		why := ""
+		switch {
+		case strings.Contains(name, "breakpoint"):
+			why = ": breakpoints are global"
+		case strings.HasPrefix(name, "watch_"):
+			why = ": watches are global"
+		}
+		return "", fmt.Errorf("%s takes no session%s; call it again without session", name, why)
+	}
 	if sessionTools[name] || name == "session_select" {
 		var err error
 		if id, err = sessionArg(a); err != nil {

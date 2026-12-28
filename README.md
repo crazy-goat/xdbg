@@ -286,8 +286,9 @@ the call still works, but no process can join; only the log says so.
   `run_to_line`, `pause`, `stack`, `context`, `eval`, `property_get`,
   `property_set`, `detach`, `stop`, `breakpoint_list`, `breakpoint_remove` and
   `watch_list`. Missing or 0 means the active session. `session` does not change
-  which session is active. Another value that is not a positive integer is an
-  error. An unknown number returns `no session 5 (live: 1, 2)`, or
+  which session is active. A string with a number, such as `"2"`, also works.
+  Another value that is not a positive integer is an error. The other tools
+  return an error when `session` is set. An unknown number returns `no session 5 (live: 1, 2)`, or
   `no session 5 (no live sessions)`.
 - With more than one session, the results of `run`, `step_*`, `run_to_line`,
   `pause`, `stack` and `breakpoint_list` have a `session=N` line.
@@ -304,7 +305,9 @@ the call still works, but no process can join; only the log says so.
 - **A finished script keeps its request open until `xdbg_stop` or
   `xdbg_detach`** (checked with Xdebug 3.3.2). So the caller of a sub-request
   waits until you stop the session of the sub-request. The reply of `run` says
-  so. When the first session has stopped in the meantime, `xdbg_status` shows
+  so. Xdebug can close a session by itself, for example after an uncaught
+  exception. Then the next command for it returns `session N ended: …`, and it
+  needs no `stop`. When the first session has stopped in the meantime, `xdbg_status` shows
   the result once, as `last_run: …`. Its script output comes with its next
   result.
 - `xdbg_request`, `xdbg_listen` and `xdbg_run_command` follow their first
@@ -323,8 +326,9 @@ the call still works, but no process can join; only the log says so.
 
 - Breakpoints apply to all sessions. With more than one session, xdbg shows and
   accepts only the handle (`q1`) as the breakpoint id, because two engines can use
-  the same engine id. A session whose script runs does not get a change; the reply
-  says so.
+  the same engine id. When you set a breakpoint while the script of a session
+  runs, that session does not get it; the reply says so. When you remove one
+  then, that session keeps it; the reply says so too.
 - Breakpoints are global, so `xdbg_breakpoint_remove` removes from every
   session. With more than one session, it returns an error when `session` is
   set.
@@ -373,7 +377,8 @@ The reply of call 4:
 ```
 
 Call 5 is not necessary here, because session 2 is already active. When call 9
-shows `state=running` and no `last_run`, call `status` again.
+shows `state=running` and no `last_run`, call `status` again. If it stays
+`running`, the script still runs or waits; `stop` or `detach` ends it.
 
 Cost and limits:
 

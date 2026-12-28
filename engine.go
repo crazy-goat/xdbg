@@ -97,7 +97,10 @@ type engineConn struct {
 	// command failed without its reply (skipped-packet limit or malformed
 	// packet).
 	contTx int
-	ended  bool // stop or detach has ended it; guarded by mu
+	ended  bool // stop or detach ends it; guarded by mu
+	// settled is closed when the goroutine of the last run or step is done with
+	// the connection; guarded by mu.
+	settled chan struct{}
 }
 
 // engineBP is the result of breakpoint_set in one engine.

@@ -3,7 +3,6 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func callTool(m *mcpServer, name string, args map[string]any) <-chan string {
@@ -119,6 +118,28 @@ func TestBreakpointToolsWithSession(t *testing.T) {
 	if got := await(t, list); got != "session=2\nid=q1 enabled /l/b.php:4 hits=1\n" {
 		t.Errorf("list = %q", got)
 	}
+	for tool, want := range map[string]string{
+		"breakpoint_clear": "breakpoint_clear takes no session: breakpoints are global; call it again without session",
+		"set_breakpoint":   "set_breakpoint takes no session: breakpoints are global; call it again without session",
+		"watch_add":        "watch_add takes no session: watches are global; call it again without session",
+		"sessions_list":    "sessions_list takes no session; call it again without session",
+	} {
+		args := map[string]any{"session": float64(2), "file": "c.php", "line": float64(1), "expression": "$a"}
+		if _, err := m.call(tool, args); err == nil || err.Error() != want {
+			t.Errorf("%s = %v", tool, err)
+		}
+	}
+	if got, err := m.call("breakpoint_list", nil); err != nil || !strings.HasPrefix(got, "id=q1 /l/b.php:4\n(all") {
+		t.Errorf("list after refused calls = %q, %v", got, err)
+	}
+	if got, err := m.call("watch_list", nil); err != nil || got != "(no watches)" {
+		t.Errorf("watches after refused calls = %q, %v", got, err)
+	}
+	select {
+	case cmd := <-b.cmds:
+		t.Errorf("engine got %q", cmd)
+	default:
+	}
 }
 
 // With one session, `session` changes nothing and no result names a session.
@@ -165,30 +186,91 @@ func TestStatusAfterStopHidesStdout(t *testing.T) {
 	}
 }
 
-// A run that returned early and was then stopped leaves no last_run.
+// The connection closes on stop, which ends the pending run: its error is not a
+// last_run, and no output is announced.
 func TestStoppedRunLeavesNoLastRun(t *testing.T) {
 	s, a := pausedA(t, 3)
+	c, err := s.pick(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stdout = &stdoutBuffer{}
+	c.stdout.write([]byte("out"))
 	run := callAsync(func() (string, error) { return s.step("run", false) })
 	a.next("run")
 	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
 	b := dialMulti(t, listenerAddr(s), "b.php")
 	b.breakAt(b.next("run"), "b.php", "4")
 	await(t, run)
-	c, err := s.pick(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop := callTool(newMCP(s), "stop", map[string]any{"session": float64(1)})
-	a.stopped()
-	await(t, stop)
-	// The abandoned run stores its result after it lets go of the gate. The
-	// sleep can only hide a failure, never cause one.
-	c.seqMu.Lock()
-	defer c.seqMu.Unlock()
-	time.Sleep(50 * time.Millisecond)
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lastRun != "" {
-		t.Errorf("lastRun = %q", c.lastRun)
+	settled := c.settled
+	c.mu.Unlock()
+	// Session 1 goes last, so that status reports it.
+	stopB := callAsync(s.Stop)
+	b.stopped()
+	await(t, stopB)
+	stopA := callAsync(s.Stop)
+	a.next("stop")
+	_ = a.conn.Close()
+	await(t, stopA)
+	await(t, settled)
+	if got := s.Status(); got != "state=no session\nlocation=-\nbreakpoints=1" {
+		t.Errorf("status = %q", got)
+	}
+}
+
+func TestRefusalNamesTheSession(t *testing.T) {
+	s, a, cmd, _, run := runningA(t, 3)
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	await(t, run)
+	_, err := newMCP(s).call("step_over", map[string]any{"session": float64(1)})
+	if err == nil || err.Error() != "step_over: session 1: "+runningErr {
+		t.Errorf("step_over = %v", err)
+	}
+	select {
+	case got := <-a.cmds:
+		t.Errorf("engine got %q after %q", got, cmd)
+	default:
+	}
+}
+
+// The early return says that an exception stopped the other session.
+func TestEarlyReturnNamesTheException(t *testing.T) {
+	s, _, _, _, run := runningA(t, 3)
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	b.reply(b.next("run"), `<response xmlns:xdebug="https://xdebug.org/dbgp/xdebug" command="run" status="break" reason="ok">`+
+		`<xdebug:message filename="file:///d/b.php" lineno="4" exception="RuntimeException"><![CDATA[boom]]></xdebug:message></response>`)
+	want := "session 1 still running; session 2 paused at /l/b.php:4\nexception=RuntimeException: boom\n"
+	if got := await(t, run); !strings.HasPrefix(got, want) {
+		t.Errorf("run = %q; want prefix %q", got, want)
+	}
+}
+
+// Xdebug can close a session by itself: the reply says that no stop is needed.
+func TestSessionClosedByTheEngine(t *testing.T) {
+	s, a, b := twoSessions(t)
+	run := callTool(newMCP(s), "run", map[string]any{"session": float64(2)})
+	b.next("run")
+	_ = b.conn.Close()
+	got := await(t, run)
+	if !strings.HasPrefix(got, "error: session 2 ended: ") || !strings.HasSuffix(got, "; it is closed and needs no stop; the active session is now 1") {
+		t.Errorf("run = %q", got)
+	}
+	_ = a.conn.Close()
+}
+
+func TestFinishedSessionErrorNamesStop(t *testing.T) {
+	s, _, b := twoSessions(t)
+	m := newMCP(s)
+	run := callTool(m, "run", map[string]any{"session": float64(2)})
+	b.finishRun(b.next("run"))
+	await(t, run)
+	for tool, command := range map[string]string{"stack": "stack_get", "context": "context_get"} {
+		got := callTool(m, tool, map[string]any{"session": float64(2)})
+		b.reply(b.next(command), `<response command="`+command+`"><error code="5"><message>command is not available</message></error></response>`)
+		if out := await(t, got); !strings.HasSuffix(out, "; the script of session 2 has finished: call stop with session=2") {
+			t.Errorf("%s = %q", tool, out)
+		}
 	}
 }

@@ -381,7 +381,8 @@ func TestContinuationReturnsWhenOtherSessionPauses(t *testing.T) {
 			}
 			stop := callAsync(s.Stop)
 			b.stopped()
-			if got := await(t, stop); got != "stopped\nactive session is now 1 (state=running)\ncall status for its result; while it shows state=running, call status again" {
+			if got := await(t, stop); got != "stopped\nactive session is now 1 (state=running)\ncall status for its result; while it shows state=running, call status again. "+
+				"If it stays running, the script still runs or waits: stop or detach with session=1 ends it" {
 				t.Errorf("stop = %q", got)
 			}
 			a.breakAt(cmdA, "a.php", "8")
@@ -423,7 +424,7 @@ func TestStopDuringRunWithTwoSessions(t *testing.T) {
 	if got := await(t, stop); got != "stopped\nactive session is now 2 (state=break)" {
 		t.Errorf("stop = %q", got)
 	}
-	if got := await(t, run); !strings.HasPrefix(got, "error: session 1 ended: ") || !strings.HasSuffix(got, "; the active session is now 2") {
+	if got := await(t, run); !strings.HasPrefix(got, "error: session 1 ended: ") || !strings.HasSuffix(got, "; it is closed and needs no stop; the active session is now 2") {
 		t.Errorf("run = %q", got)
 	}
 	_ = b.conn.Close()

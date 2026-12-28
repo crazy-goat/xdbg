@@ -867,8 +867,9 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 		out string
 		err error
 	}
+	settled := make(chan struct{})
 	c.mu.Lock()
-	c.lastRun = ""
+	c.lastRun, c.settled = "", settled
 	c.mu.Unlock()
 	w := s.watchPauses(c, since)
 	defer s.release(w)
@@ -876,6 +877,7 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 	done := make(chan result, 1)
 	abandoned := false // guarded by s.mu
 	go func() {
+		defer close(settled)
 		out, err := body()
 		unlock()
 		s.mu.Lock()
@@ -916,7 +918,11 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r.err != nil && !c.live() && c.id != 0 && s.cur.live() {
-		return r.out, false, fmt.Errorf("session %d ended: %w; the active session is now %d", c.id, r.err, s.cur.id)
+		next := ""
+		if s.cur.currentState() == "running" {
+			next = "; call status for its result"
+		}
+		return r.out, false, fmt.Errorf("session %d ended: %w; it is closed and needs no stop; the active session is now %d%s", c.id, r.err, s.cur.id, next)
 	}
 	if w.conn != nil && w.conn.live() && w.conn.currentState() == "break" {
 		note := s.pausedNoteLocked(w.conn)
@@ -933,6 +939,9 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 func (s *session) pausedNoteLocked(c *engineConn) string {
 	c.mu.Lock()
 	note := fmt.Sprintf("session %d paused at %s", c.id, c.location())
+	if exception := c.exceptionLocked(200); exception != "" {
+		note += "\n" + strings.ReplaceAll(exception, "\n", " ")
+	}
 	c.mu.Unlock()
 	if c == s.cur {
 		return note + fmt.Sprintf("\nsession %d is now the active session: call stack, context or run/step to drive it; sessions_list shows all sessions", c.id)

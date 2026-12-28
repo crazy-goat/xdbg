@@ -1903,6 +1903,31 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 	return s
 }
 
+// exceptionLocked is the exception= line of the current stop, or "". The
+// message is cut at maxMsg bytes. The caller holds c.mu.
+func (c *engineConn) exceptionLocked(maxMsg int) string {
+	if c.excClass == "" {
+		return ""
+	}
+	out := "exception=" + c.excClass
+	if c.excCode != "" {
+		out += " (code " + c.excCode + ")"
+	}
+	if c.excMsg != "" {
+		out += ": " + truncateBytes(c.excMsg, maxMsg)
+	}
+	return out
+}
+
+// finishedHint adds the next step to the engine error of a finished script, when
+// there are several sessions.
+func (s *session) finishedHint(c *engineConn, err error) error {
+	if s.multi() && c.currentState() == "stopping" {
+		return fmt.Errorf("%w; the script of session %d has finished: call stop with session=%d", err, c.id, c.id)
+	}
+	return err
+}
+
 // stepOutputLocked renders the state, reason, location, exception details,
 // fired breakpoint, return value and script-finished marker of a step/run
 // response. With several sessions the fired breakpoint shows its handle. The
@@ -1913,14 +1938,8 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	if multi {
 		out += fmt.Sprintf("\nsession=%d", c.id)
 	}
-	if c.excClass != "" {
-		out += "\nexception=" + c.excClass
-		if c.excCode != "" {
-			out += " (code " + c.excCode + ")"
-		}
-		if c.excMsg != "" {
-			out += ": " + truncateBytes(c.excMsg, 500)
-		}
+	if exception := c.exceptionLocked(500); exception != "" {
+		out += "\n" + exception
 	}
 	if len(r.Breakpoints) == 1 {
 		id := r.Breakpoints[0].ID
@@ -2105,7 +2124,7 @@ func (s *session) stackOf(id int) (string, error) {
 	defer unlock()
 	r, _, err := c.send("stack_get", "", 0)
 	if err != nil {
-		return "", err
+		return "", s.finishedHint(c, err)
 	}
 	several := s.multi()
 	c.mu.Lock()
@@ -2164,7 +2183,7 @@ func (s *session) contextOf(id, stackDepth, context int) (string, error) {
 	}
 	r, _, err := c.send("context_get", args, 0)
 	if err != nil {
-		return "", err
+		return "", s.finishedHint(c, err)
 	}
 	var b strings.Builder
 	for _, p := range r.Props {
@@ -2309,6 +2328,12 @@ func (s *session) end(id int, name, done string) (string, error) {
 	wasActive := c == s.cur
 	several := s.multiLocked()
 	s.mu.Unlock()
+	// Set before the command: its EOF can end a pending run, whose result must
+	// not come back as last_run. A failed command changes nothing here, because
+	// the connection is dropped in every case.
+	c.mu.Lock()
+	c.ended, c.lastRun = true, ""
+	c.mu.Unlock()
 	// It does not take seqMu: control commands must not wait behind a hung
 	// multi-command sequence or a pending run.
 	if _, _, err := c.send(name, "", controlTimeout); err != nil {
@@ -2316,9 +2341,6 @@ func (s *session) end(id int, name, done string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c.mu.Lock()
-	c.ended = true
-	c.mu.Unlock()
 	if c.live() {
 		s.dropConnLocked(c)
 	} else if c == s.cur {
@@ -2331,7 +2353,8 @@ func (s *session) end(id int, name, done string) (string, error) {
 		done += fmt.Sprintf("\nactive session is now %d (state=%s)", s.cur.id, state)
 		// Nobody waits for this session: its run returned early.
 		if state == "running" || lastRun != "" {
-			done += "\ncall status for its result; while it shows state=running, call status again"
+			done += fmt.Sprintf("\ncall status for its result; while it shows state=running, call status again. "+
+				"If it stays running, the script still runs or waits: stop or detach with session=%d ends it", s.cur.id)
 		}
 	}
 	return done, nil
