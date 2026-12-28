@@ -2261,6 +2261,17 @@ func TestDetachClearsLocation(t *testing.T) {
 	}
 }
 
+// assertDropped reads under mu: the reader may still drop the session when the
+// command has already returned.
+func assertDropped(t *testing.T, s *session) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != "no session" || s.conn != nil || s.location() != "-" {
+		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
+	}
+}
+
 func TestRawLockedWriteErrorClearsLocation(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.file, s.line = "/l/t.php", 5
@@ -2270,9 +2281,7 @@ func TestRawLockedWriteErrorClearsLocation(t *testing.T) {
 	if err == nil {
 		t.Fatal("command write error = nil, want a closed-connection error")
 	}
-	if s.state != "no session" || s.conn != nil || s.location() != "-" {
-		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
-	}
+	assertDropped(t, s)
 }
 
 func TestRawLockedReadErrorClearsLocation(t *testing.T) {
@@ -2287,9 +2296,7 @@ func TestRawLockedReadErrorClearsLocation(t *testing.T) {
 	if err == nil {
 		t.Fatal("command read error = nil, want an EOF")
 	}
-	if s.state != "no session" || s.conn != nil || s.location() != "-" {
-		t.Fatalf("state = %q, conn nil = %v, location = %q", s.state, s.conn == nil, s.location())
-	}
+	assertDropped(t, s)
 }
 
 func TestFailHandshakeClearsLocation(t *testing.T) {
@@ -3913,6 +3920,16 @@ func cmdAsync(s *session, name string) <-chan error {
 	return done
 }
 
+// controlAsync is cmdAsync for a command that does not take seqMu.
+func controlAsync(s *session, name string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.cmdWithin(name, "", 0)
+		done <- err
+	}()
+	return done
+}
+
 func TestSkippedPacketLimitIsPerCommand(t *testing.T) {
 	s, eng := newActivePipe(t)
 	stuck := cmdAsync(s, "run")
@@ -3920,7 +3937,7 @@ func TestSkippedPacketLimitIsPerCommand(t *testing.T) {
 
 	// Replies to other commands must not reset the count of the stuck one.
 	for _, n := range []int{300, 300} {
-		other := cmdAsync(s, "stack_get")
+		other := controlAsync(s, "stack_get")
 		_, tx := eng.readCmd()
 		eng.flood(n)
 		eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, tx))
@@ -3930,12 +3947,12 @@ func TestSkippedPacketLimitIsPerCommand(t *testing.T) {
 	}
 
 	// other is pending together with stuck, but has seen fewer packets.
-	other := cmdAsync(s, "stack_get")
+	other := controlAsync(s, "stack_get")
 	_, otherTx := eng.readCmd()
 	eng.flood(maxSkippedPackets - 600)
 
 	want := fmt.Sprintf("run: no response with transaction_id %s after %d other packets; "+
-		"the script may still be running: check status, call pause to interrupt it, or stop or detach to end the session",
+		"the script may still be running: check status, or use stop or detach to end the session",
 		stuckTx, maxSkippedPackets)
 	select {
 	case err := <-stuck:
@@ -3995,8 +4012,12 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 		t.Fatalf("set_breakpoint = %q, %v; want a queued breakpoint", out, err)
 	}
 
+	if _, err := s.Eval("1"); err != errStateUnknown {
+		t.Fatalf("eval = %v; want %v", err, errStateUnknown)
+	}
+
 	for _, cmd := range []string{"run", "step_into", "step_over", "step_out"} {
-		want := cmd + ": state=unknown, the script may still be running; use status, pause, stop or detach"
+		want := cmd + ": state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session"
 		if _, err := s.step(cmd, false); err == nil || err.Error() != want {
 			t.Fatalf("%s = %v; want %q", cmd, err, want)
 		}
@@ -4023,6 +4044,9 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 		t.Fatalf("pause = %v", err)
 	}
 	eng.flood(1) // the reader reads this only after it applied the late reply
+	if got := s.Status(); got != "state=break\nlocation=/l/a.php:4\nbreakpoints=1" {
+		t.Fatalf("status = %q; want the state of the late reply", got)
+	}
 
 	// run works again.
 	resumed := step("run")
@@ -4030,8 +4054,8 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 	if cmd != "run" {
 		t.Fatalf("engine got %q; want run", cmd)
 	}
-	if got := s.Status(); got != "state=break\nlocation=/l/a.php:4\nbreakpoints=1" {
-		t.Fatalf("status = %q; want the state of the late reply", got)
+	if got := s.Status(); got != "state=running\nlocation=-\nbreakpoints=1" {
+		t.Fatalf("status = %q; want the new run", got)
 	}
 	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, tx))
 	if err := <-resumed; err != nil {

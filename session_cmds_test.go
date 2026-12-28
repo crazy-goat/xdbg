@@ -351,11 +351,11 @@ func waitBlocked(t *testing.T, reason, method string) {
 	t.Fatalf("%s did not block on %s", method, reason)
 }
 
-// waitBlockedOnSeq waits until method is blocked on the seqMu read lock, that
+// waitBlockedOnSeq waits until method is blocked on seqMu, that
 // is, after it took its snapshot and before it sends.
 func waitBlockedOnSeq(t *testing.T, method string) {
 	t.Helper()
-	waitBlocked(t, "sync.RWMutex.RLock", method)
+	waitBlocked(t, "sync.Cond.Wait", method)
 }
 
 // replaceSession makes s adopt a new engine, which applies the pending
@@ -411,25 +411,25 @@ func assertNoCommands(t *testing.T, commands <-chan string) {
 	}
 }
 
+// The session is replaced after the clear has taken the list: the second id must
+// not reach the replacement.
 func TestBreakpointClearAllSessionReplaced(t *testing.T) {
-	s, _ := newActiveSession(t, "break")
+	s, eng := newActiveSession(t, "break")
 	s.pending = []bp{
 		{file: "/d/a.php", line: 1, id: "3", qid: "q1"},
 		{file: "/d/b.php", line: 2, id: "9", qid: "q2"},
 	}
 
-	s.seqMu.Lock() // park the clear between its snapshot and its first removal
 	result := make(chan string, 1)
 	go func() {
 		out, err := s.BreakpointClearAll()
 		result <- fmt.Sprint(out, err)
 	}()
-	waitBlockedOnSeq(t, "BreakpointClearAll")
+	eng.readCmd() // the first removal gets no reply
 	s.mu.Lock()
 	s.pending = append(s.pending, bp{file: "/d/c.php", line: 3, qid: "q3"})
 	s.mu.Unlock()
 	commands := replaceSession(t, s)
-	s.seqMu.Unlock()
 
 	want := "cleared 2 breakpoint(s)\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)<nil>"
 	if got := <-result; got != want {
@@ -438,6 +438,39 @@ func TestBreakpointClearAllSessionReplaced(t *testing.T) {
 	assertNoCommands(t, commands)
 	if want := []bp{{file: "/d/c.php", line: 3, qid: "q3", id: "77"}}; !slices.Equal(s.pending, want) {
 		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	}
+}
+
+// The session is replaced while the clear waits for seqMu: adopt applies the
+// entries again, so the clear must remove them from the replacement.
+func TestBreakpointClearAllSessionReplacedWhileWaiting(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q1"}}
+
+	s.seqMu.Lock() // park the clear
+	result := make(chan string, 1)
+	go func() {
+		out, err := s.BreakpointClearAll()
+		result <- fmt.Sprint(out, err)
+	}()
+	waitBlockedOnSeq(t, "BreakpointClearAll")
+	commands := replaceSession(t, s)
+	s.seqMu.Unlock()
+
+	if got := <-result; got != "cleared 1 breakpoint(s)<nil>" {
+		t.Errorf("BreakpointClearAll() = %q", got)
+	}
+	select {
+	case got := <-commands:
+		if got != "breakpoint_remove -d 77" {
+			t.Errorf("replacement engine got %q; want the removal of id 77", got)
+		}
+	default:
+		t.Error("the replacement engine keeps the breakpoint")
+	}
+	assertNoCommands(t, commands)
+	if len(s.pending) != 0 {
+		t.Errorf("pending = %+v; want none", s.pending)
 	}
 }
 
