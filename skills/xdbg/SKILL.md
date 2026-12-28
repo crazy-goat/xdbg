@@ -223,6 +223,44 @@ Set `timeoutMs` generously for `listen` (e.g. 60000 or 120000). The user may nee
 
 ---
 
+## Sub-requests and parallel processes (several sessions)
+
+Each PHP process is one session with a number. xdbg holds up to
+`--max-sessions` of them (default 3). A process can join only while `request`,
+`request_from_files`, `listen`, `run_command`, `run`, `step_*` or `run_to_line`
+waits.
+
+Example: script A calls endpoint B over HTTP, and the bug is in B.
+
+1. `set_breakpoint` in B. Breakpoints apply to all sessions.
+2. `request` the URL of A. A pauses at its start (session 1).
+3. `run`. The reply is `session 1 still running; session 2 paused at …`. A
+   waits for B. Do not wait for session 1.
+4. `sessions_list` shows the sessions. `*` marks the active one.
+5. `session_select {session: 2}` makes B active. It is not necessary when B is
+   already active. Each session tool also accepts `session` for one call.
+6. `stack`, `context`, `eval`, `step_over`. Then `run` until the reply shows
+   `(script finished)`.
+7. **`stop {session: 2}`.** A finished script keeps its request open until you
+   stop it. A stays blocked until then. Xdebug can close a session by itself,
+   for example after an uncaught exception. When a reply says
+   `session 2 ended`, do not stop it.
+8. `status`. `last_run: …` shows where A stopped. While it shows
+   `state=running`, call `status` again. If it stays `running`, the script
+   still runs or waits. `stop` or `detach` ends it.
+9. Drive A, then `stop`. Make sure that `sessions_list` shows
+   `(no live sessions)`.
+
+Rules:
+
+- `stop` and `detach` end one session only. Stop every session at the end.
+- `breakpoint_remove` removes from every session. Omit `session`.
+- With several sessions, use the handle (`q1`) as the breakpoint id.
+- `breakpoint_list {session: N}` shows the hit counts of one session.
+- Each paused session holds one PHP worker. If a request hangs, stop sessions.
+
+---
+
 ## Script Output (stdout)
 
 The results of `run`, `step_*`, `run_to_line`, `eval`, `request`,
@@ -385,7 +423,8 @@ apart). Only expressions are allowed.
 | *"A request returns 500 and I do not know where"* | `set_exception_breakpoint {exception: "Fatal error"}` (or the class from the log) → `request` → `run` → inspect `stack`/`context` or `eval` |
 | *"Debug this method, I have only the name"* | `set_function_breakpoint {function: "Foo::bar"}` → `request` → `run` |
 | *"What does this function return?"* | `set_function_breakpoint {function: "f", on: "return"}` → `request` → `run` (check `return_value=`) |
-| *"I'm done debugging"* | `detach` or `stop` → `container_disable` (optional) |
+| *"Debug the endpoint that this request calls"* | `set_breakpoint` → `request` → `run` → `sessions_list` → `session_select` → `stack` → `run` → `stop` |
+| *"I'm done debugging"* | `detach` or `stop` (each session, see `sessions_list`) → `container_disable` (optional) |
 | *"Why didn't it break?"* | Check `container_status`, `breakpoint_list`, verify file path and line number. Try `listen` + manual launch to test connectivity. |
 | *"The port is busy"* | Ask user to close PhpStorm/browser debugger, or run `lsof -i :9003` and kill the process. |
 

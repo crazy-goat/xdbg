@@ -83,6 +83,19 @@ Core -> Xdebug: run
 Xdebug --> Core: stopping (script finished)
 Core --> Agent: script finished
 
+== Sub-request (several sessions) ==
+
+note over Agent, Xdebug
+Each PHP process is its own connection. When the script calls another
+endpoint, run returns "session 1 still running; session 2 paused at ...".
+end note
+
+Agent -> MCP: xdbg_sessions_list()
+Agent -> MCP: xdbg_session_select(2)
+Agent -> MCP: xdbg_stack(), xdbg_run()
+Agent -> MCP: xdbg_stop(session=2)
+note right of Core: session 1 continues after this stop
+
 == Cleanup ==
 
 Agent -> MCP: xdbg_detach()

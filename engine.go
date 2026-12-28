@@ -97,6 +97,10 @@ type engineConn struct {
 	// command failed without its reply (skipped-packet limit or malformed
 	// packet).
 	contTx int
+	ended  bool // stop or detach ends it; guarded by mu
+	// settled is closed when the goroutine of the last run or step is done with
+	// the connection; guarded by mu.
+	settled chan struct{}
 }
 
 // engineBP is the result of breakpoint_set in one engine.
@@ -152,6 +156,17 @@ func (c *engineConn) setEngineBP(qid string, b engineBP) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.setEngineBPLocked(qid, b)
+}
+
+// handleOfLocked returns the handle of the breakpoint with engine id id, or id
+// when it has none (the temporary breakpoint of run_to_line). Caller holds c.mu.
+func (c *engineConn) handleOfLocked(id string) string {
+	for qid, b := range c.bps {
+		if b.id == id {
+			return qid
+		}
+	}
+	return id
 }
 
 func (c *engineConn) forgetBP(qid string) {
