@@ -534,10 +534,10 @@ with `status=break` adds a `watches:` block after the location and any
 `locals:` block. Each line is `  [<id>] <expr> = <value>`. A watch error
 shows in its line (for example `eval error 206: ...`) and does not stop the
 other watches or fail the step. A null or undefined result shows `null` (see
-[value markers](#value-markers)); a
-result without a property shows `(no result)`; a long value is cut at 200
-bytes plus `…`. CR and LF in expressions and values show as literal `\r`
-and `\n` sequences, so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
+[value markers](#value-markers)); a result without a property shows
+`(no result)`; a long value is cut at 200 bytes plus `…`. CR and LF in
+expressions and values show as literal `\r` and `\n` sequences, so each watch
+stays on one line. Watches are not evaluated after `xdbg_pause` or for any
 status other than `break`. With no watches, the output is identical to the
 output without this feature.
 ```
@@ -558,10 +558,20 @@ watches:
 | null | `null` |
 | Uninitialized variable | `<uninitialized>` |
 
-`xdbg_property_get` always shows strings in quotes. The other outputs show a
-string without quotes. A string whose text is `null`, `<uninitialized>` or `""`
-(or a quoted form of these) is the exception. It is shown in quotes with
-escapes, so the string `null` shows as `"null"`.
+`xdbg_property_get` always shows strings in quotes. The other outputs show
+strings without quotes, with one exception. A string is shown in quotes when its text is `null`, `<uninitialized>` or
+`""`, or a double-quoted Go string of one of these, at any depth. Other strings
+are shown as they are.
+So the string `null` shows as `"null"`. A value of another type that has no
+text shows as nothing after `=`.
+
+Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
+- A local that has no value yet shows `<uninitialized>` in `xdbg_context` and
+  step locals. `xdbg_eval` and watches show `null` for it. `xdbg_property_get`
+  returns `property_get error 300: can not get property`.
+- An uninitialized typed property is not in the child list of its object.
+  `xdbg_property_get` with its full name shows `<uninitialized>`. `xdbg_eval`
+  returns error 206.
 
 ### `xdbg_run_to_line(string file, int line)`
 Continues a paused session (`state=started` or `state=break`) until `line`

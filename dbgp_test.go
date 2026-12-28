@@ -568,7 +568,13 @@ func TestSummarizeValueMarkers(t *testing.T) {
 		{"literal two quotes", str(`""`), `"\"\""`},
 		{"literal quoted null", str(`"null"`), `"\"null\""`},
 		{"other quoted string stays raw", str(`"abc"`), `"abc"`},
+		{"back-quoted null stays raw", str("`null`"), "`null`"},
 		{"other string stays raw", str("hello"), "hello"},
+		{"int", `<property type="int">0</property>`, "0"},
+		{"bool", `<property type="bool">1</property>`, "1"},
+		{"float", `<property type="float">1.5</property>`, "1.5"},
+		{"resource", `<property type="resource">null</property>`, "null"},
+		{"other type without text", `<property type="foo"></property>`, ""},
 		{"whitespace string stays raw", str("  "), "  "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -594,6 +600,10 @@ func TestValueMarkersInTreeAndLocals(t *testing.T) {
 		t.Fatalf("formatTree = %q", got)
 	}
 	if got := formatLocals(props); got != "locals:"+want {
+		t.Fatalf("formatLocals = %q", got)
+	}
+	// Another type without text keeps the "name (type) = value" shape.
+	if got := formatLocals([]xProp{{Name: "$x", Type: "foo"}}); got != "locals:\n  $x (foo) = " {
 		t.Fatalf("formatLocals = %q", got)
 	}
 }
