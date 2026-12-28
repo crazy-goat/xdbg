@@ -3859,3 +3859,107 @@ func TestBreakpointListFunctionBreakpoints(t *testing.T) {
 		t.Fatalf("BreakpointList queued = %q, %v; want queued call Foo::bar", text, err)
 	}
 }
+
+// flood sends n stream packets, which belong to no command.
+func (e *fakeEngine) flood(n int) {
+	e.t.Helper()
+	for i := 0; i < n; i++ {
+		e.send(xmlProlog + `<stream type="stdout" encoding="base64">T1VUCg==</stream>`)
+	}
+}
+
+// cmdAsync runs s.cmd in a goroutine; the channel receives its error.
+func cmdAsync(s *session, name string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.cmd(name, "")
+		done <- err
+	}()
+	return done
+}
+
+func TestSkippedPacketLimitIsPerCommand(t *testing.T) {
+	s, eng := newActivePipe(t)
+	stuck := cmdAsync(s, "run")
+	_, stuckTx := eng.readCmd()
+
+	// Replies to other commands must not reset the count of the stuck one.
+	for _, n := range []int{300, 300} {
+		other := cmdAsync(s, "stack_get")
+		_, tx := eng.readCmd()
+		eng.flood(n)
+		eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, tx))
+		if err := <-other; err != nil {
+			t.Fatalf("other command = %v; want its reply", err)
+		}
+	}
+
+	// other is pending together with stuck, but has seen fewer packets.
+	other := cmdAsync(s, "stack_get")
+	_, otherTx := eng.readCmd()
+	eng.flood(maxSkippedPackets - 600)
+
+	want := fmt.Sprintf("no response with transaction_id %s after %d other packets", stuckTx, maxSkippedPackets)
+	select {
+	case err := <-stuck:
+		if err == nil || err.Error() != want {
+			t.Fatalf("stuck command = %v; want %q", err, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the stuck command did not fail at the skipped-packet limit")
+	}
+
+	// The late reply of the failed command is skipped, not given to other.
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, stuckTx))
+	eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, otherTx))
+	if err := <-other; err != nil {
+		t.Fatalf("other command = %v; want its reply", err)
+	}
+	if s.state != "started" {
+		t.Fatalf("state = %q; a late reply must not be applied", s.state)
+	}
+}
+
+func TestSkippedPacketLimitAllowsOneLess(t *testing.T) {
+	s, eng := newActivePipe(t)
+	done := cmdAsync(s, "run")
+	_, tx := eng.readCmd()
+	eng.flood(maxSkippedPackets - 1)
+	eng.send(xmlProlog + withTx(`<response command="run" status="break"/>`, tx))
+	if err := <-done; err != nil {
+		t.Fatalf("run = %v; want the reply after %d packets", err, maxSkippedPackets-1)
+	}
+}
+
+func TestStepGivingUpKeepsSessionConsistent(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.state = "break"
+	s.file, s.line = "/l/a.php", 3
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.step("run", false)
+		done <- err
+	}()
+	_, runTx := eng.readCmd()
+	eng.flood(maxSkippedPackets)
+	if err := <-done; err == nil {
+		t.Fatal("run = nil error; want the skipped-packet limit error")
+	}
+	if got := s.Status(); got != "state=break\nlocation=-\nbreakpoints=0" {
+		t.Fatalf("status = %q; the location before run is stale", got)
+	}
+
+	// seqMu is free again, and the late run reply reaches no one.
+	next := cmdAsync(s, "stack_get")
+	_, tx := eng.readCmd()
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, runTx))
+	eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, tx))
+	if err := <-next; err != nil {
+		t.Fatalf("next command = %v; the session must stay usable", err)
+	}
+	if !s.seqMu.TryLock() {
+		t.Fatal("seqMu is still held")
+	}
+	s.seqMu.Unlock()
+}

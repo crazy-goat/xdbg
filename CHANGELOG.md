@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `request` now rejects a header value that is not a string, instead of dropping the header (#83)
 
 ### Fixed
+- The limit of 1000 non-matching DBGp packets now applies to each command separately. A reply to another command no longer resets the count, and only the command that reaches the limit fails. The session stays open, and a late reply to the failed command is dropped. When `run` or `step_*` fails this way, the old location is cleared (#111)
 - Errors for an invalid headers file no longer show file text, which can hold a secret (#83)
 - Binding a free fixed DBGp port no longer runs `lsof`, which took about 0.4-0.8 s on macOS for every `listen`, `request` and `run_command`. xdbg now first tries to listen on each conflicting address, and runs `lsof` only when that finds the port taken (#108)
 - A stalled `lsof` can no longer block the DBGp port check: each `lsof` run stops at the end of the port wait, but always gets at least 2 s and never more than 5 s. When `lsof` is stopped, the port is reported as busy without a holder name (#108)

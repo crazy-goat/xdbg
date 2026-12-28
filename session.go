@@ -25,9 +25,11 @@ import (
 
 const maxPacketLen = 64 << 20 // 64 MiB
 
-// maxSkippedPackets limits how many non-matching packets the reader drops
-// before it fails the waiting commands.
+// maxSkippedPackets limits how many non-matching packets are dropped while one
+// command waits for its reply, before that command fails.
 const maxSkippedPackets = 1000
+
+var errSkippedLimit = fmt.Errorf("after %d other packets", maxSkippedPackets)
 
 // defaultMaxDepth is the session-wide Xdebug max_depth that adopt sets.
 const defaultMaxDepth = 3
@@ -163,8 +165,9 @@ type readResult struct {
 // failure) on ch, and done is closed by the command when it stops waiting so
 // the reader never blocks on a channel nobody reads.
 type waiter struct {
-	ch   chan readResult
-	done chan struct{}
+	ch      chan readResult
+	done    chan struct{}
+	skipped int // packets for no command, read while this one waited; guarded by rmu
 }
 
 type session struct {
@@ -847,7 +850,7 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 	want := strconv.Itoa(tx)
 	var r xResp
 	var xmlStr string
-	for skipped := 0; ; skipped++ {
+	for skipped := 0; ; {
 		if skipped >= maxSkippedPackets {
 			return nil, "", fmt.Errorf("%s: no response with transaction_id %s after %d other packets", name, want, maxSkippedPackets)
 		}
@@ -865,6 +868,8 @@ func (s *session) rawLocked(name, args string) (*xResp, string, error) {
 			break
 		}
 		log.Printf("dropping DBGp packet while waiting for %s (tx %s): <%s transaction_id=%q>", name, want, r.XMLName.Local, r.TransactionID)
+		// A packet kind that must not count towards the limit skips this.
+		skipped++
 	}
 	s.applyRespLocked(&r)
 	return &r, xmlStr, r.err(name)
@@ -963,6 +968,14 @@ func (s *session) cmdOnLocked(conn net.Conn, name, args string, timeout time.Dur
 	}
 	select {
 	case res := <-w.ch:
+		if errors.Is(res.err, errSkippedLimit) && (name == "run" || strings.HasPrefix(name, "step_")) {
+			// The script may still run, so the location before it is stale.
+			s.mu.Lock()
+			if s.conn == conn {
+				s.clearLocationLocked()
+			}
+			s.mu.Unlock()
+		}
 		return s.finishRead(name, strconv.Itoa(tx), res)
 	case <-timeoutCh:
 		return nil, "", fmt.Errorf("%s: no response within %s", name, timeout)
@@ -1062,11 +1075,10 @@ func (s *session) startReader(conn net.Conn, r *bufio.Reader) {
 
 // readLoop reads packets and routes each <response> to its waiter by
 // transaction_id. Stream/notify/unsolicited packets are logged and dropped, as
-// rawLocked did (#33); a malformed packet fails every waiter because it cannot
-// be attributed. When the connection ends, every pending waiter is failed and
-// the session is dropped.
+// rawLocked did (#33), and counted against each pending command; a malformed
+// packet fails every waiter because it cannot be attributed. When the
+// connection ends, every pending waiter is failed and the session is dropped.
 func (s *session) readLoop(conn net.Conn, r *bufio.Reader) {
-	skipped := 0
 	for {
 		xmlStr, err := readPacketFrom(r)
 		if err != nil {
@@ -1076,28 +1088,23 @@ func (s *session) readLoop(conn net.Conn, r *bufio.Reader) {
 		var resp xResp
 		if perr := unmarshal(xmlStr, &resp); perr != nil {
 			log.Printf("dropping malformed DBGp packet: %v", perr)
-			s.failWaiters(conn, func(int) error { return perr }, xmlStr)
+			s.failWaiters(conn, perr, xmlStr)
 			continue
 		}
 		if resp.XMLName.Local == "response" && resp.TransactionID != "" {
 			if s.deliverResponse(conn, resp.TransactionID, xmlStr) {
-				skipped = 0
 				continue
 			}
 		}
 		log.Printf("dropping DBGp packet while waiting: <%s transaction_id=%q>", resp.XMLName.Local, resp.TransactionID)
-		skipped++
-		if skipped >= maxSkippedPackets {
-			s.failWaiters(conn, func(tx int) error {
-				return fmt.Errorf("no response with transaction_id %d after %d other packets", tx, maxSkippedPackets)
-			}, "")
-			skipped = 0
-		}
+		// A packet kind that must not count towards the limit skips this call.
+		s.countSkipped(conn)
 	}
 }
 
 // deliverResponse hands a response to the waiter for tx, if one is registered
-// for the current connection. It reports whether a waiter existed.
+// for the current connection. It reports whether a waiter existed. The waiter is
+// no longer pending afterwards.
 func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
 	tx, err := strconv.Atoi(txStr)
 	if err != nil {
@@ -1109,6 +1116,7 @@ func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
 		return false
 	}
 	w := s.waiters[tx]
+	delete(s.waiters, tx)
 	s.rmu.Unlock()
 	if w == nil {
 		return false
@@ -1117,9 +1125,31 @@ func (s *session) deliverResponse(conn net.Conn, txStr, xmlStr string) bool {
 	return true
 }
 
-// failWaiters fails every registered waiter with the given reason and clears
-// the table. reason builds the error for each transaction id.
-func (s *session) failWaiters(conn net.Conn, reason func(int) error, xmlStr string) {
+// countSkipped counts one dropped packet against every pending command and
+// fails the commands that reached maxSkippedPackets. A later reply for a failed
+// command finds no waiter, so it is dropped too.
+func (s *session) countSkipped(conn net.Conn) {
+	s.rmu.Lock()
+	if s.readerConn != conn {
+		s.rmu.Unlock()
+		return
+	}
+	stuck := make(map[int]*waiter)
+	for tx, w := range s.waiters {
+		w.skipped++
+		if w.skipped >= maxSkippedPackets {
+			stuck[tx] = w
+			delete(s.waiters, tx)
+		}
+	}
+	s.rmu.Unlock()
+	for tx, w := range stuck {
+		deliver(w, readResult{err: fmt.Errorf("no response with transaction_id %d %w", tx, errSkippedLimit)})
+	}
+}
+
+// failWaiters fails every registered waiter with err and clears the table.
+func (s *session) failWaiters(conn net.Conn, err error, xmlStr string) {
 	s.rmu.Lock()
 	if s.readerConn != conn {
 		s.rmu.Unlock()
@@ -1128,8 +1158,8 @@ func (s *session) failWaiters(conn net.Conn, reason func(int) error, xmlStr stri
 	ws := s.waiters
 	s.waiters = make(map[int]*waiter)
 	s.rmu.Unlock()
-	for tx, w := range ws {
-		deliver(w, readResult{xml: xmlStr, err: reason(tx)})
+	for _, w := range ws {
+		deliver(w, readResult{xml: xmlStr, err: err})
 	}
 }
 
