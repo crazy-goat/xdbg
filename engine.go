@@ -408,10 +408,11 @@ func (c *engineConn) copyStdoutLocked() {
 
 // negotiateAsyncBreakLocked asks the engine whether it can interrupt a running
 // script (DBGp feature supports_async). The value is the text of <response>.
-// When it is "0", or the engine does not know the feature, pause cannot work
-// and is rejected early instead of blocking. Any failure (engine error, read
-// error) or an empty value leaves the optimistic default in place. Caller holds c.mu; only runs during the handshake, before the reader
-// starts.
+// When it is "0", or the engine does not know the feature (supported="0"), pause
+// cannot work and is rejected early instead of blocking. The optimistic default
+// stays only after an engine error, a read error, or a reply that has neither a
+// value nor supported="0". Caller holds c.mu; only runs during the handshake,
+// before the reader starts.
 func (c *engineConn) negotiateAsyncBreakLocked() {
 	r, _, err := c.rawLocked("feature_get", "-n supports_async")
 	if err != nil {
