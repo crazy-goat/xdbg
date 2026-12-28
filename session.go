@@ -2348,7 +2348,8 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // When no session is established (no engine connected, or the handshake failed)
 // the local command process is killed and the error carries its output so far.
 // Otherwise the command stays alive until it finishes by itself. A kill of the
-// local docker client does not stop the process inside the container.
+// local docker client stops neither every child process nor the process inside
+// the container.
 //
 // The command stays in the process group of xdbg, so that a group signal such
 // as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
