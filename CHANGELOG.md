@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `status` reports `state=running`, with no location, while `run`, `step_*` or `run_to_line` is pending (#112)
 
 ### Changed
+- A test now compares the README tool signatures with the MCP schema: types, required or optional, enum values, defaults and minimum values. The README now states the missing values (#137)
 - Each setup command after `<init>` now has a limit of 2 s, inside the 10 s limit of the whole handshake. A connection lost during the setup now gives an error that names the command. An `<init>` packet over 64 KiB is refused (#45)
 - `status` and the other tools no longer wait while a script without breakpoints runs to its end; `status` shows `state=running` then, and commands that need a paused script return the running error (#45)
 - The DBGp port now stays open until the setup of the first connection ends, not only until Xdebug connects. With no breakpoints, this includes the run of the script (at most 10 s). Connections in this time are closed by xdbg instead of refused by the OS (#44)

@@ -556,8 +556,8 @@ Optional filters:
   the expression with `xdbg_eval` during a break instead. xdbg adds a warning
   line to the reply when a condition is set.
 - `hit_value` is a hit count to compare with (at least 1). `hit_condition` is
-  `>=`, `==`, or `%`; the default is `>=` when `hit_value` is set. With a
-  condition, only the hits where the condition is true count. A
+  `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when `hit_value` is set.
+  With a condition, only the hits where the condition is true count. A
   `hit_condition` without `hit_value` is rejected.
 
 Example: `{file:"src/Service/Importer.php", line:6, condition:"$i == 5"}`
@@ -572,8 +572,9 @@ backslash, `*` for all exceptions and PHP errors, or a PHP error type such as
 example `RuntimeException` also stops on `MyEx extends RuntimeException`. Use
 `Fatal error` to stop only on uncaught exceptions. Caught and uncaught
 exceptions look the same and both stop at the throw point. There is no
-condition filter. `hit_value` and `hit_condition` work like in
-`xdbg_set_breakpoint`.
+condition filter. `hit_value` is a hit count to compare with (at least 1).
+`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
+`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
 The tool works live and queued like `xdbg_set_breakpoint`. An empty
 `exception` returns `exception required`. A live breakpoint returns
 `exception breakpoint set id=<id> <name> (subclasses match; caught and uncaught both stop at the throw point)`.
@@ -590,12 +591,15 @@ the function or method name from a stack trace or a log, but not the file and
 line. `function` is required. It is a function or method name, for example
 `f` or `bar`. When `class` is empty, `Foo::bar` is split at the last `::`
 into class `Foo` and method `bar`. Use `class` for an instance or static
-method. `on` is `call` (default) or `return`. A `call` stop is inside the
+method. `on` is `call` or `return`. `on` defaults to `call`.
+A `call` stop is inside the
 callee, so its arguments and `$this` are in the context. A `return` stop is
 at the end of the function; Xdebug shows the return value on a
 `return_value=(<type>) <value>` line only when the caller uses the result.
 When the caller discards the result, there is no `return_value=` line.
-`hit_value` and `hit_condition` work like in `xdbg_set_breakpoint`.
+`hit_value` is a hit count to compare with (at least 1).
+`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
+`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
 There is no `condition` parameter: Xdebug ignores conditions on call and
 return breakpoints. Use `hit_value`, or a conditional line breakpoint inside
 the function. Function and method names are not validated: a typo gives a
@@ -723,7 +727,8 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names, and lines without a colon, return an error with the line number. The error does not show the text of the line.
 An error in a JSON file shows the byte offset or the header name, not the values.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
-`body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
+`method` defaults to `GET`. `body_file` is a path to raw body bytes;
+`timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
@@ -803,7 +808,7 @@ cut at 500 bytes plus `…`. A `Fatal error` break also adds
 At that break, `xdbg_stack` returns `(no stack: script is in shutdown after a fatal error)`,
 and `xdbg_context` and `xdbg_property_get` return an error, and step locals shows
 a `locals: (error: ...)` line, without sending `context_get` or `property_get`
-(Xdebug 3.5 crashes there); `xdbg_eval` still works. Set `locals` to `true` to also list the top-level
+(Xdebug 3.5 crashes there); `xdbg_eval` still works. `locals` defaults to `false`. Set `locals` to `true` to also list the top-level
 local variables of frame 0 in the same reply. The list has at most 30 lines,
 and each value is cut at 120 bytes. Arrays and objects show only their child
 count, for example `$big (array) = array {300 children}`. More variables add
@@ -906,7 +911,7 @@ Steps into the next line — if the next line is a function call, execution
 pauses at the first line inside the called function. Returns the new state
 and location. When the stop is on an exception or PHP error, it also shows the
 `exception=` line. Use it to follow execution into callees. When there's nothing
-to step into, behaves like `xdbg_step_over`. Set `locals` to `true` to also
+to step into, behaves like `xdbg_step_over`. `locals` defaults to `false`. Set `locals` to `true` to also
 list the top-level local variables. See `xdbg_run` for the format and limits.
 Watches, if any, are evaluated and shown in a `watches:` block after a break.
 
@@ -915,7 +920,7 @@ Steps over the next line — if the line is a function call, the function runs
 to completion and execution pauses on the next line of the caller. Returns
 the new state and location, and the `exception=` line when the stop is on an
 exception or PHP error. Use it to advance without descending into
-callees. Set `locals` to `true` to also list the top-level local variables.
+callees. `locals` defaults to `false`. Set `locals` to `true` to also list the top-level local variables.
 Watches, if any, are evaluated and shown in a `watches:` block after a break.
 Use it while stepping through short functions, and use `xdbg_context` when
 you need full detail. See `xdbg_run` for the format and limits.
@@ -924,7 +929,8 @@ you need full detail. See `xdbg_run` for the format and limits.
 Steps out of the current function — execution runs until the current
 function returns, then pauses at the caller. Returns the new state and
 location, and the `exception=` line when the stop is on an exception or PHP
-error. Use it to escape a function you stepped into by mistake. Set
+error. Use it to escape a function you stepped into by mistake.
+`locals` defaults to `false`. Set
 `locals` to `true` to also list the top-level local variables. Watches, if
 any, are evaluated and shown in a `watches:` block after a break. See
 `xdbg_run` for the format and limits.
