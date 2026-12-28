@@ -116,13 +116,8 @@ func TestParseHeadersFile_InvalidName(t *testing.T) {
 
 func newRequestTestSession(t *testing.T) *session {
 	t.Helper()
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen DBGp probe: %v", err)
-	}
 	s := newSession("", "")
-	s.dbgAddr = probe.Addr().String()
-	probe.Close()
+	s.dbgAddr = "127.0.0.1:0"
 	t.Cleanup(s.closeLn)
 	return s
 }
@@ -359,7 +354,8 @@ func TestDoRequest_HostHeader(t *testing.T) {
 						t.Errorf("received %s = %q, want %q", name, got, want)
 					}
 				}
-				go func() { engineErr <- serveRequestTestEngine(s.dbgAddr) }()
+				addr := listenerAddr(s) // listener is open before the request is sent
+				go func() { engineErr <- serveRequestTestEngine(addr) }()
 				w.WriteHeader(http.StatusOK)
 			}))
 			defer server.Close()
@@ -427,7 +423,7 @@ func TestDoRequest_ClientErrorFailsFast(t *testing.T) {
 		ready := s.ready
 		handlerErr := make(chan error, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			if err := serveRequestTestEngine(s.dbgAddr); err != nil {
+			if err := serveRequestTestEngine(listenerAddr(s)); err != nil {
 				handlerErr <- err
 				return
 			}
@@ -465,7 +461,6 @@ func TestDoRequest_ClientErrorFailsFast(t *testing.T) {
 
 func TestDoAndWaitSlowHandshakeAfterTimeout(t *testing.T) {
 	s := newRequestTestSession(t)
-	s.dbgAddr = "127.0.0.1:0"
 	if _, err := s.SetBreakpoint(bp{file: "/index.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +488,6 @@ func TestDoAndWaitSlowHandshakeAfterTimeout(t *testing.T) {
 func TestDoAndWaitStuckEngine(t *testing.T) {
 	s := newRequestTestSession(t)
 	s.handshakeTimeout, s.handshakeGrace = 200*time.Millisecond, 0
-	s.dbgAddr = "127.0.0.1:0"
 	requireConnected := stuckEngine(t, s)
 	// The response stays open: its end would shorten the window.
 	release := make(chan struct{})
@@ -759,7 +753,8 @@ func TestDoRequest_PausedSessionSurvivesClientError(t *testing.T) {
 		}
 		defer conn.Close()
 		httpConnReady <- conn
-		go func() { engineErr <- servePausedRequestTestEngine(s.dbgAddr, connReady) }()
+		addr := listenerAddr(s)
+		go func() { engineErr <- servePausedRequestTestEngine(addr, connReady) }()
 		select {
 		case <-ready:
 		case <-time.After(5 * time.Second):

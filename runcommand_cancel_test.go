@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -33,16 +35,33 @@ func waitForFile(path string) bool {
 }
 
 // engineWhenListening runs engine against the DBGp listener once it is open.
-func engineWhenListening(s *session, engine func(addr string)) {
+// The test fails when the engine returns an error or the listener never opens.
+// The test cleanup joins the goroutine; cleanups registered later run first and
+// can end the engine.
+func engineWhenListening(t *testing.T, s *session, engine func(addr string) error) {
+	t.Helper()
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
-		for i := 0; i < 200; i++ {
+		defer close(done)
+		for {
 			if addr := listenerAddr(s); addr != "" {
-				engine(addr)
+				if err := engine(addr); err != nil {
+					t.Errorf("engine: %v", err)
+				}
 				return
 			}
-			time.Sleep(5 * time.Millisecond)
+			select {
+			case <-stop:
+				t.Error("engine: the DBGp listener never opened")
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
 }
 
 func pidIn(t *testing.T, text string) int {
@@ -73,33 +92,34 @@ func assertProcessGone(t *testing.T, pid int) {
 // TestRunCommandCancelsOnFailure checks that a command without a debug session
 // is cancelled and that its output is part of the error (#94).
 func TestRunCommandCancelsOnFailure(t *testing.T) {
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
 	marker := func(dir string) string { return filepath.Join(dir, "printed") }
 	var printed string // the marker of the running subtest
 	for _, tc := range []struct {
 		name, want string
-		engine     func(addr string)
+		engine     func(addr string) error
 	}{
 		{"no connection", "no Xdebug connection within", nil},
-		{"handshake timeout", "handshake", func(addr string) {
+		{"handshake timeout", "handshake", func(addr string) error {
 			c, err := net.Dial("tcp", addr)
 			if err != nil {
-				return
+				return err
 			}
 			defer c.Close()
-			<-hold
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			_, err = io.Copy(io.Discard, c) // silent until xdbg drops the connection
+			return err
 		}},
-		{"handshake failure", "handshake", func(addr string) {
+		{"handshake failure", "handshake", func(addr string) error {
 			c, err := net.Dial("tcp", addr)
 			if err != nil {
-				return
+				return err
 			}
+			defer c.Close()
 			// The command must have printed before the handshake fails.
 			if !waitForFile(printed) {
-				t.Error("the command did not print")
+				return errors.New("the command did not print")
 			}
-			c.Close()
+			return nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,7 +131,7 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 			printed = marker(t.TempDir())
 			s.containerExec = sleeper(printed)
 			if tc.engine != nil {
-				engineWhenListening(s, tc.engine)
+				engineWhenListening(t, s, tc.engine)
 			}
 
 			start := time.Now()
@@ -142,16 +162,11 @@ func TestRunCommandKeepsPausedCommand(t *testing.T) {
 	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
 		t.Fatal(err)
 	}
-	engineDone := make(chan struct{})
-	engineWhenListening(s, func(addr string) {
-		defer close(engineDone)
-		_ = dialCommandEngine(addr)
-	})
+	engineWhenListening(t, s, func(addr string) error { return dialCommandEngine(addr) })
 	t.Cleanup(func() {
 		s.mu.Lock()
 		s.dropLocked()
 		s.mu.Unlock()
-		<-engineDone
 	})
 
 	out, err := s.RunCommand("x", 3*time.Second)
@@ -200,18 +215,15 @@ func TestRunCommandReportsExitBeforeConnect(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
 	s.containerExec = "echo quick; exit 7 #"
-	engineDone := make(chan struct{})
-	engineWhenListening(s, func(addr string) {
-		defer close(engineDone)
+	engineWhenListening(t, s, func(addr string) error {
 		// Connect after the command exited, within commandExitGrace.
 		time.Sleep(150 * time.Millisecond)
-		_ = dialCommandEngine(addr)
+		return dialCommandEngine(addr)
 	})
 	t.Cleanup(func() {
 		s.mu.Lock()
 		s.dropLocked()
 		s.mu.Unlock()
-		<-engineDone
 	})
 
 	start := time.Now()
