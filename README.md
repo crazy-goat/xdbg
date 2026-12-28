@@ -231,6 +231,9 @@ Pass the original path, for example `my dir/a b.php`; do not percent-encode it.
 xdbg encodes file URIs for DBGp and decodes engine file URIs for host locations and stacks.
 Plain paths retain literal percent sequences, so a filename such as `literal%20.php` stays unchanged.
 
+Xdebug changes each backslash in a filename to `/` in its reply URIs (observed with PHP 8.3.15 and Xdebug 3.3.2).
+So `status`, `run` and `stack` show a file with the name `a\b.php` as `a/b.php`, and xdbg cannot restore the name.
+
 With a non-empty `--docker-root`, xdbg translates only the root itself and paths inside it.
 For example, local root `/home/dev/app` does not match `/home/dev/application/x.php`.
 xdbg uses POSIX path rules to clean roots and input paths before root comparisons and suffix extraction.
@@ -726,6 +729,8 @@ It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
+xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give full paths.
+Keep these files in a private directory below your home directory (mode 700, files 600), and delete them after the call.
 
 ### `xdbg_listen(int? timeoutMs)`
 `timeoutMs` defaults to 30000. Arms the DBGp listener and blocks until the
