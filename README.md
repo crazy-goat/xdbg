@@ -258,23 +258,28 @@ client adds a prefix: opencode shows `xdbg_status`, Claude Code shows
 
 ### `xdbg_status()`
 Returns the current debugger state (`no session`, `started`, `break`,
-`stopping`, `unknown`), the file and line where execution is paused (or `-` when not
-paused), and the number of breakpoints xdbg knows (queued and applied). The reply
-has three lines: `state=…`, `location=…`, `breakpoints=N`. Use it as the first call
-after firing a request or running a command to see whether the session was
-adopted and where the engine stopped. It's safe to call any time, with or
-without an active session. It does not advance execution or mutate state.
+`stopping`, `unknown`), the file and line where execution is paused (or `-` when
+not paused), and the number of breakpoints xdbg knows (queued and applied). The
+reply has three lines: `state=…`, `location=…`, `breakpoints=N`. Use it as the
+first call after firing a request or running a command to see whether the
+session was adopted and where the engine stopped. It's safe to call any time,
+with or without an active session. It does not advance execution or mutate
+state.
 
 The state is `unknown` when `run`, `step_*` or `run_to_line` failed with
 `no response with transaction_id … after 1000 other packets`. The script may
 still be running. The session stays open, and the state becomes correct again
 when the late reply arrives. To get out of this state, wait and call
 `xdbg_status` again, call `xdbg_pause` to interrupt the script, or call
-`xdbg_stop` or `xdbg_detach` to end the session. In this state, new breakpoints
-are only queued for the next session, watches are not evaluated, and
-`xdbg_run_to_line` is rejected. Other commands that need the engine can wait
-until the script stops. After `xdbg_run_to_line` fails this way, its temporary
-breakpoint may still be set; the error gives its id for `xdbg_breakpoint_remove`.
+`xdbg_stop` or `xdbg_detach` to end the session. In this state, xdbg refuses
+`xdbg_run`, `xdbg_step_into`, `xdbg_step_over`, `xdbg_step_out` and
+`xdbg_run_to_line`, only queues new breakpoints for the next session, and does
+not evaluate watches. Other commands that need the engine (for example
+`xdbg_stack`, `xdbg_context`, `xdbg_eval`, `xdbg_property_get`,
+`xdbg_property_set` and `xdbg_breakpoint_list`) have no timeout: they wait until
+the script stops. Call `xdbg_pause` to make it stop. After `xdbg_run_to_line`
+fails this way, its temporary breakpoint may still be set; the error gives its
+id for `xdbg_breakpoint_remove`.
 
 ### `xdbg_set_breakpoint(string file, int line, string? condition, int? hit_value, string? hit_condition)`
 `file` is a host path (absolute or project-relative, auto-translated to the

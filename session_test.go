@@ -3960,21 +3960,48 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 		t.Fatalf("set_breakpoint = %q, %v; want a queued breakpoint", out, err)
 	}
 
-	// The late reply restores the state; the next command gets its own reply.
-	next := cmdAsync(s, "stack_get")
-	_, tx := eng.readCmd()
+	for _, cmd := range []string{"run", "step_into", "step_over", "step_out"} {
+		want := cmd + ": state=unknown, the script may still be running; use status, pause, stop or detach"
+		if _, err := s.step(cmd, false); err == nil || err.Error() != want {
+			t.Fatalf("%s = %v; want %q", cmd, err, want)
+		}
+	}
+
+	// pause is still sent, and it is the first command since the limit. The
+	// late reply then restores the state.
+	step := func(name string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.step(name, false)
+			done <- err
+		}()
+		return done
+	}
+	paused := step("break")
+	cmd, tx := eng.readCmd()
+	if cmd != "break" {
+		t.Fatalf("engine got %q; want break, the refused commands must not be sent", cmd)
+	}
+	eng.send(xmlProlog + withTx(`<response command="break" success="1"/>`, tx))
 	eng.send(xmlProlog + withTx(`<response command="step_over" status="break"><message filename="file:///d/a.php" lineno="4"/></response>`, stepTx))
-	eng.send(xmlProlog + withTx(`<response command="stack_get"/>`, tx))
-	if err := <-next; err != nil {
-		t.Fatalf("next command = %v; the session must stay usable", err)
+	if err := <-paused; err != nil {
+		t.Fatalf("pause = %v", err)
+	}
+	eng.flood(1) // the reader reads this only after it applied the late reply
+
+	// run works again.
+	resumed := step("run")
+	cmd, tx = eng.readCmd()
+	if cmd != "run" {
+		t.Fatalf("engine got %q; want run", cmd)
 	}
 	if got := s.Status(); got != "state=break\nlocation=/l/a.php:4\nbreakpoints=1" {
 		t.Fatalf("status = %q; want the state of the late reply", got)
 	}
-	if !s.seqMu.TryLock() {
-		t.Fatal("seqMu is still held")
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, tx))
+	if err := <-resumed; err != nil {
+		t.Fatalf("run = %v; want it to work after the late reply", err)
 	}
-	s.seqMu.Unlock()
 }
 
 func TestSkippedPacketLimitOfInspectionKeepsState(t *testing.T) {

@@ -1727,6 +1727,14 @@ func (s *session) step(cmd string, withLocals bool) (string, error) {
 	} else {
 		s.seqMu.Lock()
 		defer s.seqMu.Unlock()
+		// Checked under seqMu, after any earlier continuation has ended. The
+		// engine would queue cmd and resume the script past its next stop.
+		s.mu.Lock()
+		state := s.state
+		s.mu.Unlock()
+		if state == "unknown" {
+			return "", fmt.Errorf("%s: state=unknown, the script may still be running; use status, pause, stop or detach", cmd)
+		}
 		r, _, err = s.cmdLocked(cmd, "", 0)
 	}
 	if err != nil {
