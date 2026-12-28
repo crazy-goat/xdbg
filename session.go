@@ -1451,8 +1451,6 @@ func (s *session) watchesLocked(ws []watch) string {
 			b.WriteString(escapeWatchLine(err.Error()))
 		case p == nil:
 			b.WriteString("(no result)")
-		case p.Type == "null":
-			b.WriteString("null")
 		default:
 			b.WriteString(truncateBytes(escapeWatchLine(summarize(*p)), maxWatchValueBytes))
 		}
@@ -1678,10 +1676,7 @@ func formatLocals(props []xProp) string {
 		if i == maxLocalsLines {
 			break
 		}
-		fmt.Fprintf(&b, "\n  %s (%s)", propName(p), typeLabel(p))
-		if sum := summarize(p); sum != "" {
-			fmt.Fprintf(&b, " = %s", truncateLocals(sum))
-		}
+		fmt.Fprintf(&b, "\n  %s (%s) = %s", propName(p), typeLabel(p), truncateLocals(summarize(p)))
 	}
 	if len(props) > maxLocalsLines {
 		fmt.Fprintf(&b, "\n  (%d more; call context for all)", len(props)-maxLocalsLines)

@@ -150,6 +150,29 @@ func propName(p xProp) string {
 	return p.Name
 }
 
+// Markers for values that would otherwise render as nothing (issue #101). The
+// empty string renders as "" through renderString.
+const (
+	nullMarker          = "null"
+	uninitializedMarker = "<uninitialized>"
+)
+
+// renderString returns a string value as summarize shows it: unchanged, except
+// when it could be read as a marker. The empty string, "null",
+// "<uninitialized>" and quoted forms of them (such as `""`) are Go-quoted.
+func renderString(v string) string {
+	for t := v; ; {
+		if t == "" || t == nullMarker || t == uninitializedMarker {
+			return strconv.Quote(v)
+		}
+		u, err := strconv.Unquote(t)
+		if err != nil || strconv.Quote(u) != t {
+			return v
+		}
+		t = u
+	}
+}
+
 // summarize renders a property as one readable line.
 func summarize(p xProp) string {
 	if isContainer(p) {
@@ -157,6 +180,14 @@ func summarize(p xProp) string {
 		return typeLabel(p) + " {" + strconv.Itoa(n) + " children}"
 	}
 	v := decodeVal(p)
+	switch p.Type {
+	case "null":
+		return nullMarker
+	case "uninitialized":
+		return uninitializedMarker
+	case "string":
+		v = renderString(v)
+	}
 	if r := []rune(v); len(r) > 300 {
 		v = string(r[:300]) + "…"
 	}

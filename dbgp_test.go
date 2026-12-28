@@ -552,3 +552,58 @@ func TestXMsgParsesException(t *testing.T) {
 		t.Fatalf("Message location = %s:%d; want file:///app/t.php:14", r.Message.Filename, r.Message.Lineno)
 	}
 }
+
+// --- empty, null and uninitialized markers (issue #101) -----------------------
+
+func TestSummarizeValueMarkers(t *testing.T) {
+	str := func(v string) string {
+		return `<property type="string" encoding="base64">` + base64.StdEncoding.EncodeToString([]byte(v)) + `</property>`
+	}
+	for _, tc := range []struct{ name, xml, want string }{
+		{"empty string", str(""), `""`},
+		{"null", `<property type="null"></property>`, "null"},
+		{"uninitialized", `<property type="uninitialized"></property>`, "<uninitialized>"},
+		{"literal null string", str("null"), `"null"`},
+		{"literal uninitialized string", str("<uninitialized>"), `"<uninitialized>"`},
+		{"literal two quotes", str(`""`), `"\"\""`},
+		{"literal quoted null", str(`"null"`), `"\"null\""`},
+		{"other quoted string stays raw", str(`"abc"`), `"abc"`},
+		{"back-quoted null stays raw", str("`null`"), "`null`"},
+		{"other string stays raw", str("hello"), "hello"},
+		{"int", `<property type="int">0</property>`, "0"},
+		{"bool", `<property type="bool">1</property>`, "1"},
+		{"float", `<property type="float">1.5</property>`, "1.5"},
+		{"resource", `<property type="resource">null</property>`, "null"},
+		{"other type without text", `<property type="foo"></property>`, ""},
+		{"whitespace string stays raw", str("  "), "  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r xResp
+			if err := unmarshal(xmlProlog+`<response command="eval" status="break">`+tc.xml+`</response>`, &r); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if got := summarize(r.Props[0]); got != tc.want {
+				t.Fatalf("summarize = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValueMarkersInTreeAndLocals(t *testing.T) {
+	props := []xProp{
+		{Name: "$e", Type: "string"},
+		{Name: "$n", Type: "null"},
+		{Name: "$u", Type: "uninitialized"},
+	}
+	want := "\n  $e (string) = \"\"\n  $n (null) = null\n  $u (uninitialized) = <uninitialized>"
+	if got := formatTree(xProp{Name: "$a", Type: "array", Children: props}, 1); got != "$a (array) 3 children"+want {
+		t.Fatalf("formatTree = %q", got)
+	}
+	if got := formatLocals(props); got != "locals:"+want {
+		t.Fatalf("formatLocals = %q", got)
+	}
+	// Another type without text keeps the "name (type) = value" shape.
+	if got := formatLocals([]xProp{{Name: "$x", Type: "foo"}}); got != "locals:\n  $x (foo) = " {
+		t.Fatalf("formatLocals = %q", got)
+	}
+}

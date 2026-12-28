@@ -47,7 +47,7 @@ func TestContextFormatsVariables(t *testing.T) {
 	if command := <-response; command != "context_get -i 1 -d 1" {
 		t.Fatalf("engine got %q", command)
 	}
-	want := "$n (int) = 7\n$s (string) = hello\n$u (uninitialized) = \n"
+	want := "$n (int) = 7\n$s (string) = hello\n$u (uninitialized) = <uninitialized>\n"
 	if err != nil || out != want {
 		t.Fatalf("Context() = %q, %v; want %q", out, err, want)
 	}
@@ -283,5 +283,48 @@ func TestStopWithoutSession(t *testing.T) {
 	out, err := s.Stop()
 	if err != nil || out != "stopped" || s.state != "no session" {
 		t.Fatalf("Stop() = %q, %v, state %q", out, err, s.state)
+	}
+}
+
+// Every tool that prints a value shows distinct markers (issue #101).
+func TestToolsShowValueMarkers(t *testing.T) {
+	for _, tc := range []struct{ typ, marker string }{
+		{"string", `""`},
+		{"null", "null"},
+		{"uninitialized", "<uninitialized>"},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			prop := `<property name="$v" type="` + tc.typ + `"></property>`
+			check := func(tool, command, want string, call func(*session) (string, error)) {
+				t.Helper()
+				s, eng := newActiveSession(t, "break")
+				response := eng.answer(xmlProlog + `<response command="` + command + `" transaction_id="1">` + prop + `</response>`)
+				out, err := call(s)
+				<-response
+				if err != nil || out != want {
+					t.Fatalf("%s = %q, %v; want %q", tool, out, err, want)
+				}
+			}
+			line := "$v (" + tc.typ + ") = " + tc.marker
+			check("context", "context_get", line+"\n", func(s *session) (string, error) { return s.Context(0, 0) })
+			check("eval", "eval", tc.marker, func(s *session) (string, error) { return s.Eval("$v") })
+			check("property_get", "property_get", line, func(s *session) (string, error) {
+				return s.PropertyGet("$v", 0, 0, defaultMaxDepth, 4096, 0)
+			})
+			check("watch_list", "eval", "watches:\n  [1] $v = "+tc.marker, func(s *session) (string, error) {
+				s.watches = []watch{{id: 1, expr: "$v"}}
+				return s.WatchList()
+			})
+
+			s, _ := newActiveSession(t, "break")
+			r := &xResp{Status: "break"}
+			r.ReturnValue = &struct {
+				Props []xProp `xml:"property"`
+			}{Props: []xProp{{Type: tc.typ}}}
+			want := "\nreturn_value=(" + tc.typ + ") " + tc.marker
+			if out := s.stepOutputLocked(r); !strings.HasSuffix(out, want) {
+				t.Fatalf("step output = %q; want suffix %q", out, want)
+			}
+		})
 	}
 }

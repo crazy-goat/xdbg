@@ -236,6 +236,17 @@ Use `property_set` with `{name: "$arr['a b']", value: "99"}` to change that entr
 xdbg escapes quotes and backslashes in property names for DBGp.
 Property names must not contain NUL bytes.
 
+## Empty and null values
+
+An empty string shows as `""`, null as `null` and an uninitialized value as
+`<uninitialized>`. `property_get` always quotes strings. In other outputs:
+A string is shown in quotes when its text is `null`, `<uninitialized>` or
+`""`, or a double-quoted Go string of one of these, at any depth. Other strings
+are shown as they are.
+
+A local with no value yet shows `<uninitialized>` in `context` and step locals,
+but `null` in `eval` and watches.
+
 ## Large arrays and nested values
 
 `property_get` lists children with their full names. Pass a full name back to

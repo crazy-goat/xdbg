@@ -506,7 +506,7 @@ Example with `{locals: true}`:
 state=break reason=ok
 location=/home/me/app/t.php:19
 locals:
-  $local (uninitialized)
+  $local (uninitialized) = <uninitialized>
   $x (int) = 1
 ```
 Example when stopped on an exception:
@@ -533,10 +533,11 @@ When watches are registered, every `xdbg_run` and `xdbg_step_*` that stops
 with `status=break` adds a `watches:` block after the location and any
 `locals:` block. Each line is `  [<id>] <expr> = <value>`. A watch error
 shows in its line (for example `eval error 206: ...`) and does not stop the
-other watches or fail the step. A null or undefined result shows `null`; a
-result without a property shows `(no result)`; a long value is cut at 200
-bytes plus `…`. CR and LF in expressions and values show as literal `\r`
-and `\n` sequences, so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
+other watches or fail the step. A null or undefined result shows `null` (see
+[value markers](#value-markers)); a result without a property shows
+`(no result)`; a long value is cut at 200 bytes plus `…`. CR and LF in
+expressions and values show as literal `\r` and `\n` sequences, so each watch
+stays on one line. Watches are not evaluated after `xdbg_pause` or for any
 status other than `break`. With no watches, the output is identical to the
 output without this feature.
 ```
@@ -546,6 +547,31 @@ watches:
   [1] $i = 3
   [2] count($items) = 10
 ```
+
+### Value markers
+`xdbg_context`, `xdbg_eval`, `xdbg_property_get`, step locals, watches and
+`return_value` never show a blank value for these:
+
+| Value | Shown as |
+|---|---|
+| Empty string | `""` |
+| null | `null` |
+| Uninitialized variable | `<uninitialized>` |
+
+`xdbg_property_get` always shows strings in quotes. The other outputs show
+strings without quotes, with one exception. A string is shown in quotes when its text is `null`, `<uninitialized>` or
+`""`, or a double-quoted Go string of one of these, at any depth. Other strings
+are shown as they are.
+So the string `null` shows as `"null"`. A value of another type that has no
+text shows as nothing after `=`.
+
+Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
+- A local that has no value yet shows `<uninitialized>` in `xdbg_context` and
+  step locals. `xdbg_eval` and watches show `null` for it. `xdbg_property_get`
+  returns `property_get error 300: can not get property`.
+- An uninitialized typed property is not in the child list of its object.
+  `xdbg_property_get` with its full name shows `<uninitialized>`. `xdbg_eval`
+  returns error 206.
 
 ### `xdbg_run_to_line(string file, int line)`
 Continues a paused session (`state=started` or `state=break`) until `line`
@@ -635,6 +661,8 @@ Returns an error if the expression throws.
 The expression runs in the current frame only (frame 0); Xdebug ignores a
 depth argument for `eval`. Side effects are real: `$counter++`, a method call
 that changes state, or a new variable assignment changes the debugged program.
+An empty string, null and uninitialized are shown as described in
+[value markers](#value-markers).
 An undefined variable returns `null` with no error; use
 `isset($x) ? $x : '<undefined>'` to tell undefined from a real null. Only
 expressions are allowed: `echo`, `return` and statements return error 206,
