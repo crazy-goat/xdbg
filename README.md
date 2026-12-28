@@ -506,7 +506,7 @@ Example with `{locals: true}`:
 state=break reason=ok
 location=/home/me/app/t.php:19
 locals:
-  $local (uninitialized)
+  $local (uninitialized) = <uninitialized>
   $x (int) = 1
 ```
 Example when stopped on an exception:
@@ -533,7 +533,8 @@ When watches are registered, every `xdbg_run` and `xdbg_step_*` that stops
 with `status=break` adds a `watches:` block after the location and any
 `locals:` block. Each line is `  [<id>] <expr> = <value>`. A watch error
 shows in its line (for example `eval error 206: ...`) and does not stop the
-other watches or fail the step. A null or undefined result shows `null`; a
+other watches or fail the step. A null or undefined result shows `null` (see
+[value markers](#value-markers)); a
 result without a property shows `(no result)`; a long value is cut at 200
 bytes plus `…`. CR and LF in expressions and values show as literal `\r`
 and `\n` sequences, so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
@@ -546,6 +547,21 @@ watches:
   [1] $i = 3
   [2] count($items) = 10
 ```
+
+### Value markers
+`xdbg_context`, `xdbg_eval`, `xdbg_property_get`, step locals, watches and
+`return_value` never show a blank value for these:
+
+| Value | Shown as |
+|---|---|
+| Empty string | `""` |
+| null | `null` |
+| Uninitialized variable | `<uninitialized>` |
+
+`xdbg_property_get` always shows strings in quotes. The other outputs show a
+string without quotes. A string whose text is `null`, `<uninitialized>` or `""`
+(or a quoted form of these) is the exception. It is shown in quotes with
+escapes, so the string `null` shows as `"null"`.
 
 ### `xdbg_run_to_line(string file, int line)`
 Continues a paused session (`state=started` or `state=break`) until `line`
@@ -635,6 +651,8 @@ Returns an error if the expression throws.
 The expression runs in the current frame only (frame 0); Xdebug ignores a
 depth argument for `eval`. Side effects are real: `$counter++`, a method call
 that changes state, or a new variable assignment changes the debugged program.
+An empty string, null and uninitialized are shown as described in
+[value markers](#value-markers).
 An undefined variable returns `null` with no error; use
 `isset($x) ? $x : '<undefined>'` to tell undefined from a real null. Only
 expressions are allowed: `echo`, `return` and statements return error 206,
