@@ -288,7 +288,8 @@ breaks, as do U+2028 and U+2029. Tabs, spaces and the zero width joiners
 (U+200C, U+200D) stay. Other control and non-printing characters are dropped.
 The size in the header counts the bytes that the script printed.
 
-- Only the first 64 KiB (as printed) of the unread output are kept. Then the block has the
+- Only the first 64 KiB (as printed) of the unread output are kept. The block text
+  can be longer, because of the `| ` prefixes and the markers. Then the block has the
   line `[... <N> bytes dropped ...]`. The cut does not split a UTF-8 character.
 - Output that is not valid UTF-8, or that has a NUL byte, shows as
   `[<N> bytes of binary output]`. An incomplete UTF-8 character at the very end
@@ -313,7 +314,8 @@ Limits:
   cookie name and the usual attributes: `Set-Cookie: PHPSESSID=<hidden>; path=/`.
   Indented lines that follow it are hidden, with one `<hidden>` line for them. A line that the script prints
   in this form is masked too, but `x Set-Cookie: …` is not. The mask protects
-  against accidental exposure, not against a hostile script.
+  against accidental exposure, not against a hostile script. For example, a script that
+  prints a bare CR directly after a cookie line can show the text that follows.
 - **All other secrets that the script sends or prints are shown**, for example
   an `Authorization` or `X-Auth-Token` response header, or a token in a
   `Location` URL. The command output that `xdbg_run_command` returns is shown as
