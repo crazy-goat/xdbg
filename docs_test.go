@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
+	"maps"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -79,72 +81,298 @@ func TestREADMEHasNoUnknownTools(t *testing.T) {
 	}
 }
 
-func TestREADMEToolParamsMatchSchema(t *testing.T) {
-	readme := readDoc(t, "README.md")
-	heading := regexp.MustCompile("\x60xdbg_([a-z_]+)\\(([^)]*)\\)\x60")
-	docParams := make(map[string][]string)
-	generic := regexp.MustCompile("<[^>]*>")
-	for _, line := range strings.Split(string(readme), "\n") {
-		if !strings.HasPrefix(line, "### ") {
-			continue
-		}
-		for _, match := range heading.FindAllStringSubmatch(line, -1) {
-			name := match[1]
-			params := strings.TrimSpace(generic.ReplaceAllString(match[2], ""))
-			var names []string
-			if params != "" {
-				for _, param := range strings.Split(params, ",") {
-					fields := strings.Fields(param)
-					if len(fields) < 2 {
-						t.Errorf("%s: cannot parse README parameter %q", name, param)
-						continue
-					}
-					names = append(names, fields[len(fields)-1])
-				}
+// docParam is one parameter of a README tool heading, for example `int? line`.
+type docParam struct {
+	typ, name string
+	optional  bool
+}
+
+var (
+	docHeading = regexp.MustCompile("\x60xdbg_([a-z_]+)\\(([^)]*)\\)\x60")
+	docParamRe = regexp.MustCompile(`^(map<[a-z]+, ?[a-z]+>|[a-z]+)(\?)? +([A-Za-z_]+)$`)
+	// The forms that the README must use in the text of a tool section:
+	// "`name` is `a`, `b`, or `c`", "`name` defaults to `x`", "`name` ... (at least 1)".
+	docEnum      = regexp.MustCompile("\x60([A-Za-z_]+)\x60 is (\x60[^\x60]+\x60(?:,? (?:or )?\x60[^\x60]+\x60)+)")
+	docDefault   = regexp.MustCompile("\x60([A-Za-z_]+)\x60 defaults to \x60?([^\\s\x60,;.)]+)")
+	docMinimum   = regexp.MustCompile("\x60([A-Za-z_]+)\x60[^\x60.]*\\(at least (\\d+)\\)")
+	docBackticks = regexp.MustCompile("\x60([^\x60]+)\x60")
+	// The schema has no "default" key: the descriptions state the defaults.
+	schemaDefaults = []*regexp.Regexp{
+		regexp.MustCompile(`(\d+) = [\w-]+ \(default\)`), // 0 = locals (default)
+		regexp.MustCompile(`on (\w+) \(default\)`),       // on call (default)
+		regexp.MustCompile(`default ([^\s,;.)]+)`),       // default GET
+	}
+)
+
+// splitParams splits a signature at the commas outside <>.
+func splitParams(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i, r := range s {
+		switch r {
+		case '<':
+			depth++
+		case '>':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:i]))
+				start = i + 1
 			}
-			if _, exists := docParams[name]; exists {
-				t.Errorf("README.md has duplicate tool heading for %q", name)
-			}
-			docParams[name] = names
 		}
 	}
+	if last := strings.TrimSpace(s[start:]); last != "" {
+		out = append(out, last)
+	}
+	return out
+}
 
-	for _, tool := range allTools() {
+// schemaType writes the type of a schema property as the README signatures do.
+func schemaType(property map[string]any) string {
+	typ, _ := property["type"].(string)
+	switch typ {
+	case "integer":
+		return "int"
+	case "boolean":
+		return "bool"
+	case "object":
+		if values, ok := property["additionalProperties"].(map[string]any); ok {
+			return "map<string," + schemaType(values) + ">"
+		}
+	}
+	return typ
+}
+
+func schemaDefault(description string) string {
+	for _, re := range schemaDefaults {
+		if m := re.FindStringSubmatch(description); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// readmeSections returns the signatures and the text (on one line) of each tool.
+func readmeSections(readme string) (params map[string][]docParam, text map[string]string, problems []string) {
+	params = make(map[string][]docParam)
+	text = make(map[string]string)
+	var current []string // tools of the current section
+	for _, line := range strings.Split(readme, "\n") {
+		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
+			current = nil
+		}
+		if !strings.HasPrefix(line, "### ") {
+			for _, name := range current {
+				text[name] += " " + strings.TrimSpace(line)
+			}
+			continue
+		}
+		for _, match := range docHeading.FindAllStringSubmatch(line, -1) {
+			name := match[1]
+			if _, exists := params[name]; exists {
+				problems = append(problems, fmt.Sprintf("README.md has duplicate tool heading for %q", name))
+			}
+			current = append(current, name)
+			params[name] = nil
+			for _, raw := range splitParams(match[2]) {
+				m := docParamRe.FindStringSubmatch(raw)
+				if m == nil {
+					problems = append(problems, fmt.Sprintf("%s: cannot parse README parameter %q", name, raw))
+					continue
+				}
+				params[name] = append(params[name], docParam{typ: strings.ReplaceAll(m[1], " ", ""), name: m[3], optional: m[2] != ""})
+			}
+		}
+	}
+	return params, text, problems
+}
+
+// statements collects what a section says about each parameter.
+func statements(re *regexp.Regexp, section string) map[string][]string {
+	out := make(map[string][]string)
+	for _, m := range re.FindAllStringSubmatch(section, -1) {
+		out[m[1]] = append(out[m[1]], m[2])
+	}
+	return out
+}
+
+// failFunc records one problem of a tool.
+type failFunc func(format string, args ...any)
+
+// checkSignature compares the names, types and optional marks of a heading with
+// the input schema.
+func checkSignature(documented []docParam, schema, properties map[string]any, fail failFunc) {
+	required, ok := schema["required"].([]string)
+	if !ok && schema["required"] != nil {
+		fail("schema required is not a string list: %#v", schema["required"])
+	}
+	seen := make(map[string]bool, len(documented))
+	for _, p := range documented {
+		if seen[p.name] {
+			fail("README.md repeats parameter %q", p.name)
+		}
+		seen[p.name] = true
+		property, ok := properties[p.name].(map[string]any)
+		if !ok {
+			fail("README.md parameter %q is not in the input schema", p.name)
+			continue
+		}
+		if want := schemaType(property); p.typ != want {
+			fail("parameter %q: README type %q, schema type %q", p.name, p.typ, want)
+		}
+		if want := !slices.Contains(required, p.name); p.optional != want {
+			fail("parameter %q: README optional=%t, schema optional=%t", p.name, p.optional, want)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
+		if !seen[name] {
+			fail("schema parameter %q is not in the README.md heading", name)
+		}
+	}
+}
+
+// checkValues compares the enum values, defaults and minimums that a section
+// states with the input schema.
+func checkValues(section string, properties map[string]any, fail failFunc) {
+	enums := statements(docEnum, section)
+	defaults := statements(docDefault, section)
+	minimums := statements(docMinimum, section)
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
+		property, _ := properties[name].(map[string]any)
+		description, _ := property["description"].(string)
+		if strings.TrimSpace(description) == "" {
+			fail("parameter %q has no schema description", name)
+		}
+		checkEnum(name, property["enum"], enums[name], fail)
+		checkStated(name, "default", schemaDefault(description), defaults[name], fail)
+		minimum := ""
+		if v, ok := property["minimum"]; ok {
+			minimum = fmt.Sprint(v)
+		}
+		checkStated(name, "minimum", minimum, minimums[name], fail)
+	}
+}
+
+func checkEnum(name string, schema any, lists []string, fail failFunc) {
+	enum, ok := schema.([]string)
+	if !ok && schema != nil {
+		fail("parameter %q: schema enum is not a string list: %#v", name, schema)
+		return
+	}
+	if len(enum) > 0 && len(lists) == 0 {
+		fail("parameter %q: README has no enum values, schema enum %q", name, enum)
+	}
+	for _, list := range lists {
+		var values []string
+		for _, m := range docBackticks.FindAllStringSubmatch(list, -1) {
+			values = append(values, m[1])
+		}
+		if !slices.Equal(slices.Sorted(slices.Values(values)), slices.Sorted(slices.Values(enum))) {
+			fail("parameter %q: README enum %q, schema enum %q", name, values, enum)
+		}
+	}
+}
+
+// checkStated compares a default or a minimum; "" means that the schema has none.
+func checkStated(name, what, want string, stated []string, fail failFunc) {
+	if want != "" && len(stated) == 0 {
+		fail("parameter %q: README has no %s, schema %s %q", name, what, what, want)
+	}
+	for _, got := range stated {
+		if got != want {
+			fail("parameter %q: README %s %q, schema %s %q", name, what, got, what, want)
+		}
+	}
+}
+
+// checkToolDocs compares the README tool sections with the input schemas.
+func checkToolDocs(readme string, tools []mcpTool) []string {
+	docParams, docText, problems := readmeSections(readme)
+	for _, tool := range tools {
+		fail := func(format string, args ...any) {
+			problems = append(problems, tool.Name+": "+fmt.Sprintf(format, args...))
+		}
 		properties, ok := tool.InputSchema["properties"].(map[string]any)
 		if !ok {
-			t.Errorf("%s: input schema has no properties object", tool.Name)
+			fail("input schema has no properties object")
 			continue
 		}
 		documented, exists := docParams[tool.Name]
 		if !exists {
-			t.Errorf("%s: README.md has no tool heading", tool.Name)
+			fail("README.md has no tool heading")
 			continue
 		}
-		seen := make(map[string]bool, len(documented))
-		for _, name := range documented {
-			if seen[name] {
-				t.Errorf("%s: README.md repeats parameter %q", tool.Name, name)
+		checkSignature(documented, tool.InputSchema, properties, fail)
+		checkValues(docText[tool.Name], properties, fail)
+	}
+	return problems
+}
+
+func TestREADMEToolParamsMatchSchema(t *testing.T) {
+	for _, problem := range checkToolDocs(string(readDoc(t, "README.md")), allTools()) {
+		t.Error(problem)
+	}
+}
+
+func TestCheckToolDocs(t *testing.T) {
+	newTools := func() []mcpTool {
+		return []mcpTool{{Name: "demo", InputSchema: obj(map[string]any{
+			"file":    prop("string", "path"),
+			"count":   map[string]any{"type": "integer", "minimum": 1, "description": "count (>= 1)"},
+			"mode":    map[string]any{"type": "string", "enum": []string{"a", "b"}, "description": "mode; default a"},
+			"headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "headers"},
+			"locals":  prop("boolean", "default false"),
+		}, "file")}}
+	}
+	const good = "### \x60xdbg_demo(string file, int? count, string? mode, map<string,string>? headers, bool? locals)\x60\n" +
+		"\x60count\x60 is a count (at least 1). \x60mode\x60 is \x60a\x60 or\n\x60b\x60. \x60mode\x60 defaults to \x60a\x60.\n" +
+		"\x60locals\x60 defaults to \x60false\x60.\n"
+
+	for _, tc := range []struct {
+		name, old, new, want string
+		schema               func(map[string]any) // changes the input schema
+	}{
+		{name: "good"},
+		{"type", "int? count", "string? count", `demo: parameter "count": README type "string", schema type "int"`, nil},
+		{"map type", "map<string,string>?", "map<string,int>?", `README type "map<string,int>", schema type "map<string,string>"`, nil},
+		{"required written as optional", "string file", "string? file", `parameter "file": README optional=true, schema optional=false`, nil},
+		{"optional written as required", "bool? locals", "bool locals", `parameter "locals": README optional=false, schema optional=true`, nil},
+		{"unknown parameter", "string file,", "string file, int other,", `parameter "other" is not in the input schema`, nil},
+		{"missing parameter", ", bool? locals", "", `schema parameter "locals" is not in the README.md heading`, nil},
+		{"no type", "string file", "file", `cannot parse README parameter "file"`, nil},
+		{"enum value", "or\n\x60b\x60", "or\n\x60c\x60", `README enum ["a" "c"], schema enum ["a" "b"]`, nil},
+		{"no enum", "\x60mode\x60 is", "mode is", `README has no enum values`, nil},
+		{"default", "to \x60false\x60", "to \x60true\x60", `README default "true", schema default "false"`, nil},
+		{"no default", "\x60locals\x60 defaults", "locals defaults", `README has no default, schema default "false"`, nil},
+		{"minimum", "at least 1", "at least 0", `README minimum "0", schema minimum "1"`, nil},
+		{"no minimum", "(at least 1)", "", `README has no minimum, schema minimum "1"`, nil},
+		{"text of another section", "\x60locals\x60 defaults", "\n## Other\n\x60locals\x60 defaults", `README has no default`, nil},
+		{"no heading", "xdbg_demo", "xdbg_other", "README.md has no tool heading", nil},
+		{"enum of another type", "\x60mode\x60 is", "mode is", `parameter "mode": schema enum is not a string list`, func(schema map[string]any) {
+			schema["properties"].(map[string]any)["mode"].(map[string]any)["enum"] = []any{"a", "b"}
+		}},
+		{"required of another type", "", "", `schema required is not a string list`, func(schema map[string]any) {
+			schema["required"] = []any{"file"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(good, tc.old) {
+				t.Fatalf("the good README has no %q", tc.old)
 			}
-			seen[name] = true
-			if _, ok := properties[name]; !ok {
-				t.Errorf("%s: README.md parameter %q is not in the input schema", tool.Name, name)
+			tools := newTools()
+			if tc.schema != nil {
+				tc.schema(tools[0].InputSchema)
 			}
-		}
-		expected := make([]string, 0, len(properties))
-		for name := range properties {
-			expected = append(expected, name)
-		}
-		sort.Strings(expected)
-		sort.Strings(documented)
-		if len(documented) != len(expected) {
-			t.Errorf("%s: README params %v, schema params %v", tool.Name, documented, expected)
-			continue
-		}
-		for i := range expected {
-			if documented[i] != expected[i] {
-				t.Errorf("%s: README params %v, schema params %v", tool.Name, documented, expected)
-				break
+			problems := checkToolDocs(strings.Replace(good, tc.old, tc.new, 1), tools)
+			if tc.want == "" {
+				if len(problems) != 0 {
+					t.Errorf("unexpected problems: %q", problems)
+				}
+				return
 			}
-		}
+			if !strings.Contains(strings.Join(problems, "\n"), tc.want) {
+				t.Errorf("problems %q, want %q", problems, tc.want)
+			}
+		})
 	}
 }
