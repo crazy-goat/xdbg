@@ -185,7 +185,7 @@ func TestTwoSessionsIndependentTx(t *testing.T) {
 }
 
 func TestPickDefaultsToActive(t *testing.T) {
-	s, _, b := twoSessions(t)
+	s, a, b := twoSessions(t)
 	// Session 1 is paused, so it stays active.
 	for id, want := range map[int]int{0: 1, 1: 1, 2: 2} {
 		if c, err := s.pick(id); err != nil || c.id != want {
@@ -195,9 +195,17 @@ func TestPickDefaultsToActive(t *testing.T) {
 	if _, err := s.pick(5); err == nil || err.Error() != "no session 5 (live: 1, 2)" {
 		t.Errorf("pick(5) = %v", err)
 	}
-	got := callAsync(func() (string, error) { return s.stackOf(2) })
-	b.reply(b.next("stack_get"), `<response command="stack_get"/>`)
-	await(t, got)
+	m := newMCP(s)
+	got := callAsync(func() (string, error) { return m.call("stack", map[string]any{"session": float64(2)}) })
+	b.reply(b.next("stack_get"), `<response command="stack_get"><stack where="{main}" level="0" filename="file:///d/b.php" lineno="4"/></response>`)
+	if out := await(t, got); out != "session=2\n#0 {main}  /l/b.php:4\n" {
+		t.Errorf("stack = %q", out)
+	}
+	select {
+	case cmd := <-a.cmds:
+		t.Errorf("engine 1 got %q", cmd)
+	default:
+	}
 
 	status := s.Status()
 	for _, want := range []string{
@@ -216,7 +224,7 @@ func TestBreakpointIDsMapPerSession(t *testing.T) {
 	if _, err := s.BreakpointRemove("70001"); err == nil || !strings.Contains(err.Error(), "q1") {
 		t.Errorf("remove by engine id = %v; want the handle named", err)
 	}
-	if got, err := s.BreakpointList(); err != nil || got != "id=q1 /l/b.php:4\n" {
+	if got, err := s.BreakpointList(); err != nil || got != "id=q1 /l/b.php:4\n(all sessions; for the hit counts of one, pass session)\n" {
 		t.Errorf("list = %q, %v", got, err)
 	}
 	got := callAsync(func() (string, error) { return s.BreakpointRemove("q1") })
@@ -353,6 +361,9 @@ func TestContinuationReturnsWhenOtherSessionPauses(t *testing.T) {
 			if !strings.HasPrefix(got, want) {
 				t.Fatalf("%s = %q; want prefix %q", command, got, want)
 			}
+			if next := "\nsession 1 can wait for session 2: run session 2 until its script finishes, then call stop with session=2"; !strings.HasSuffix(got, next) {
+				t.Errorf("%s = %q; want suffix %q", command, got, next)
+			}
 			if listenerAddr(s) != "" {
 				t.Error("the listener is open after the early return")
 			}
@@ -363,12 +374,14 @@ func TestContinuationReturnsWhenOtherSessionPauses(t *testing.T) {
 			// B runs to its end, then A gets its answer.
 			runB := callAsync(func() (string, error) { return s.step("run", false) })
 			b.finishRun(b.next("run"))
-			if got := await(t, runB); !strings.HasPrefix(got, "state=stopping") {
-				t.Errorf("run B = %q", got)
+			wantB := "state=stopping reason=ok\nlocation=-\nsession=2\n(script finished)\n" +
+				"note: the request of session 2 stays open until you call stop with session=2; a session that waits for it cannot continue before that"
+			if got := await(t, runB); got != wantB {
+				t.Errorf("run B = %q; want %q", got, wantB)
 			}
 			stop := callAsync(s.Stop)
 			b.stopped()
-			if got := await(t, stop); got != "stopped\nactive session is now 1 (state=running)" {
+			if got := await(t, stop); got != "stopped\nactive session is now 1 (state=running)\ncall status for its result; while it shows state=running, call status again" {
 				t.Errorf("stop = %q", got)
 			}
 			a.breakAt(cmdA, "a.php", "8")
@@ -396,7 +409,7 @@ func TestRunWaitsWhileOtherSessionWasPausedBefore(t *testing.T) {
 	s, a, _ := twoSessions(t)
 	run := callAsync(func() (string, error) { return s.step("run", false) })
 	a.breakAt(a.next("run"), "a.php", "3")
-	if got := await(t, run); got != "state=break reason=ok\nlocation=/l/a.php:3" {
+	if got := await(t, run); got != "state=break reason=ok\nlocation=/l/a.php:3\nsession=1" {
 		t.Errorf("run = %q", got)
 	}
 }
@@ -591,6 +604,9 @@ func TestOnlyConnectionLostDuringSetup(t *testing.T) {
 		_ = initOnly(t, addr).Close()
 		if got := await(t, result); !strings.Contains(got, "DBGp handshake failed after Xdebug connected (") {
 			t.Errorf("limit %d: listen = %q", limit, got)
+		}
+		if got := s.Status(); !strings.HasPrefix(got, "state=no session\n") {
+			t.Errorf("limit %d: status = %q", limit, got)
 		}
 	}
 }

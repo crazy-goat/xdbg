@@ -1081,7 +1081,8 @@ func (s *session) statusOf(id int) (string, error) {
 	}
 	c.mu.Lock()
 	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", c.stateLocked(), c.location(), len(s.pending))
-	if n := c.stdout.size(); n > 0 {
+	// No result shows the output of a session that stop or detach has ended.
+	if n := c.stdout.size(); n > 0 && !c.ended {
 		out += fmt.Sprintf("\nstdout_buffered=%d bytes", n)
 	}
 	if c.lastRun != "" {
@@ -1090,7 +1091,11 @@ func (s *session) statusOf(id int) (string, error) {
 	}
 	c.mu.Unlock()
 	if s.multiLocked() {
-		out += "\n" + s.sessionLinesLocked()
+		if id != 0 {
+			out = fmt.Sprintf("session=%d\n%s", c.id, out)
+		}
+		lines := s.sessionLinesLocked()
+		out += fmt.Sprintf("\nsessions=%d\n%s", len(lines), strings.Join(lines, "\n"))
 	}
 	s.rejMu.Lock()
 	defer s.rejMu.Unlock()
@@ -1335,9 +1340,13 @@ func (s *session) breakpointListOf(id int) (string, error) {
 		defer s.mu.Unlock()
 		return s.handleListLocked(), nil
 	}
-	hasConn := c.live()
+	hasConn, several := c.live(), s.multiLocked()
 	s.mu.Unlock()
 	var b strings.Builder
+	if several {
+		fmt.Fprintf(&b, "session=%d\n", c.id)
+	}
+	header := b.Len()
 	note := ""
 	if hasConn {
 		r, _, err := s.cmdID(id, "breakpoint_list", "")
@@ -1350,7 +1359,14 @@ func (s *session) breakpointListOf(id int) (string, error) {
 		}
 		s.mu.Lock()
 		for _, e := range r.Breakpoints {
-			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", e.ID, e.State, describeEngineBkpt(e, s.toHost), e.HitCount)
+			id := e.ID
+			// With several sessions only the handle is a public id.
+			if several {
+				c.mu.Lock()
+				id = c.handleOfLocked(id)
+				c.mu.Unlock()
+			}
+			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", id, e.State, describeEngineBkpt(e, s.toHost), e.HitCount)
 		}
 		s.mu.Unlock()
 	}
@@ -1367,8 +1383,8 @@ func (s *session) breakpointListOf(id int) (string, error) {
 		}
 	}
 	b.WriteString(note)
-	if b.Len() == 0 {
-		return "(none)", nil
+	if b.Len() == header {
+		b.WriteString("(none)")
 	}
 	return b.String(), nil
 }
@@ -1398,6 +1414,7 @@ func (s *session) handleListLocked() string {
 	if b.Len() == 0 {
 		return "(none)"
 	}
+	b.WriteString("(all sessions; for the hit counts of one, pass session)\n")
 	return b.String()
 }
 
@@ -1426,6 +1443,10 @@ func (s *session) breakpointRemoveOf(sessionID int, id string) (string, error) {
 		return "", err
 	}
 	if s.multiLocked() {
+		if sessionID != 0 {
+			s.unlockList()
+			return "", fmt.Errorf("breakpoints are global: breakpoint_remove removes from every session; call it again without session")
+		}
 		return s.removeFromAllUnlock(id)
 	}
 	found, qid, engineID := false, "", id
@@ -1888,6 +1909,10 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 // caller holds c.mu.
 func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, c.location())
+	multi := slices.Contains(several, true)
+	if multi {
+		out += fmt.Sprintf("\nsession=%d", c.id)
+	}
 	if c.excClass != "" {
 		out += "\nexception=" + c.excClass
 		if c.excCode != "" {
@@ -1899,12 +1924,8 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	}
 	if len(r.Breakpoints) == 1 {
 		id := r.Breakpoints[0].ID
-		if slices.Contains(several, true) {
-			for qid, b := range c.bps {
-				if b.id == id {
-					id = qid
-				}
-			}
+		if multi {
+			id = c.handleOfLocked(id)
 		}
 		out += "\nbreakpoint=id=" + id + " " + describeEngineBkpt(r.Breakpoints[0], c.s.toHost)
 	}
@@ -1917,6 +1938,10 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	}
 	if r.Status == "stopping" {
 		out += "\n(script finished)"
+		if multi {
+			// Xdebug holds the request of a finished script open until stop.
+			out += fmt.Sprintf("\nnote: the request of session %d stays open until you call stop with session=%d; a session that waits for it cannot continue before that", c.id, c.id)
+		}
 	}
 	return out
 }
@@ -2082,17 +2107,23 @@ func (s *session) stackOf(id int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	several := s.multi()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var b strings.Builder
+	if several {
+		fmt.Fprintf(&b, "session=%d\n", c.id)
+	}
+	header := b.Len()
 	for _, st := range r.Stacks {
 		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, st.Where, s.toHost(st.Filename), st.Lineno)
 	}
-	if b.Len() == 0 {
+	if b.Len() == header {
 		if c.shutdown {
-			return "(no stack: script is in shutdown after a fatal error)", nil
+			b.WriteString("(no stack: script is in shutdown after a fatal error)")
+		} else {
+			b.WriteString("(no stack — not paused?)")
 		}
-		return "(no stack — not paused?)", nil
 	}
 	return b.String(), nil
 }
@@ -2285,13 +2316,23 @@ func (s *session) end(id int, name, done string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	c.mu.Lock()
+	c.ended = true
+	c.mu.Unlock()
 	if c.live() {
 		s.dropConnLocked(c)
 	} else if c == s.cur {
 		s.dropLocked()
 	}
 	if several && wasActive && s.cur != c && s.cur.live() {
-		done += fmt.Sprintf("\nactive session is now %d (state=%s)", s.cur.id, s.cur.currentState())
+		s.cur.mu.Lock()
+		state, lastRun := s.cur.stateLocked(), s.cur.lastRun
+		s.cur.mu.Unlock()
+		done += fmt.Sprintf("\nactive session is now %d (state=%s)", s.cur.id, state)
+		// Nobody waits for this session: its run returned early.
+		if state == "running" || lastRun != "" {
+			done += "\ncall status for its result; while it shows state=running, call status again"
+		}
 	}
 	return done, nil
 }

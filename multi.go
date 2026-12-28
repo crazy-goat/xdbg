@@ -123,6 +123,34 @@ func (s *session) nameSession(c *engineConn, err error) error {
 	return err
 }
 
+// SessionsList lists the live sessions, the active one marked with `*`.
+func (s *session) SessionsList() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lines := s.sessionLinesLocked()
+	if len(lines) == 0 {
+		return "(no live sessions)"
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SessionSelect makes session id the active one and returns its status.
+func (s *session) SessionSelect(id int) (string, error) {
+	if id == 0 {
+		return "", errors.New("session is required (see sessions_list)")
+	}
+	s.mu.Lock()
+	c, err := s.pickLocked(id)
+	if err == nil {
+		s.makeActiveLocked(c)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return s.statusOf(id)
+}
+
 // makeActiveLocked makes the live connection c the active one. s.mu must be
 // held.
 func (s *session) makeActiveLocked(c *engineConn) {
@@ -858,7 +886,10 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.lastRun = c.summaryLocked(err)
+		// After stop or detach there is nothing left to report.
+		if !c.ended {
+			c.lastRun = c.summaryLocked(err)
+		}
 	}()
 
 	var r result
@@ -874,7 +905,8 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 			if c.live() && c.answered.Load() == answered {
 				abandoned = true
 				defer s.mu.Unlock()
-				return fmt.Sprintf("session %d still running; %s", c.id, s.pausedNoteLocked(w.conn)), true, nil
+				return fmt.Sprintf("session %d still running; %s\nsession %d can wait for session %d: run session %d until its script finishes, then call stop with session=%d",
+					c.id, s.pausedNoteLocked(w.conn), c.id, w.conn.id, w.conn.id, w.conn.id), true, nil
 			}
 			s.mu.Unlock()
 			r = <-done
@@ -903,9 +935,16 @@ func (s *session) pausedNoteLocked(c *engineConn) string {
 	note := fmt.Sprintf("session %d paused at %s", c.id, c.location())
 	c.mu.Unlock()
 	if c == s.cur {
-		return note + fmt.Sprintf("\nsession %d is now the active session: call run/step to drive it; status lists all sessions", c.id)
+		return note + fmt.Sprintf("\nsession %d is now the active session: call stack, context or run/step to drive it; sessions_list shows all sessions", c.id)
 	}
-	return note + fmt.Sprintf("\nsession %d stays the active session; session %d waits until it ends", s.cur.id, c.id)
+	return note + "\n" + s.notActiveNoteLocked(c)
+}
+
+// notActiveNoteLocked says how to drive c, which is not the active session.
+// s.mu must be held.
+func (s *session) notActiveNoteLocked(c *engineConn) string {
+	return fmt.Sprintf("session %d stays the active session; to drive session %d, call session_select with session=%d, or pass session=%d to the other tools",
+		s.cur.id, c.id, c.id, c.id)
 }
 
 // summaryLocked is the short result of a run or step that nobody waited for.
@@ -914,30 +953,34 @@ func (c *engineConn) summaryLocked(err error) string {
 	if err != nil {
 		return "error: " + truncateBytes(strings.ReplaceAll(err.Error(), "\n", " "), 500)
 	}
-	out := fmt.Sprintf("state=%s location=%s", c.stateLocked(), c.location())
+	state := c.stateLocked()
+	out := fmt.Sprintf("state=%s location=%s", state, c.location())
 	if c.excClass != "" {
 		out += " exception=" + c.excClass
 		if c.excMsg != "" {
 			out += ": " + truncateBytes(strings.ReplaceAll(c.excMsg, "\n", " "), 200)
 		}
 	}
+	if state == "stopping" {
+		out += fmt.Sprintf(" (script finished; call stop with session=%d to let its request end)", c.id)
+	}
 	return out
 }
 
-// sessionLinesLocked lists the live sessions for status. s.mu must be held.
-func (s *session) sessionLinesLocked() string {
-	out := fmt.Sprintf("sessions=%d", len(s.others)+1)
+// sessionLinesLocked is one line per live session. s.mu must be held.
+func (s *session) sessionLinesLocked() []string {
+	var lines []string
 	for _, c := range s.liveConnsLocked() {
 		mark := " "
 		if c == s.cur {
 			mark = "*"
 		}
 		c.mu.Lock()
-		out += fmt.Sprintf("\n%s %d state=%s location=%s fileuri=%s appid=%s", mark, c.id, c.stateLocked(), c.location(),
-			cleanClientText(s.toHost(c.fileuri), 256), cleanClientText(c.appid, 64))
+		lines = append(lines, fmt.Sprintf("%s %d state=%s location=%s fileuri=%s appid=%s", mark, c.id, c.stateLocked(), c.location(),
+			cleanClientText(s.toHost(c.fileuri), 256), cleanClientText(c.appid, 64)))
 		c.mu.Unlock()
 	}
-	return out
+	return lines
 }
 
 // outcome returns the connection that ended the wait of a, and its state.
@@ -980,7 +1023,7 @@ func (s *session) waitText(what string, c *engineConn, state string) string {
 		out = fmt.Sprintf("%s fired; %s paused at script start — call run/step to drive", what, name)
 	}
 	if several && c != s.cur {
-		out += fmt.Sprintf("\nsession %d stays the active session; session %d waits until it ends", s.cur.id, c.id)
+		out += "\n" + s.notActiveNoteLocked(c)
 	}
 	return out
 }
