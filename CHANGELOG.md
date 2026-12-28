@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- xdbg now captures the script output (DBGp `stdout -c 1`, copy mode) and returns it in a `--- stdout (N bytes) ---` block at the end of the `run`, `step_*`, `run_to_line`, `eval`, `request`, `request_from_files`, `run_command` and `listen` results. `status` shows `stdout_buffered=N bytes`. The HTTP response and the command output do not change. stderr cannot be captured. Under php-fpm the block also has the response headers, with `Set-Cookie` values. **This changes existing results and is on by default**; `--capture-stdout=false` turns it off (#48)
+- xdbg now captures the script output (DBGp `stdout -c 1`, copy mode) and returns it in a `--- stdout (N bytes) ---` block at the end of the `run`, `step_*`, `run_to_line`, `eval`, `request`, `request_from_files`, `run_command` and `listen` results. `status` shows `stdout_buffered=N bytes`. The HTTP response and the command output do not change. stderr cannot be captured. Under php-fpm the block also has the response headers. Cookie values in lines that start with `Set-Cookie:` show as `<hidden>`; other secrets that the script sends or prints are shown. **This changes existing results and is on by default**; `--capture-stdout=false` turns it off (#48)
 - While the DBGp port is open, xdbg now accepts every extra Xdebug connection, logs its `fileuri`, `appid` and `idekey`, and closes it, so its script runs on without a debugger. `status` shows `rejected=N` and `last_rejected=...` when N is more than 0 (#44)
 - `status` reports `state=running`, with no location, while `run`, `step_*` or `run_to_line` is pending (#112)
 

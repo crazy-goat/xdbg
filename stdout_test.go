@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -198,6 +199,40 @@ func TestStdoutBlock(t *testing.T) {
 	if strings.Contains(got, "binary") || strings.ContainsAny(got, "éz") ||
 		!strings.Contains(got, "a\n[... 3 bytes dropped ...]\n") {
 		t.Errorf("rune cut: %.80q", got[len(got)-80:])
+	}
+}
+
+func TestStdoutMasksCookies(t *testing.T) {
+	b := &stdoutBuffer{}
+	written := 0
+	// One value in several packets, several cookies and mixed case.
+	for _, w := range []string{
+		"Set-Cookie: a=sec", "ret1; path=/; HttpOnly", "\r\n",
+		"set-cookie: b=\"secret2;secret3\"; Path=/\r\n",
+		"SET-COOKIE:c=secret4; secret5; Max-Age=60\r\n",
+		"Set-Cookie: secret6\r\n",
+		"X-Other: shown\r\n",
+	} {
+		b.write([]byte(w))
+		written += len(w)
+	}
+	want := fmt.Sprintf("--- stdout (%d bytes) ---\n", written) +
+		"| Set-Cookie: a=<hidden>; path=/; HttpOnly\n" +
+		"| set-cookie: b=<hidden>\n" +
+		"| SET-COOKIE:c=<hidden>; Max-Age=60\n" +
+		"| Set-Cookie: <hidden>\n" +
+		"| X-Other: shown\n" +
+		"--- end of stdout ---"
+	if got := b.take(); got != want {
+		t.Errorf("block = %q; want %q", got, want)
+	}
+
+	// The cap cuts the value in the middle.
+	head := strings.Repeat("x", maxStdout-22) + "\n"
+	b.write([]byte(head + "Set-Cookie: s=secretsecretsecret; path=/\r\n"))
+	got := b.take()
+	if strings.Contains(got, "secr") || !strings.Contains(got, "\n| Set-Cookie: s=<hidden>\n[... ") {
+		t.Errorf("cut value: %q", got[len(got)-120:])
 	}
 }
 

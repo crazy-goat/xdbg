@@ -303,8 +303,15 @@ Limits:
   that PHP writes to stderr are not in the block. `xdbg_run_command` returns
   them in the command output when the script runs to the end.
 - Under php-fpm, Xdebug also sends the **response headers** as output (checked
-  with 3.3.2). So the block of a web request starts with them, `Set-Cookie`
-  values too. Use `--capture-stdout=false` if they must not reach the agent.
+  with 3.3.2). So the block of a web request starts with them.
+- xdbg masks cookie values, and only those. In each line of the block that
+  starts with `Set-Cookie:` (any case) it shows the cookie name and the usual
+  attributes: `Set-Cookie: PHPSESSID=<hidden>; path=/`. A line of that form in
+  the response body or in CLI output is masked too.
+- **All other secrets that the script sends or prints are shown**, for example
+  an `Authorization` or `X-Auth-Token` response header, a token in a `Location`
+  URL, or a cookie value in the body. `--capture-stdout=false` turns the
+  capture off.
 - Output that the script writes before xdbg set up the session is not captured.
 - With `ob_start()` or the `output_buffering` setting, Xdebug gets the output
   only when PHP flushes the buffer. So it can show in a later result.

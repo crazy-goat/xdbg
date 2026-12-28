@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,6 +105,37 @@ func (o *commandOutput) String() string {
 // maxStdout is how much unread script output is kept for one connection.
 const maxStdout = maxPropertyOutput
 
+// setCookieRE matches a Set-Cookie line of the script output. php-fpm sends the
+// response headers as output.
+var setCookieRE = regexp.MustCompile(`(?im)^(set-cookie:[ \t]*)(.*)$`)
+
+// cookieAttributes are the attributes that stay visible in a masked line.
+var cookieAttributes = []string{"domain", "expires", "httponly", "max-age", "partitioned", "path", "priority", "samesite", "secure"}
+
+// maskCookies hides the cookie values in text. It keeps the cookie name and the
+// known attributes. text must be complete: a value can arrive in several packets.
+func maskCookies(text string) string {
+	return setCookieRE.ReplaceAllStringFunc(text, func(line string) string {
+		m := setCookieRE.FindStringSubmatch(line)
+		name, value, ok := strings.Cut(m[2], "=")
+		if !ok || strings.Contains(name, ";") {
+			return m[1] + "<hidden>"
+		}
+		out := m[1] + name + "=<hidden>"
+		// A quoted value can contain ";", so nothing after it is safe to show.
+		if strings.HasPrefix(strings.TrimSpace(value), `"`) {
+			return out
+		}
+		for _, attr := range strings.Split(value, ";")[1:] {
+			key, _, _ := strings.Cut(attr, "=")
+			if slices.Contains(cookieAttributes, strings.ToLower(strings.TrimSpace(key))) {
+				out += ";" + attr
+			}
+		}
+		return out
+	})
+}
+
 // stdoutBuffer holds the script output of one engine connection that no result
 // has shown yet. It keeps the first maxStdout bytes. The reader goroutine writes
 // it, so mu is a leaf that is never held while waiting. collect, size and take
@@ -156,7 +188,8 @@ func (b *stdoutBuffer) size() int {
 
 // take empties the buffer and returns it as a result block, or "" when there is
 // no output. The output is data of the debugged application: each of its lines
-// starts with "| ", so it cannot pass for a line of xdbg.
+// starts with "| ", so it cannot pass for a line of xdbg. Cookie values are
+// masked; the size in the header counts the real bytes.
 func (b *stdoutBuffer) take() string {
 	if b == nil {
 		return ""
@@ -187,7 +220,7 @@ func (b *stdoutBuffer) take() string {
 		fmt.Fprintf(&out, "[%d bytes of binary output]\n", total)
 	} else {
 		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		text = strings.ReplaceAll(text, "\r", "\n")
+		text = maskCookies(strings.ReplaceAll(text, "\r", "\n"))
 		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
 			out.WriteString("| " + line + "\n")
 		}
