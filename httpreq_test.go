@@ -491,11 +491,8 @@ func TestDoAndWaitSlowHandshakeAfterTimeout(t *testing.T) {
 }
 
 func TestDoAndWaitStuckEngine(t *testing.T) {
-	oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
-	handshakeTimeout, handshakeGrace = 200*time.Millisecond, 0
-	t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
-
 	s := newRequestTestSession(t)
+	s.handshakeTimeout, s.handshakeGrace = 200*time.Millisecond, 0
 	s.dbgAddr = "127.0.0.1:0"
 	requireConnected := stuckEngine(t, s)
 	// The response stays open: its end would shorten the window.
@@ -512,7 +509,7 @@ func TestDoAndWaitStuckEngine(t *testing.T) {
 
 	requireConnected()
 	assertHandshakeTimeout(t, err)
-	if elapsed > engineWindow+handshakeTimeout+2*time.Second {
+	if elapsed > engineWindow+s.handshakeTimeout+2*time.Second {
 		t.Fatalf("DoRequest took %s; a stuck engine must not block forever", elapsed)
 	}
 	assertNoOrphan(t, s, err)
