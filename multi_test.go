@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"net"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +22,9 @@ type multiEngine struct {
 // 70001, as two real Xdebug processes can both answer.
 func dialMulti(t *testing.T, addr, script string) *multiEngine {
 	t.Helper()
-	return serveMulti(t, dialEngine(t, addr), script)
-}
-
-func serveMulti(t *testing.T, conn net.Conn, script string) *multiEngine {
-	t.Helper()
+	conn := dialEngine(t, addr)
+	// An engine of a long test must not fail on the deadline of the dial.
+	_ = conn.SetDeadline(time.Time{})
 	e := &multiEngine{t: t, conn: conn, cmds: make(chan string, 100)}
 	done := make(chan struct{})
 	t.Cleanup(func() {
@@ -472,6 +472,212 @@ func TestStuckHandshakeDoesNotBlockStatus(t *testing.T) {
 	a.breakAt(cmd, "a.php", "3")
 	await(t, run)
 	_ = silent.Close()
+}
+
+// initOnly connects an engine that sends <init> and then nothing.
+func initOnly(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	c := dialEngine(t, addr)
+	if _, err := c.Write([]byte(dbgpPacket(xmlProlog + `<init fileuri="file:///d/x.php"/>`))); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// runningA is a paused first session that now runs, so the port is open.
+func runningA(t *testing.T, limit int) (s *session, a *multiEngine, cmd, addr string, run <-chan string) {
+	t.Helper()
+	s, a = pausedA(t, limit)
+	run = callAsync(func() (string, error) { return s.step("run", false) })
+	cmd = a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	return s, a, cmd, listenerAddr(s), run
+}
+
+func setSetupTimeout(t *testing.T, d time.Duration) {
+	old := setupTimeout
+	setupTimeout = d
+	t.Cleanup(func() { setupTimeout = old })
+}
+
+// A connection that dies during its setup is not a session.
+func TestConnectionLostDuringSetup(t *testing.T) {
+	s, a, cmd, addr, run := runningA(t, 2)
+	b := initOnly(t, addr)
+	_ = b.Close()
+	waitFor(t, "the failed handshake", func() bool {
+		err := s.handshakeError()
+		return err != nil && strings.Contains(err.Error(), "handshake failed") && strings.Contains(err.Error(), "(setup)")
+	})
+	s.mu.Lock()
+	others, joining := len(s.others), len(s.joining)
+	s.mu.Unlock()
+	if others != 0 || joining != 0 {
+		t.Errorf("others = %d, joining = %d; want no trace of the lost connection", others, joining)
+	}
+	// The limit still has room for a second session.
+	c := dialMulti(t, addr, "c.php")
+	c.breakAt(c.next("run"), "c.php", "4")
+	if got := await(t, run); !strings.Contains(got, "paused at /l/c.php:4") {
+		t.Errorf("run = %q", got)
+	}
+	a.breakAt(cmd, "a.php", "3")
+}
+
+// With one connection the result stays as it was: the script is gone.
+func TestOnlyConnectionLostDuringSetup(t *testing.T) {
+	for _, limit := range []int{1, 3} {
+		s := newMultiSession(t, limit, true)
+		addr, result := listen(t, s)
+		_ = initOnly(t, addr).Close()
+		if got := await(t, result); got != "state=no session\nlocation=-\nbreakpoints=1" {
+			t.Errorf("limit %d: listen = %q", limit, got)
+		}
+	}
+}
+
+// An engine that is silent after <init> blocks no other session.
+func TestSilentSetupDoesNotBlockOtherSessions(t *testing.T) {
+	setSetupTimeout(t, 30*time.Second)
+	s, a, cmd, addr, run := runningA(t, 3)
+	silent := initOnly(t, addr)
+	// Its first setup command has arrived, so the setup is under way.
+	if _, err := bufio.NewReader(silent).ReadString(0); err != nil {
+		t.Fatal(err)
+	}
+	if got := await(t, callAsync(func() (string, error) { return s.Status(), nil })); !strings.HasPrefix(got, "state=running\n") {
+		t.Errorf("status = %q", got)
+	}
+	a.breakAt(cmd, "a.php", "3")
+	if got := await(t, run); got != "state=break reason=ok\nlocation=/l/a.php:3" {
+		t.Errorf("run = %q", got)
+	}
+	stop := callAsync(s.Stop)
+	a.stopped()
+	if got := await(t, stop); got != "stopped" {
+		t.Errorf("stop = %q", got)
+	}
+	_ = silent.Close()
+}
+
+// A breakpoint tool waits for a setup, but only for the setup timeout.
+func TestBreakpointToolWaitsForSetup(t *testing.T) {
+	setSetupTimeout(t, 300*time.Millisecond)
+	s, a, cmd, _, run := runningA(t, 3)
+	a.breakAt(cmd, "a.php", "3")
+	await(t, run)
+	_, result := listen(t, s)
+	silent := initOnly(t, listenerAddr(s))
+	if _, err := bufio.NewReader(silent).ReadString(0); err != nil {
+		t.Fatal(err)
+	}
+	set := callAsync(func() (string, error) { return s.SetBreakpoint(bp{file: "c.php", line: 9}) })
+	// The engine of session 1 answers breakpoint_set by itself.
+	if got := await(t, set); !strings.HasPrefix(got, "breakpoint set id=70001 /d/c.php:9") {
+		t.Errorf("set = %q", got)
+	}
+	if got := await(t, result); !strings.Contains(got, "DBGp handshake failed") {
+		t.Errorf("listen = %q; want the silent engine dropped", got)
+	}
+}
+
+// A finished session cannot wait for a newcomer, so the newcomer pauses.
+func TestNewSessionPausesWhenTheOtherHasFinished(t *testing.T) {
+	s, a := pausedA(t, 3)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.finishRun(a.next("run"))
+	await(t, run)
+	addr, result := listen(t, s)
+	b := dialMulti(t, addr, "b.php")
+	got := await(t, result)
+	if !strings.HasPrefix(got, "state=started\n") || !strings.Contains(got, "\n* 2 state=started ") {
+		t.Errorf("listen = %q; want session 2 paused at the start and active", got)
+	}
+	select {
+	case cmd := <-b.cmds:
+		t.Errorf("engine got %q; want no run", cmd)
+	default:
+	}
+}
+
+// A busy port costs run and step one bind attempt: no lsof, one log line.
+func TestStepWithBusyPort(t *testing.T) {
+	holder, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	old := lsofCommand
+	lsofCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+		t.Error("lsof was run")
+		return old(ctx, args...)
+	}
+	t.Cleanup(func() { lsofCommand = old })
+	logs := captureLog(t)
+	s, eng := newActiveSession(t, "break")
+	s.maxSessions = 3
+	s.dbgAddr = holder.Addr().String()
+	step := func() {
+		t.Helper()
+		got := callAsync(func() (string, error) { return s.step("step_over", false) })
+		_, tx := eng.readCmd()
+		eng.send(xmlProlog + withTx(`<response command="step_over" status="break"/>`, tx))
+		if out := await(t, got); !strings.HasPrefix(out, "state=break") {
+			t.Fatalf("step = %q", out)
+		}
+	}
+	step()
+	step()
+	if n := strings.Count(logs.String(), "is busy"); n != 1 {
+		t.Errorf("busy lines = %d in %q; want 1", n, logs.String())
+	}
+	_ = holder.Close()
+	step()
+	step()
+	if n := strings.Count(logs.String(), "is free again"); n != 1 {
+		t.Errorf("free lines = %d in %q; want 1", n, logs.String())
+	}
+}
+
+func TestOversizedInitIsRefused(t *testing.T) {
+	s := newSession("/l", "/d")
+	client, server := net.Pipe()
+	defer client.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.adopt(server)
+	}()
+	// Only the length line: the refusal must not wait for the data.
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Write([]byte("65537\x00")); err != nil {
+		t.Fatal(err)
+	}
+	await(t, done)
+	if err := s.handshakeError(); err == nil || !strings.Contains(err.Error(), "bad length 65537 (max 65536)") {
+		t.Errorf("handshakeError = %v", err)
+	}
+	wantClosed(t, client, time.Second)
+}
+
+// Rejections that wait for <init> are limited; the rest close at once.
+func TestRejectionsAreCapped(t *testing.T) {
+	s, a, cmd, addr, run := runningA(t, 2)
+	b := dialMulti(t, addr, "b.php")
+	bRun := b.next("run")
+	for range 4 { // twice the limit, silent
+		dialEngine(t, addr)
+	}
+	waitFor(t, "the rejections", func() bool { return s.rejecting.Load() == 4 })
+	over := dialEngine(t, addr)
+	wantClosed(t, over, rejectTimeout/2)
+	if got := s.Status(); !strings.Contains(got, "rejected=1") || !strings.Contains(got, "not read") {
+		t.Errorf("status = %q; want the unread rejection counted", got)
+	}
+	b.finishRun(bRun)
+	b.stopped()
+	a.breakAt(cmd, "a.php", "3")
+	await(t, run)
 }
 
 // Two calls that wait for an engine at the same time each get one.

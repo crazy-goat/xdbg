@@ -360,7 +360,7 @@ apart). Only expressions are allowed.
 | Error `the script is running; wait for the pending call, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
 | Error `state=unknown, the script may be running or paused` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Check `status`. If the damaged packet was the reply, the state stays `unknown` while the engine is connected, even if the script is paused. Then only `stop` or `detach` end it. |
 | Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
-| `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. Run one request at a time. |
+| `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. More connections than `--max-sessions` (default 3) arrived. Stop finished sessions, raise the flag, or run fewer requests. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
 
 ---

@@ -28,8 +28,8 @@ import (
 
 const maxPacketLen = 64 << 20 // 64 MiB
 
-// maxInitLen limits how much is read from a rejected connection. An <init>
-// packet of Xdebug is a few hundred bytes.
+// maxInitLen limits the <init> packet of a connection. One of Xdebug is a few
+// hundred bytes.
 const maxInitLen = 64 << 10
 
 // rejectTimeout is how long a rejected connection gets to send its <init>.
@@ -486,6 +486,12 @@ type session struct {
 	waiting       map[*acceptAttempt]struct{} // every waiting call
 	joining       map[net.Conn]struct{}       // accepted, not yet published
 	openMu        sync.Mutex                  // serializes opening the listener
+	portBusy      bool                        // run or step could not open it last time; guarded by openMu
+	rejecting     atomic.Int64                // rejections that wait for <init>
+	// setupMu keeps pending as it is while a connection is set up: the setup
+	// holds it for reading from its copy of the list until it is published,
+	// and every change of the list holds it for writing (see lockList).
+	setupMu sync.RWMutex
 
 	dbgAddr string       // "host:port" where Xdebug connects (e.g. "0.0.0.0:9003")
 	ln      net.Listener // non-nil only while the ephemeral listener is open; guarded by mu
@@ -561,12 +567,16 @@ func (s *session) rejectConn(c net.Conn) {
 		idekey = cleanClientText(ir.Idekey, 64)
 	}
 	who := fmt.Sprintf("%s appid=%s idekey=%s", fileuri, appid, idekey)
-	s.rejMu.Lock()
-	s.rejected++
-	s.lastRejected = time.Now().Format("15:04:05") + " " + who
-	s.rejMu.Unlock()
+	s.countRejected(who)
 	// The deferred close comes last: whoever sees it also sees the count.
 	log.Printf("DBGp: rejected extra connection from %s (limit %d): fileuri=%s%s", c.RemoteAddr(), max(1, s.maxSessions), who, unreadable)
+}
+
+func (s *session) countRejected(who string) {
+	s.rejMu.Lock()
+	defer s.rejMu.Unlock()
+	s.rejected++
+	s.lastRejected = time.Now().Format("15:04:05") + " " + who
 }
 
 // cleanClientText makes text of an unknown client safe for one log or status
@@ -600,7 +610,7 @@ func printableRune(r rune) rune {
 
 // acquireListener tries to open the DBGp port. With one session, when our own
 // listener is already open or the session is live, it tells the caller to
-// finish/stop the existing session. If another
+// finish or stop the existing session. If another
 // process holds the port, it polls every 200ms for up to portWait, then reports
 // who is holding it (via lsof when available).
 func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) {
@@ -1103,6 +1113,18 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 	return hitCond, nil
 }
 
+// lockList takes s.mu for a change of the pending list. It first waits for the
+// setups that run, each at most setupTimeout.
+func (s *session) lockList() {
+	s.setupMu.Lock()
+	s.mu.Lock()
+}
+
+func (s *session) unlockList() {
+	s.mu.Unlock()
+	s.setupMu.Unlock()
+}
+
 // addBreakpoint appends b to the pending list. It first sets b in the engine of
 // every session that is paused, the active one first, and returns the id; the id
 // is "" when b is only queued. It is the engine id with one session, the handle
@@ -1111,8 +1133,8 @@ func validateHit(hitValue int, hitCond string) (string, error) {
 // that is replaced gets it again or leaves it queued. While a script runs, b is
 // only queued for it and note tells the caller why.
 func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.lockList()
+	defer s.unlockList()
 	tried := map[*engineConn]bool{}
 	var engineID string
 	var engineErr error
@@ -1129,9 +1151,9 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 			break
 		}
 		c := conns[i]
-		s.mu.Unlock()
+		s.unlockList()
 		r, _, err := s.cmdOn(c, "breakpoint_set", b.setArgs())
-		s.mu.Lock()
+		s.lockList()
 		if isRefusal(err) {
 			continue // a run started meanwhile
 		}
@@ -1391,10 +1413,10 @@ func (s *session) breakpointRemoveOf(sessionID int, id string) (string, error) {
 	if id == "" {
 		return "", fmt.Errorf("id required")
 	}
-	s.mu.Lock()
+	s.lockList()
 	target, err := s.pickLocked(sessionID)
 	if err != nil {
-		s.mu.Unlock()
+		s.unlockList()
 		return "", err
 	}
 	if s.multiLocked() {
@@ -1409,7 +1431,7 @@ func (s *session) breakpointRemoveOf(sessionID int, id string) (string, error) {
 	}
 	if engineID != "" {
 		if err := validateBreakpointID(engineID); err != nil {
-			s.mu.Unlock()
+			s.unlockList()
 			return "", err
 		}
 	}
@@ -1418,16 +1440,16 @@ func (s *session) breakpointRemoveOf(sessionID int, id string) (string, error) {
 	// adopt cannot apply the entry in between.
 	if found && (c == nil || engineID == "") {
 		s.removePendingLocked(qid)
-		s.mu.Unlock()
+		s.unlockList()
 		return "removed " + id, nil
 	}
-	s.mu.Unlock()
+	s.unlockList()
 	if c == nil {
 		return "", fmt.Errorf("no active session")
 	}
 	_, _, err = s.cmdOn(c, "breakpoint_remove", "-d "+engineID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.lockList()
+	defer s.unlockList()
 	now := s.liveLocked()
 	replaced := now != nil && now != c
 	// adopt applied a still listed entry to the new engine: keep it.
@@ -1448,8 +1470,8 @@ func (s *session) breakpointRemoveOf(sessionID int, id string) (string, error) {
 		c.forgetBP(qid)
 		removals := s.takeBPsLocked(qid)
 		s.removePendingLocked(qid)
-		s.mu.Unlock()
-		defer s.mu.Lock()
+		s.unlockList()
+		defer s.lockList()
 		return "removed " + id + s.removeFromEngines(removals), nil
 	}
 	s.removePendingLocked(qid)
@@ -1457,10 +1479,10 @@ func (s *session) breakpointRemoveOf(sessionID int, id string) (string, error) {
 }
 
 // removeFromAllUnlock removes the breakpoint with handle qid from every session.
-// The caller holds s.mu; it is released.
+// The caller holds the list lock (lockList); it is released.
 func (s *session) removeFromAllUnlock(qid string) (string, error) {
 	if !slices.ContainsFunc(s.pending, func(p bp) bool { return p.qid == qid }) {
-		defer s.mu.Unlock()
+		defer s.unlockList()
 		for _, p := range s.pending {
 			for _, c := range s.liveConnsLocked() {
 				if c.engineBP(p.qid).id == qid {
@@ -1472,7 +1494,7 @@ func (s *session) removeFromAllUnlock(qid string) (string, error) {
 	}
 	removals := s.takeBPsLocked(qid)
 	s.removePendingLocked(qid)
-	s.mu.Unlock()
+	s.unlockList()
 	return "removed " + qid + s.removeFromEngines(removals), nil
 }
 
@@ -1529,14 +1551,14 @@ func (s *session) BreakpointClearAll() (string, error) {
 	// entries applied again, and the snapshot below must see that.
 	var refused error
 	for {
-		s.mu.Lock()
+		s.lockList()
 		if s.multiLocked() {
 			return s.clearAllSessionsUnlock()
 		}
-		s.mu.Unlock()
+		s.unlockList()
 		gated, unlock, err := s.lockConn(0, false)
 		refused = err
-		s.mu.Lock()
+		s.lockList()
 		if !s.multiLocked() {
 			if err != nil {
 				break
@@ -1547,7 +1569,7 @@ func (s *session) BreakpointClearAll() (string, error) {
 				break
 			}
 		}
-		s.mu.Unlock()
+		s.unlockList()
 		if err == nil {
 			unlock()
 		}
@@ -1556,7 +1578,7 @@ func (s *session) BreakpointClearAll() (string, error) {
 	for _, p := range s.pending {
 		if id := s.cur.engineBP(p.qid).id; id != "" {
 			if err := validateBreakpointID(id); err != nil {
-				s.mu.Unlock()
+				s.unlockList()
 				return "", err
 			}
 			ids = append(ids, id)
@@ -1566,7 +1588,7 @@ func (s *session) BreakpointClearAll() (string, error) {
 	// A running script keeps the applied breakpoints, so a refused clear changes
 	// nothing. Queued entries need no engine command.
 	if refused != nil && c != nil && len(ids) > 0 {
-		s.mu.Unlock()
+		s.unlockList()
 		return "", refused
 	}
 	// Empty the list in the same critical section, so adopt cannot apply an
@@ -1576,7 +1598,7 @@ func (s *session) BreakpointClearAll() (string, error) {
 	for _, p := range pending {
 		s.cur.forgetBP(p.qid)
 	}
-	s.mu.Unlock()
+	s.unlockList()
 	// If a session is active, tell the engine to drop each applied breakpoint.
 	// The ids belong to c: a replacement engine must not receive them.
 	for _, id := range ids {
@@ -1594,7 +1616,7 @@ func (s *session) BreakpointClearAll() (string, error) {
 }
 
 // clearAllSessionsUnlock removes every breakpoint from several sessions. The
-// caller holds s.mu; it is released.
+// caller holds the list lock (lockList); it is released.
 func (s *session) clearAllSessionsUnlock() (string, error) {
 	pending := s.pending
 	var removals []engineRemoval
@@ -1602,7 +1624,7 @@ func (s *session) clearAllSessionsUnlock() (string, error) {
 		removals = append(removals, s.takeBPsLocked(p.qid)...)
 	}
 	s.pending = nil
-	s.mu.Unlock()
+	s.unlockList()
 	return fmt.Sprintf("cleared %d breakpoint(s)%s", len(pending), s.removeFromEngines(removals)), nil
 }
 

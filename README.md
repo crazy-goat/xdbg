@@ -272,8 +272,10 @@ no debugger. When another program holds the port at the start of a run or step,
 the call still works, but no process can join; only the log says so.
 
 - The first session pauses at the script start when breakpoints are set, as
-  before. A process that joins while another session is live gets the
-  breakpoints and runs at once. It stops only at a breakpoint. Without
+  before. A process that joins while another session is running or paused gets
+  the breakpoints and runs at once. It stops only at a breakpoint. A session
+  whose script has finished (`stopping`) does not count: when all others have
+  finished, the newcomer pauses at the script start and becomes active. Without
   breakpoints, every script runs to its end.
 - One session is **active**. All session tools act on it. The first session is
   active. A session that stops at a breakpoint becomes active when the active one
@@ -313,6 +315,12 @@ the call still works, but no process can join; only the log says so.
 
 Cost and limits:
 
+- The port now also opens during `xdbg_run` and the steps, and the default
+  `--listen-addr` `0.0.0.0` accepts connections from the network. Where the
+  container can reach it, use `--listen-addr 127.0.0.1` (see the
+  [flags](#flags-reference)).
+- An engine gets 2 s after its `<init>` packet to answer the setup commands.
+  A tool that sets or removes a breakpoint waits for a running setup.
 - **Every paused or waiting session holds one PHP worker.** Many development
   images set a small `pm.max_children` (2 to 5). Then three sessions can use the
   whole pool, and further requests hang. Raise `pm.max_children` or lower

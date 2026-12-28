@@ -24,9 +24,14 @@ import (
 //
 // Lock order, outermost first:
 //
-//	session.mu -> engineConn.mu -> engineConn.wmu -> engineConn.rmu -> seqGate.mu
+//	session.setupMu -> session.mu -> engineConn.mu -> engineConn.wmu -> engineConn.rmu -> seqGate.mu
 //
-// session.rejMu is a leaf below session.mu, and session.openMu is above it. The
+// setupMu guards the breakpoint list against a setup, which talks to an engine
+// while it holds it. Only the setup of a connection and a change of the list
+// take it, so status, run, step, stop, detach and the replies never wait for an
+// engine that is being set up.
+//
+// session.rejMu is a leaf below session.mu, and session.openMu is above session.mu. The
 // mu of two connections is never held at once. Never take session.mu while
 // engineConn.mu, wmu or rmu is held. The gate itself (seqMu, taken with
 // LockPaused and RLockPaused) is held across commands: take it while no other
@@ -148,6 +153,17 @@ func (c *engineConn) forgetBP(qid string) {
 	delete(c.bps, qid)
 }
 
+// keepBPs takes over the answers of old that c does not have itself.
+func (c *engineConn) keepBPs(old map[string]engineBP) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for qid, b := range old {
+		if _, ok := c.bps[qid]; !ok {
+			c.setEngineBPLocked(qid, b)
+		}
+	}
+}
+
 // copyBPs returns a copy of the breakpoint answers.
 func (c *engineConn) copyBPs() map[string]engineBP {
 	c.mu.Lock()
@@ -179,7 +195,7 @@ type initError struct{ error }
 func (c *engineConn) readInit() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	initXML, err := c.readPacket()
+	initXML, err := readPacketMax(c.r, maxInitLen)
 	if err != nil {
 		return err
 	}
@@ -201,7 +217,8 @@ func (c *engineConn) readInit() error {
 
 // setup sets the features and applies the pending breakpoints, after readInit
 // and before the reader goroutine starts. On a failure it returns the failed
-// step and the error. Caller holds session.mu, not c.mu.
+// step and the error. The connection is not published yet, and the caller holds
+// session.setupMu or session.mu, not c.mu.
 func (c *engineConn) setup(pending []bp) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

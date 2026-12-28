@@ -188,8 +188,8 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 	return attempt, attempt.result, nil
 }
 
-// attach gives a the listener, opening it when nobody holds it. With first, a
-// waits for an engine of its own: only one attempt does so at a time, and it is
+// attach gives attempt a the listener, opening it when nobody holds it. With
+// first, the attempt waits for an engine of its own: only one attempt does so at a time, and it is
 // refused when the session limit is reached.
 func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) error {
 	deadline := time.Now().Add(portWait)
@@ -220,8 +220,14 @@ func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) e
 		if ln == nil || s.maxSessions <= 1 {
 			s.mu.Unlock()
 			var err error
-			// With one session, acquireListener also refuses a second listener.
-			ln, err = s.acquireListener(max(0, time.Until(deadline)))
+			if first {
+				// With one session, acquireListener also refuses a second one.
+				if ln, err = s.acquireListener(max(0, time.Until(deadline))); err == nil {
+					s.setPortBusy(false)
+				}
+			} else {
+				ln, err = s.tryListen()
+			}
 			if err != nil {
 				s.openMu.Unlock()
 				return err
@@ -243,6 +249,36 @@ func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) e
 		s.openMu.Unlock()
 		return nil
 	}
+}
+
+// tryListen opens the DBGp port for a run or step: one attempt, without waiting
+// and without naming a holder, which needs lsof and is slow. A change of the
+// outcome is logged once. The caller holds s.openMu.
+func (s *session) tryListen() (net.Listener, error) {
+	_, port, err := net.SplitHostPort(s.dbgAddr)
+	// See acquireListener for why a successful Listen is not enough.
+	if err == nil && port != "0" && mayBeHeld(s.dbgAddr) {
+		err = errors.New("another process listens on it")
+	} else {
+		var ln net.Listener
+		if ln, err = net.Listen("tcp", s.dbgAddr); err == nil {
+			s.setPortBusy(false)
+			return ln, nil
+		}
+	}
+	if !s.portBusy {
+		log.Printf("xdebug port %s is busy, run and step go on without new sessions: %v", s.dbgAddr, err)
+		s.portBusy = true
+	}
+	return nil, err
+}
+
+// setPortBusy records that the port could be opened. The caller holds s.openMu.
+func (s *session) setPortBusy(busy bool) {
+	if s.portBusy && !busy {
+		log.Printf("xdebug port %s is free again", s.dbgAddr)
+	}
+	s.portBusy = busy
 }
 
 // slotBusyLocked reports whether another call still waits for its first engine,
@@ -287,8 +323,9 @@ func (s *session) acceptLoop(ln net.Listener) {
 			continue
 		}
 		if s.maxSessions <= 1 && used || s.maxSessions > 1 && len(s.liveConnsLocked())+len(s.joining) >= s.maxSessions {
+			limit := max(1, s.maxSessions)
 			s.mu.Unlock()
-			go s.rejectConn(conn)
+			s.reject(conn, 2*limit)
 			continue
 		}
 		used = true
@@ -306,6 +343,21 @@ func (s *session) acceptLoop(ln net.Listener) {
 	}
 }
 
+// reject turns conn away, see rejectConn. At most maxWaiting rejections read
+// <init> at a time; the others are closed at once and counted.
+func (s *session) reject(conn net.Conn, maxWaiting int) {
+	if s.rejecting.Add(1) <= int64(maxWaiting) {
+		go func() {
+			defer s.rejecting.Add(-1)
+			s.rejectConn(conn)
+		}()
+		return
+	}
+	s.rejecting.Add(-1)
+	s.countRejected("? (too many at once, <init> not read)")
+	conn.Close() //nolint:errcheck // nothing to lose on a rejected connection
+}
+
 // wantedLocked reports whether a call still waits on ln. s.mu must be held.
 func (s *session) wantedLocked(ln net.Listener) bool {
 	for a := range s.waiting {
@@ -316,7 +368,8 @@ func (s *session) wantedLocked(ln net.Listener) bool {
 	return false
 }
 
-// claimLocked makes conn the engine that a waits for. s.mu must be held.
+// claimLocked makes conn the engine that the attempt waits for. s.mu must be
+// held.
 // acceptResult is buffered, so publishing the connection and making the
 // successful accept observable remain one atomic step under mu.
 func (s *session) claimLocked(a *acceptAttempt, conn net.Conn, acceptResult chan<- error) {
@@ -450,7 +503,8 @@ func (s *session) closeLn() {
 type pendingConn struct {
 	c        *engineConn
 	deadline time.Time // of the handshake, and of a run without breakpoints
-	err      error     // why <init> could not be read
+	step     string    // the failed step of the handshake
+	err      error     // why it failed
 }
 
 // prepare reads <init>. It needs no lock, so an engine that stays silent blocks
@@ -464,19 +518,58 @@ func (s *session) prepare(conn net.Conn) pendingConn {
 	// turns it into a read/write error.
 	p := pendingConn{c: c, deadline: time.Now().Add(handshakeTimeout)}
 	conn.SetDeadline(p.deadline) //nolint:errcheck // fails only on a closed connection
-	p.err = c.readInit()
+	if err := c.readInit(); err != nil {
+		p.step, p.err = "read init", err
+		var parse initError
+		if errors.As(err, &parse) {
+			p.step, p.err = "parse init", parse.error
+		}
+	}
 	return p
+}
+
+// setupTimeout bounds the feature and breakpoint commands after <init>. It is
+// short, because a change of the breakpoint list waits for a running setup. It
+// is a variable so tests can change it.
+var setupTimeout = 2 * time.Second
+
+// setup sends the feature and breakpoint commands to a connection that is not
+// published yet.
+func (s *session) setup(p *pendingConn, pending []bp) {
+	if p.err != nil {
+		return
+	}
+	deadline := time.Now().Add(setupTimeout)
+	if p.deadline.Before(deadline) {
+		deadline = p.deadline
+	}
+	p.c.conn.SetDeadline(deadline) //nolint:errcheck // fails only on a closed connection
+	p.step, p.err = p.c.setup(pending)
+}
+
+// register sets up and publishes p, without s.mu during the commands. setupMu
+// keeps the breakpoint list as it is until p is published, so it cannot miss a
+// change. cancelled, called with s.mu held, can turn the connection away.
+func (s *session) register(p pendingConn, attempt *acceptAttempt, cancelled func() bool) (run func()) {
+	s.setupMu.RLock()
+	defer s.setupMu.RUnlock()
+	s.mu.Lock()
+	pending := slices.Clone(s.pending)
+	s.mu.Unlock()
+	s.setup(&p, pending)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cancelled != nil && cancelled() {
+		return nil
+	}
+	return s.publishLocked(p, attempt)
 }
 
 // adopt takes over a freshly accepted engine connection: reads <init>, sets
 // features, applies pending breakpoints, and wakes any waiter. A connection that
 // runs on at once (see publishLocked) is driven before adopt returns.
 func (s *session) adopt(conn net.Conn) {
-	p := s.prepare(conn)
-	s.mu.Lock()
-	run := s.publishLocked(p, nil)
-	s.mu.Unlock()
-	if run != nil {
+	if run := s.register(s.prepare(conn), nil, nil); run != nil {
 		run()
 	}
 }
@@ -504,29 +597,24 @@ func (s *session) adoptAccepted(attempt *acceptAttempt, conn net.Conn) {
 	if stop {
 		return
 	}
-	p := s.prepare(conn)
-	s.mu.Lock()
-	var run func()
-	if !cancelled() {
-		run = s.publishLocked(p, attempt)
-	}
-	s.mu.Unlock()
-	if run != nil {
+	if run := s.register(s.prepare(conn), attempt, cancelled); run != nil {
 		run()
 	}
 }
 
-// adoptLocked adopts conn while s.mu is already held.
+// adoptLocked adopts conn while s.mu is already held, which also keeps the
+// breakpoint list as it is.
 func (s *session) adoptLocked(conn net.Conn) {
-	if run := s.publishLocked(s.prepare(conn), nil); run != nil {
+	p := s.prepare(conn)
+	s.setup(&p, s.pending)
+	if run := s.publishLocked(p, nil); run != nil {
 		s.mu.Unlock()
 		defer s.mu.Lock()
 		run()
 	}
 }
 
-// publishLocked finishes the handshake and registers the connection. s.mu is
-// held, so the breakpoint list cannot change meanwhile. When the script has to
+// publishLocked registers a connection after its handshake. s.mu is held. When the script has to
 // run at once, it returns the function that does so; the caller calls it without
 // s.mu. That is the case without breakpoints, and for a connection that joins
 // other sessions: they may wait for its answer.
@@ -543,25 +631,23 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 
 	// With one session, a new connection replaces the current one.
 	replace := s.maxSessions <= 1 || !s.cur.live()
-	busy := false
+	// A finished script cannot wait for this connection; a running or paused
+	// one can.
+	othersActive := false
 	if !replace {
 		for _, other := range s.liveConnsLocked() {
-			busy = busy || other.currentState() != "stopping"
+			othersActive = othersActive || other.currentState() != "stopping"
 		}
 	}
 	if replace {
-		// The ids stay until the handshake replaces them, also when it fails.
-		c.bps = s.cur.copyBPs()
+		// Keep the old answers where the setup has none, also when it failed.
+		c.keepBPs(s.cur.copyBPs())
 	}
-	step, err := "", p.err
-	if err != nil {
-		step = "read init"
-		var parse initError
-		if errors.As(err, &parse) {
-			step, err = "parse init", parse.error
-		}
-	} else {
-		step, err = c.setup(s.pending)
+	step, err := p.step, p.err
+	// A connection lost during the setup is not a session. Without another one
+	// it is published dead: the call then reports a script that is gone.
+	if err == nil && !c.live() && s.maxSessions > 1 && s.cur.live() {
+		step, err = "setup", errors.New("connection closed")
 	}
 	if err != nil {
 		s.failAdoptLocked(c, attempt, step, err)
@@ -594,7 +680,7 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 		} else {
 			c.startReader()
 		}
-		if noBreakpoints || busy {
+		if noBreakpoints || othersActive {
 			// Refused from now on, not only once run is sent.
 			c.mu.Lock()
 			c.state = "running"
@@ -742,9 +828,7 @@ func (s *session) watchPauses(c *engineConn, since int) *acceptAttempt {
 	s.mu.Unlock()
 	if open {
 		// The call works without the port, for example while an IDE holds it.
-		if err := s.attach(w, 0, false); err != nil {
-			log.Printf("DBGp port not opened, no new sessions can join: %v", err)
-		}
+		s.attach(w, 0, false) //nolint:errcheck // tryListen logs a busy port
 	}
 	return w
 }
@@ -875,8 +959,8 @@ func (s *session) outcome(a *acceptAttempt) (*engineConn, string) {
 	return c, c.currentState()
 }
 
-// waitText is the result of a request or command whose script has not ended:
-// what is what the call fired.
+// waitText is the result of a request or command whose script has not ended.
+// The argument what names what the call fired.
 func (s *session) waitText(what string, c *engineConn, state string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
