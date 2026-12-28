@@ -2349,6 +2349,10 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // the local command is killed and the error carries its output so far.
 // Otherwise the command stays alive until it finishes by itself. A kill of the
 // local docker client does not stop the process inside the container.
+//
+// The command stays in the process group of xdbg, so that a group signal such
+// as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
+// the program that sh replaced itself with.
 func (s *session) RunCommand(command string, timeout time.Duration) (string, error) {
 	if command == "" {
 		return "", fmt.Errorf("command required")
@@ -2375,10 +2379,9 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	out := &commandOutput{}
 	c.Stdout, c.Stderr = out, out
 	c.WaitDelay = commandWaitDelay
-	kill := useProcessGroup(c)
 	var killed atomic.Bool
 	c.Cancel = func() error {
-		err := kill()
+		err := c.Process.Kill()
 		if err == nil {
 			killed.Store(true)
 		}
@@ -2387,6 +2390,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 
 	resultCh := make(chan commandResult, 1)
 	done := make(chan struct{})
+	var result commandResult // read it only after done is closed
 	go func() {
 		defer close(done)
 		defer cancel()
@@ -2395,7 +2399,8 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		if errors.Is(err, exec.ErrWaitDelay) {
 			err = nil
 		}
-		resultCh <- commandResult{out.String(), err}
+		result = commandResult{out.String(), err}
+		resultCh <- result
 		switch {
 		case killed.Load():
 			// We gave up: that is not news.
@@ -2414,7 +2419,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		case errors.As(err, &exited):
 			return "", err
 		case killed.Load():
-			return "", fmt.Errorf("%w\nthe command was cancelled: xdbg killed the local --container-exec process, but a process that it started inside the container can still be running\noutput so far: %s", err, out)
+			return "", fmt.Errorf("%w\nthe command was cancelled: xdbg killed the local --container-exec process, but what it started, in particular the process inside the container, can still be running\noutput so far: %s", err, out)
 		default:
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
 		}
@@ -2423,9 +2428,11 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	state := s.state
 	s.mu.Unlock()
 	if state == "stopping" || state == "no session" {
-		// Script ran to completion — collect command output.
+		// Script ran to completion — collect command output. waitForCommand
+		// may have received from resultCh already, so wait for done.
 		select {
-		case r := <-resultCh:
+		case <-done:
+			r := result
 			if r.err != nil {
 				return r.out, fmt.Errorf("%s: %w", r.out, r.err)
 			}

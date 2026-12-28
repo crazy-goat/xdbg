@@ -1,9 +1,10 @@
+//go:build unix
+
 package main
 
 import (
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -11,11 +12,25 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
-// sleeper prints its output and the pid of a long sleeping child, then waits.
-// The trailing # hides the command that RunCommand appends.
-const sleeper = "echo partial; sleep 20 & echo pid=$!; wait #"
+// sleeper is a --container-exec value that prints its output and pid, creates
+// marker and becomes a long sleep, as sh becomes the docker client. The
+// trailing # hides the command that RunCommand appends.
+func sleeper(marker string) string {
+	return "echo partial; echo pid=$$; : >'" + marker + "'; exec sleep 20 #"
+}
+
+func waitForFile(path string) bool {
+	for i := 0; i < 600; i++ {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
 
 // engineWhenListening runs engine against the DBGp listener once it is open.
 func engineWhenListening(s *session, engine func(addr string)) {
@@ -67,6 +82,8 @@ func shortHandshake(t *testing.T) {
 func TestRunCommandCancelsOnFailure(t *testing.T) {
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
+	marker := func(dir string) string { return filepath.Join(dir, "printed") }
+	var printed string // the marker of the running subtest
 	for _, tc := range []struct {
 		name, want string
 		engine     func(addr string)
@@ -85,8 +102,8 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 			if err != nil {
 				return
 			}
-			// Give the command time to print before the handshake fails.
-			time.Sleep(200 * time.Millisecond)
+			// The command must have printed before the handshake fails.
+			waitForFile(printed)
 			c.Close()
 		}},
 	} {
@@ -96,7 +113,8 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 			}
 			s := newSession("/l", "/d")
 			s.dbgAddr = "127.0.0.1:0"
-			s.containerExec = sleeper
+			printed = marker(t.TempDir())
+			s.containerExec = sleeper(printed)
 			if tc.engine != nil {
 				engineWhenListening(s, tc.engine)
 			}
@@ -109,7 +127,7 @@ func TestRunCommandCancelsOnFailure(t *testing.T) {
 			if err == nil {
 				t.Fatal("RunCommand = nil error, want a failure")
 			}
-			for _, want := range []string{tc.want, "partial", "inside the container can still be running"} {
+			for _, want := range []string{tc.want, "partial", "the process inside the container, can still be running"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error = %q; want %q in it", err, want)
 				}
@@ -145,27 +163,81 @@ func TestRunCommandKeepsPausedCommand(t *testing.T) {
 	if err != nil || !strings.Contains(out, "paused") {
 		t.Fatalf("RunCommand = %q, %v; want a paused session", out, err)
 	}
-	for i := 0; i < 300; i++ {
-		if _, err := os.Stat(marker); err == nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !waitForFile(marker) {
+		t.Fatal("the command did not finish; want it to stay alive while paused")
 	}
-	t.Fatal("the command did not finish; want it to stay alive while paused")
+}
+
+// TestRunCommandStaysInProcessGroup checks that a signal to the process group
+// of xdbg, such as Ctrl-C, still reaches the command.
+func TestRunCommandStaysInProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	s.containerExec = "echo $$ >'" + pidFile + ".new'; mv '" + pidFile + ".new' '" + pidFile + "'; exec sleep 20 #"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.RunCommand("x", time.Second)
+	}()
+	defer func() { <-done }()
+
+	if !waitForFile(pidFile) {
+		t.Fatal("the command did not start")
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid != syscall.Getpgrp() {
+		t.Fatalf("command process group = %d, %v; want %d", pgid, err, syscall.Getpgrp())
+	}
+}
+
+// TestRunCommandReportsExitBeforeConnect checks that a command that fails before
+// the engine connects is reported with its status, without waiting for it again.
+func TestRunCommandReportsExitBeforeConnect(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	s.containerExec = "echo quick; exit 7 #"
+	engineDone := make(chan struct{})
+	engineWhenListening(s, func(addr string) {
+		defer close(engineDone)
+		// Connect after the command exited, within commandExitGrace.
+		time.Sleep(150 * time.Millisecond)
+		_ = dialCommandEngine(addr)
+	})
+	t.Cleanup(func() {
+		s.mu.Lock()
+		s.dropLocked()
+		s.mu.Unlock()
+		<-engineDone
+	})
+
+	start := time.Now()
+	_, err := s.RunCommand("x", 3*time.Second)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("RunCommand took %s; the command had already exited", elapsed)
+	}
+	if err == nil || !strings.Contains(err.Error(), "quick") || !strings.Contains(err.Error(), "exit status 7") {
+		t.Fatalf("RunCommand error = %v; want the output and the exit status", err)
+	}
 }
 
 // TestRunCommandHeldPipeDoesNotBlock checks that a child that keeps the output
 // pipe open cannot block the reply, both after an exit and after a cancel.
 func TestRunCommandHeldPipeDoesNotBlock(t *testing.T) {
-	if _, err := exec.LookPath("perl"); err != nil {
-		t.Skip("perl is needed to move a child out of the process group")
-	}
 	old := commandWaitDelay
 	commandWaitDelay = 200 * time.Millisecond
 	t.Cleanup(func() { commandWaitDelay = old })
 
-	// The child leaves the process group, so the group kill does not reach it.
-	const holder = `echo partial; perl -e 'setpgrp; exec "sleep", "20"' & echo pid=$!; `
+	// The child of the shell survives the kill and keeps the pipe.
+	const holder = "echo partial; sleep 20 & echo pid=$!; "
 	for _, tc := range []struct{ name, script, want string }{
 		{"exit", holder + "#", "without an Xdebug connection"},
 		{"cancel", holder + "wait #", "no Xdebug connection within"},
@@ -202,5 +274,15 @@ func TestCommandOutputKeepsTail(t *testing.T) {
 	got := o.String()
 	if !strings.HasSuffix(got, "the end") || !strings.HasPrefix(got, "(truncated") || len(got) > maxCommandOutput+100 {
 		t.Fatalf("len = %d, head %q; want a capped tail with a note", len(got), got[:40])
+	}
+}
+
+// TestCommandOutputCutsOnRuneBoundary checks that the cap leaves valid UTF-8.
+func TestCommandOutputCutsOnRuneBoundary(t *testing.T) {
+	var o commandOutput
+	_, _ = o.Write([]byte("é" + strings.Repeat("a", maxCommandOutput-1)))
+	got := o.String()
+	if !utf8.ValidString(got) || !strings.HasPrefix(got, "(truncated: earlier output dropped) a") {
+		t.Fatalf("head = %q; want valid UTF-8 without the split rune", got[:40])
 	}
 }
