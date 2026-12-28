@@ -21,10 +21,18 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
 const maxPacketLen = 64 << 20 // 64 MiB
+
+// maxInitLen limits how much is read from a rejected connection. An <init>
+// packet of Xdebug is a few hundred bytes.
+const maxInitLen = 64 << 10
+
+// rejectTimeout is how long a rejected connection gets to send its <init>.
+const rejectTimeout = time.Second
 
 // maxSkippedPackets limits how many non-matching packets are dropped while one
 // command waits for its reply, before that command fails.
@@ -357,6 +365,12 @@ type session struct {
 	projectDir string // working directory for the above commands
 
 	containerExec string // prefix for running commands in the container, e.g. "docker compose exec -T php-sub-api"
+
+	// Rejected extra connections, for the whole process. They have their own
+	// lock because adopt holds mu for the whole handshake. Lock order: mu, rejMu.
+	rejMu        sync.Mutex
+	rejected     int
+	lastRejected string // time, fileuri, appid and idekey of the last one
 }
 
 func newSession(localRoot, dockerRoot string) *session {
@@ -375,12 +389,13 @@ func newSession(localRoot, dockerRoot string) *session {
 	return s
 }
 
-// openOnce opens the DBGp port and accepts exactly one Xdebug connection. As
-// soon as the first connection is accepted, the port is closed, so a second
-// Xdebug connection is refused at once instead of hanging in the listen backlog
-// while adopt() runs. It then calls adopt() to drive the session. The deferred
-// close covers the timeout/closeLn cases too, so browser/curl requests can
-// never accidentally connect to a debug session that is no longer active.
+// openOnce opens the DBGp port and adopts exactly one Xdebug connection, the
+// first one. The port stays open until that adopt() returns, or until the accept
+// deadline expires without a connection. Every further connection in this window is rejected (see
+// rejectConn), so it does not hang in the listen backlog and does not stay
+// unnoticed. The close also covers the timeout/closeLn cases, so browser/curl
+// requests can never accidentally connect to a debug session that is no longer
+// active.
 //
 // It returns the attempt, which identifies this caller's listener, and
 // acceptResult, which receives the listener's Accept error: nil once
@@ -405,18 +420,23 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 	log.Printf("DBGp listener open %s (local=%s docker=%s)", s.dbgAddr, s.localRoot, s.dockerRoot)
 
 	acceptResult := make(chan error, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("DBGp accept goroutine panic: %v", r)
-				select {
-				case acceptResult <- fmt.Errorf("DBGp accept goroutine panic: %v", r):
-				default:
-				}
+	recoverAccept := func() {
+		if r := recover(); r != nil {
+			log.Printf("DBGp accept goroutine panic: %v", r)
+			select {
+			case acceptResult <- fmt.Errorf("DBGp accept goroutine panic: %v", r):
+			default:
 			}
-		}()
+		}
+	}
+	go func() {
+		var adopted chan struct{} // closed when the first connection is done
 		defer func() {
 			ln.Close()
+			// The attempt must stay current until adopt has taken the connection.
+			if adopted != nil {
+				<-adopted
+			}
 			s.mu.Lock()
 			if s.ln == ln {
 				s.ln = nil
@@ -427,22 +447,40 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 			s.mu.Unlock()
 			log.Printf("DBGp listener closed")
 		}()
+		defer recoverAccept()
 		ln.(*net.TCPListener).SetDeadline(time.Now().Add(timeout))
-		conn, err := ln.Accept()
-		if err != nil {
-			acceptResult <- err
-			return // timeout or closeLn() called
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				if adopted == nil {
+					acceptResult <- err // timeout or closeLn() called
+				}
+				return
+			}
+			if adopted != nil {
+				go s.rejectConn(conn)
+				continue
+			}
+			// The deadline bounds only the wait for a connection. From now on the
+			// listener closes when adopt returns or the caller calls closeLn.
+			ln.(*net.TCPListener).SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed listener
+			done := make(chan struct{})
+			adopted = done
+			go func() {
+				defer close(done)
+				defer recoverAccept()
+				s.acceptConnection(attempt, conn, ln, acceptResult)
+			}()
 		}
-		// Publish the connection and accept result atomically against cancellation,
-		// then close the listener before adopt() runs the script.
-		s.acceptConnection(attempt, conn, ln, acceptResult)
 	}()
 	return attempt, acceptResult, nil
 }
 
-// acceptConnection publishes a connection returned by Accept, reports the
-// successful accept, and adopts it unless its caller cancelled in between.
+// acceptConnection publishes the first connection returned by Accept, reports
+// the successful accept, and adopts it unless its caller cancelled in between.
+// Then it closes the listener.
 func (s *session) acceptConnection(attempt *acceptAttempt, conn net.Conn, ln net.Listener, acceptResult chan<- error) {
+	defer ln.Close() //nolint:errcheck // listener is also closed by the accept goroutine
 	s.mu.Lock()
 	if attempt.cancelled || s.acceptAttempt != attempt {
 		conn.Close() //nolint:errcheck // best-effort cleanup of a late connection
@@ -455,8 +493,65 @@ func (s *session) acceptConnection(attempt *acceptAttempt, conn net.Conn, ln net
 	// successful accept observable remain one atomic step under mu.
 	acceptResult <- nil
 	s.mu.Unlock()
-	ln.Close() //nolint:errcheck // listener is also closed by the deferred cleanup
 	s.adoptAccepted(attempt, conn)
+}
+
+// rejectConn turns away an extra engine connection: it reads <init> to say in
+// the log and in status who it was, and closes the connection, so that the
+// script runs on without a debugger.
+func (s *session) rejectConn(c net.Conn) {
+	defer c.Close() //nolint:errcheck // nothing to lose on a rejected connection
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("DBGp reject goroutine panic: %v", r)
+		}
+	}()
+	c.SetReadDeadline(time.Now().Add(rejectTimeout)) //nolint:errcheck // fails only on a closed connection
+	fileuri, appid, idekey := "?", "", ""
+	var ir struct {
+		XMLName xml.Name
+		Fileuri string `xml:"fileuri,attr"`
+		Appid   string `xml:"appid,attr"`
+		Idekey  string `xml:"idekey,attr"`
+	}
+	// The LimitReader also bounds a length line without its NUL.
+	packet, err := readPacketMax(bufio.NewReader(io.LimitReader(c, maxInitLen)), maxInitLen)
+	if err == nil {
+		err = unmarshal(packet, &ir)
+	}
+	if err == nil && ir.XMLName.Local != "init" {
+		err = fmt.Errorf("unexpected DBGp packet <%s>", ir.XMLName.Local)
+	}
+	var unreadable string
+	if err != nil {
+		unreadable = " init unreadable: " + cleanClientText(err.Error(), 200)
+	} else {
+		if ir.Fileuri != "" {
+			fileuri = cleanClientText(ir.Fileuri, 256)
+		}
+		appid = cleanClientText(ir.Appid, 64)
+		idekey = cleanClientText(ir.Idekey, 64)
+	}
+	who := fmt.Sprintf("%s appid=%s idekey=%s", fileuri, appid, idekey)
+	s.rejMu.Lock()
+	s.rejected++
+	s.lastRejected = time.Now().Format("15:04:05") + " " + who
+	s.rejMu.Unlock()
+	// The deferred close comes last: whoever sees it also sees the count.
+	log.Printf("DBGp: rejected extra connection from %s (limit 1): fileuri=%s%s", c.RemoteAddr(), who, unreadable)
+}
+
+// cleanClientText makes text of an unknown client safe for one log or status
+// line: it drops control and other non-printing characters and cuts the rest at
+// maxBytes.
+func cleanClientText(text string, maxBytes int) string {
+	text = strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, text)
+	return truncateBytes(text, maxBytes)
 }
 
 // acquireListener tries to open the DBGp port. If our own listener is already
@@ -938,7 +1033,10 @@ func (s *session) readPacket() (string, error) { return readPacketFrom(s.r) }
 
 // readPacketFrom reads one DBGp packet from r. It is shared by the synchronous
 // handshake (readPacket) and the per-connection reader goroutine.
-func readPacketFrom(r *bufio.Reader) (string, error) {
+func readPacketFrom(r *bufio.Reader) (string, error) { return readPacketMax(r, maxPacketLen) }
+
+// readPacketMax reads one DBGp packet with a payload of at most maxLen bytes.
+func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
 	lenStr, err := r.ReadString(0)
 	if err != nil {
 		return "", err
@@ -947,8 +1045,8 @@ func readPacketFrom(r *bufio.Reader) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("bad length %q: %w", lenStr, err)
 	}
-	if n < 0 || n > maxPacketLen {
-		return "", fmt.Errorf("bad length %d (max %d)", n, maxPacketLen)
+	if n < 0 || n > maxLen {
+		return "", fmt.Errorf("bad length %d (max %d)", n, maxLen)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
@@ -1486,7 +1584,13 @@ func (s *session) location() string {
 func (s *session) Status() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.stateLocked(), s.location(), len(s.pending))
+	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", s.stateLocked(), s.location(), len(s.pending))
+	s.rejMu.Lock()
+	defer s.rejMu.Unlock()
+	if s.rejected > 0 {
+		out += fmt.Sprintf("\nrejected=%d\nlast_rejected=%s", s.rejected, s.lastRejected)
+	}
+	return out
 }
 
 // validateHit checks the hit_value and hit_condition pair shared by line and

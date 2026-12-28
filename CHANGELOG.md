@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- While the DBGp port is open, xdbg now accepts every extra Xdebug connection, logs its `fileuri`, `appid` and `idekey`, and closes it, so its script runs on without a debugger. `status` shows `rejected=N` and `last_rejected=...` when N is more than 0 (#44)
 - `status` reports `state=running`, with no location, while `run`, `step_*` or `run_to_line` is pending (#112)
 
 ### Changed
+- The DBGp port now stays open until the setup of the first connection ends, not only until Xdebug connects. With no breakpoints, this includes the run of the script (at most 10 s). Connections in this time are closed by xdbg instead of refused by the OS (#44)
 - While the state is `running` or `unknown`, `stack`, `context`, `eval`, `property_get`, `property_set`, `run`, `step_*`, `run_to_line`, and `breakpoint_remove` or `breakpoint_clear` of a breakpoint that the engine has, return an error at once. Before, they waited until the script stopped. A refused `breakpoint_clear` removes nothing (#112)
 - `set_breakpoint`, `set_exception_breakpoint` and `set_function_breakpoint` now say in the reply when a running script means that the current session does not get the queued breakpoint (#112)
 - A malformed DBGp packet during `run` or `step_*` now leaves the state `unknown` until the reply arrives, instead of the previous state. If the damaged packet was the reply itself, only `stop` or `detach` end this state (#112)
