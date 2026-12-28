@@ -783,8 +783,8 @@ func (s *session) cmdLocked(name, args string, timeout time.Duration) (*xResp, s
 	return s.cmdOnLocked(conn, name, args, timeout)
 }
 
-// cmdOn is cmd bound to conn: it fails without sending anything when conn is no
-// longer the active connection. Use it for arguments that are valid only in one
+// cmdOn is cmd bound to conn: it fails without sending anything when the reader
+// of conn is no longer running. Use it for arguments that are valid only in one
 // engine session, such as breakpoint ids.
 func (s *session) cmdOn(conn net.Conn, name, args string) (*xResp, string, error) {
 	s.seqMu.RLock()
@@ -1335,24 +1335,43 @@ func (s *session) BreakpointRemove(id string) (string, error) {
 		}
 	}
 	conn := s.conn
+	// Without an engine command, update the list in this critical section, so
+	// adopt cannot apply the entry in between.
+	if found && (conn == nil || engineID == "") {
+		s.removePendingLocked(qid)
+		s.mu.Unlock()
+		return "removed " + id, nil
+	}
 	s.mu.Unlock()
-	if !found && conn == nil {
+	if conn == nil {
 		return "", fmt.Errorf("no active session")
 	}
-	if conn != nil && engineID != "" {
-		if _, _, err := s.cmdOn(conn, "breakpoint_remove", "-d "+engineID); err != nil {
-			return "", err
-		}
-	}
+	_, _, err := s.cmdOn(conn, "breakpoint_remove", "-d "+engineID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The list can change during the round trip, so find the entry again.
-	if found {
-		if i := slices.IndexFunc(s.pending, func(p bp) bool { return p.qid == qid }); i >= 0 {
-			s.pending = slices.Delete(s.pending, i, i+1)
+	replaced := s.conn != nil && s.conn != conn
+	// adopt applied a still listed entry to the new engine: keep it.
+	if replaced && found && slices.ContainsFunc(s.pending, func(p bp) bool { return p.qid == qid }) {
+		return "", fmt.Errorf("session was replaced during the removal; breakpoint %s is still set, retry with %s", qid, qid)
+	}
+	if err != nil {
+		if replaced {
+			return "", fmt.Errorf("session was replaced during the removal; check breakpoint_list and retry")
 		}
+		return "", err
+	}
+	if found {
+		s.removePendingLocked(qid)
 	}
 	return "removed " + id, nil
+}
+
+// removePendingLocked drops the pending entry with handle qid, if it is still
+// listed: the list can change while s.mu is not held. Caller holds s.mu.
+func (s *session) removePendingLocked(qid string) {
+	if i := slices.IndexFunc(s.pending, func(p bp) bool { return p.qid == qid }); i >= 0 {
+		s.pending = slices.Delete(s.pending, i, i+1)
+	}
 }
 
 // BreakpointClearAll removes every breakpoint: queued (not yet applied) and
@@ -1382,7 +1401,7 @@ func (s *session) BreakpointClearAll() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if conn != nil && s.conn != nil && s.conn != conn {
-		out += "\nnote: the session was replaced during the clear; breakpoints of the new session were not removed (see breakpoint_list)"
+		out += "\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)"
 	}
 	return out, nil
 }
@@ -1645,7 +1664,7 @@ func (s *session) RunToLine(file string, line int) (string, error) {
 	// and still armed when another breakpoint stopped first.
 	if id != "" {
 		s.mu.Lock()
-		paused := s.conn != nil && (s.state == "break" || s.state == "started")
+		paused := s.conn == conn && (s.state == "break" || s.state == "started")
 		s.mu.Unlock()
 		if paused {
 			_, _, _ = s.cmdOnLocked(conn, "breakpoint_remove", "-d "+id, 0)

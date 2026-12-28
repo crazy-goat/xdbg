@@ -337,7 +337,12 @@ func waitBlocked(t *testing.T, reason, method string) {
 	t.Helper()
 	buf := make([]byte, 1<<20)
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) { // truncated dump
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
 			if strings.Contains(g, "["+reason) && strings.Contains(g, "(*session)."+method+"(") {
 				return
 			}
@@ -426,12 +431,40 @@ func TestBreakpointClearAllSessionReplaced(t *testing.T) {
 	commands := replaceSession(t, s)
 	s.seqMu.Unlock()
 
-	want := "cleared 2 breakpoint(s)\nnote: the session was replaced during the clear; breakpoints of the new session were not removed (see breakpoint_list)<nil>"
+	want := "cleared 2 breakpoint(s)\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)<nil>"
 	if got := <-result; got != want {
 		t.Errorf("BreakpointClearAll() = %q, want %q", got, want)
 	}
 	assertNoCommands(t, commands)
 	if want := []bp{{file: "/d/c.php", line: 3, qid: "q3", id: "77"}}; !slices.Equal(s.pending, want) {
+		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	}
+}
+
+const removeReplacedQ1 = "session was replaced during the removal; breakpoint q1 is still set, retry with q1"
+
+// The old engine confirms the removal, but adopt applies the entry again before
+// the list is updated.
+func TestBreakpointRemoveSessionReplacedAfterReply(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q1"}}
+	result := make(chan string, 1)
+	go func() {
+		out, err := s.BreakpointRemove("q1")
+		result <- fmt.Sprint(out, err)
+	}()
+	_, tx := eng.readCmd()
+	s.mu.Lock() // park the removal after the reply, before it updates the list
+	eng.send(xmlProlog + withTx(`<response command="breakpoint_remove"/>`, tx))
+	waitBlocked(t, "sync.Mutex.Lock", "applyResp")
+	commands := replaceSessionLocked(t, s)
+	s.mu.Unlock()
+
+	if got := <-result; got != removeReplacedQ1 {
+		t.Errorf("BreakpointRemove() = %q, want %q", got, removeReplacedQ1)
+	}
+	assertNoCommands(t, commands)
+	if want := []bp{{file: "/d/a.php", line: 1, qid: "q1", id: "77"}}; !slices.Equal(s.pending, want) {
 		t.Errorf("pending = %+v, want %+v", s.pending, want)
 	}
 }
@@ -450,8 +483,8 @@ func TestBreakpointRemoveSessionReplaced(t *testing.T) {
 	commands := replaceSession(t, s)
 	s.seqMu.Unlock()
 
-	if err := <-result; err == nil || err.Error() != "no active session" {
-		t.Errorf("BreakpointRemove() error = %v, want no active session", err)
+	if err := <-result; err == nil || err.Error() != removeReplacedQ1 {
+		t.Errorf("BreakpointRemove() error = %v, want %q", err, removeReplacedQ1)
 	}
 	assertNoCommands(t, commands)
 	if want := []bp{{file: "/d/a.php", line: 1, qid: "q1", id: "77"}}; !slices.Equal(s.pending, want) {
