@@ -122,7 +122,7 @@ func newMCP(s *session) *mcpServer {
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
-		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands; Xdebug 3.3.2 does not, and answers with an error after the script stops. To get out of a run, wait for the pending call, or use stop or detach.", obj(nil)},
+		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. To get out of a run, wait for the pending call, or use stop or detach.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
 			"stackDepth": prop("integer", "stack frame, default 0"),

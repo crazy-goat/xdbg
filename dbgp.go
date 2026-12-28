@@ -25,11 +25,13 @@ type xResp struct {
 	Reason        string   `xml:"reason,attr"`
 	Command       string   `xml:"command,attr"`
 	Success       string   `xml:"success,attr"`
-	ID            string   `xml:"id,attr"`    // breakpoint_set returns the new id here
-	Message       *xMsg    `xml:"message"`    // xdebug:message on break/step
-	Stacks        []xStk   `xml:"stack"`      // stack_get
-	Props         []xProp  `xml:"property"`   // context_get / eval / property_get
-	Breakpoints   []xBkpt  `xml:"breakpoint"` // breakpoint_list
+	ID            string   `xml:"id,attr"`        // breakpoint_set returns the new id here
+	Supported     string   `xml:"supported,attr"` // feature_get: "0" if the engine does not know the feature
+	Value         string   `xml:",chardata"`      // feature_get: the feature value
+	Message       *xMsg    `xml:"message"`        // xdebug:message on break/step
+	Stacks        []xStk   `xml:"stack"`          // stack_get
+	Props         []xProp  `xml:"property"`       // context_get / eval / property_get
+	Breakpoints   []xBkpt  `xml:"breakpoint"`     // breakpoint_list
 	ReturnValue   *struct {
 		Props []xProp `xml:"property"`
 	} `xml:"return_value"` // xdebug:return_value on return breakpoints

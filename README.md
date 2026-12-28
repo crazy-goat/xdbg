@@ -508,7 +508,7 @@ early it shows that result once as `last_run: …` (see
 |---|---|---|---|
 | `no session` | No engine is connected. | `request`, `request_from_files`, `run_command`, `listen`. Breakpoints are queued, listed and removed locally. Watch tools. Other engine commands return `no active session`. | An engine connects. |
 | `started` | The script is paused at its start. | All engine commands (`stack` is empty), `run`, `step_*`, `run_to_line`, breakpoint and watch tools. | `run`, `step_*`, `run_to_line`, `detach`, `stop`. |
-| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
+| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (an error at once with Xdebug 3.3.2, see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
 | `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
 | `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
 | `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may be running or paused. | As `running`. | The late reply arrives, or `stop`, `detach`. If the damaged packet was the reply, no late reply comes: only `stop` or `detach`. |
@@ -935,14 +935,25 @@ any, are evaluated and shown in a `watches:` block after a break. See
 
 ### `xdbg_pause(int? session)`
 Sends the DBGp `break` command. A running script is interrupted only if the
-engine supports asynchronous commands. Xdebug 3.3.2 does not: it does not read
-`break` while the script runs, and `xdbg_pause` returns
-`break error 4: unimplemented command` only after the script stops. So the call
-can wait as long as the run. To get out of a run, wait for the pending call, or
-use `xdbg_stop` or `xdbg_detach`. MCP calls are handled concurrently, so
-`xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while an `xdbg_run` or
-`xdbg_pause` is pending. When Xdebug reported `supports_async=0`, `xdbg_pause`
-returns `engine does not support async break (supports_async=0)` at once.
+engine supports asynchronous commands (`supports_async`). Xdebug 3.3.2 does
+not: `xdbg_pause` returns
+`engine does not support async break (supports_async=0)` at once, sends nothing
+to the engine, and the run stays pending. To get out of a run, wait for the
+pending call, or use `xdbg_stop` or `xdbg_detach`. MCP calls are handled
+concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
+an `xdbg_run` is pending. With an engine that accepts `break`, the reply is
+`pause sent; …` and the pending call reports where the script stops.
+
+To check this with the [example stack](example/), start it with
+`docker compose up -d --build` in `example/` (Xdebug connects to port 9003, so
+use `--dbg-port 9003`; run xdbg with `--local-root` set to `example/` and
+`--docker-root /var/www/html`), call these tools:
+
+1. `xdbg_container_enable` (needs `--xdebug-enable-cmd xdebug-on`, as in `example/opencode.json`).
+2. `xdbg_set_function_breakpoint` `{function:"never_called"}`, so that the script stays paused at its start.
+3. `xdbg_run_command` `{command:"php -r 'for ($i = 0; $i < 10; $i++) { sleep(1); }'"}`.
+4. `xdbg_run`, and while it is pending, `xdbg_pause`. `xdbg_pause` returns the
+   error above at once. `xdbg_run` returns `(script finished)` after about 10 s.
 
 ### `xdbg_stack(int? session)`
 Returns the call stack at the current pause point, with each frame's depth,
