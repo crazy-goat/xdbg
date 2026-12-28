@@ -32,13 +32,13 @@ func TestQuoteArg(t *testing.T) {
 
 func readerFor(data string) *session {
 	s := newSession("", "")
-	s.r = bufio.NewReader(strings.NewReader(data))
+	s.cur.r = bufio.NewReader(strings.NewReader(data))
 	return s
 }
 
 func TestReadPacketValid(t *testing.T) {
 	s := readerFor("5\x00hello\x00")
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err != nil || got != "hello" {
 		t.Fatalf("readPacket = %q, %v; want %q", got, err, "hello")
 	}
@@ -46,7 +46,7 @@ func TestReadPacketValid(t *testing.T) {
 
 func TestReadPacketEmptyPayload(t *testing.T) {
 	s := readerFor("0\x00\x00")
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err != nil || got != "" {
 		t.Fatalf("readPacket = %q, %v; want empty payload", got, err)
 	}
@@ -55,7 +55,7 @@ func TestReadPacketEmptyPayload(t *testing.T) {
 func TestReadPacketSequential(t *testing.T) {
 	s := readerFor("1\x00a\x003\x00bcd\x00")
 	for _, want := range []string{"a", "bcd"} {
-		got, err := s.readPacket()
+		got, err := s.cur.readPacket()
 		if err != nil || got != want {
 			t.Fatalf("readPacket = %q, %v; want %q", got, err, want)
 		}
@@ -64,7 +64,7 @@ func TestReadPacketSequential(t *testing.T) {
 
 func TestReadPacketBadLength(t *testing.T) {
 	s := readerFor("nope\x00xx\x00")
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err == nil || !strings.Contains(err.Error(), "bad length") {
 		t.Fatalf("readPacket = %q, %v; want a bad length error", got, err)
 	}
@@ -73,7 +73,7 @@ func TestReadPacketBadLength(t *testing.T) {
 func TestReadPacketTruncatedBody(t *testing.T) {
 	// Announces 10 bytes, delivers 3, then EOF.
 	s := readerFor("10\x00abc")
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err == nil {
 		t.Fatalf("readPacket = %q, %v; want a truncation error", got, err)
 	}
@@ -82,7 +82,7 @@ func TestReadPacketTruncatedBody(t *testing.T) {
 func TestReadPacketMissingLengthTerminator(t *testing.T) {
 	// No NUL after the length: the reader hits EOF before any delimiter.
 	s := readerFor("5hello")
-	got, err := s.readPacket()
+	got, err := s.cur.readPacket()
 	if err == nil {
 		t.Fatalf("readPacket = %q, %v; want an error for a missing terminator", got, err)
 	}

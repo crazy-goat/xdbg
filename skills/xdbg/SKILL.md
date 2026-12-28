@@ -118,20 +118,35 @@ stop, `location` is the caller line while stack frame 0 is the function.
 
 ### Handling secrets (JWT, cookies, API keys)
 
-Never paste tokens into tool arguments. Use `request_from_files`:
+Never paste tokens into tool arguments. Use `request_from_files`.
 
-1. Save headers to `/tmp/headers.txt`:
+The files can hold tokens. Keep them in a private directory below your home
+directory, not in a shared temporary directory.
+
+1. Make the directory (mode 700) and the empty files (mode 600):
+   ```bash
+   (umask 077 && mkdir -p "$HOME/tmp" && dir=$(mktemp -d "$HOME/tmp/xdbg.XXXXXX") &&
+     touch "$dir/headers.txt" "$dir/body.json" && echo "$dir")
+   ```
+   The command prints the directory, for example `/home/me/tmp/xdbg.a1B2c3`.
+2. Put the headers in `headers.txt`. If the file needs a token that is not in a
+   file or a variable, ask the user to add it:
    ```
    Content-Type: application/json
-   Authorization: Bearer eyJhbG...
+   Authorization: Bearer <token>
    ```
-2. Save body to `/tmp/body.json`:
+3. Put the body in `body.json`:
    ```json
    {"product_id": 123}
    ```
-3. `request_from_files`:
+4. Call `request_from_files` with the full paths. xdbg does not expand `~` or
+   `$HOME` in these arguments.
    ```json
-   {"url": "http://127.0.0.1:8090/api/orders", "method": "POST", "headers_file": "/tmp/headers.txt", "body_file": "/tmp/body.json"}
+   {"url": "http://127.0.0.1:8090/api/orders", "method": "POST", "headers_file": "/home/me/tmp/xdbg.a1B2c3/headers.txt", "body_file": "/home/me/tmp/xdbg.a1B2c3/body.json"}
+   ```
+5. When the call returns, delete the directory. xdbg reads the files only once.
+   ```bash
+   rm -r /home/me/tmp/xdbg.a1B2c3
    ```
 
 ---
@@ -223,6 +238,44 @@ Set `timeoutMs` generously for `listen` (e.g. 60000 or 120000). The user may nee
 
 ---
 
+## Sub-requests and parallel processes (several sessions)
+
+Each PHP process is one session with a number. xdbg holds up to
+`--max-sessions` of them (default 3). A process can join only while `request`,
+`request_from_files`, `listen`, `run_command`, `run`, `step_*` or `run_to_line`
+waits.
+
+Example: script A calls endpoint B over HTTP, and the bug is in B.
+
+1. `set_breakpoint` in B. Breakpoints apply to all sessions.
+2. `request` the URL of A. A pauses at its start (session 1).
+3. `run`. The reply is `session 1 still running; session 2 paused at …`. A
+   waits for B. Do not wait for session 1.
+4. `sessions_list` shows the sessions. `*` marks the active one.
+5. `session_select {session: 2}` makes B active. It is not necessary when B is
+   already active. Each session tool also accepts `session` for one call.
+6. `stack`, `context`, `eval`, `step_over`. Then `run` until the reply shows
+   `(script finished)`.
+7. **`stop {session: 2}`.** A finished script keeps its request open until you
+   stop it. A stays blocked until then. Xdebug can close a session by itself,
+   for example after an uncaught exception. When a reply says
+   `session 2 ended`, do not stop it.
+8. `status`. `last_run: …` shows where A stopped. While it shows
+   `state=running`, call `status` again. If it stays `running`, the script
+   still runs or waits. `stop` or `detach` ends it.
+9. Drive A, then `stop`. Make sure that `sessions_list` shows
+   `(no live sessions)`.
+
+Rules:
+
+- `stop` and `detach` end one session only. Stop every session at the end.
+- `breakpoint_remove` removes from every session. Omit `session`.
+- With several sessions, use the handle (`q1`) as the breakpoint id.
+- `breakpoint_list {session: N}` shows the hit counts of one session.
+- Each paused session holds one PHP worker. If a request hangs, stop sessions.
+
+---
+
 ## Script Output (stdout)
 
 The results of `run`, `step_*`, `run_to_line`, `eval`, `request`,
@@ -260,6 +313,8 @@ Pass the original path to `set_breakpoint`, for example `{file: "my dir/a b.php"
 Do not percent-encode the path or add DBGp quotes.
 xdbg encodes file URIs and shows decoded host paths in locations and stacks.
 Plain paths retain literal percent sequences, such as `%20` in a filename.
+Xdebug shows a backslash in a filename as `/` in locations and stacks
+(observed with PHP 8.3.15 and Xdebug 3.3.2). So `a/b.php` can be the file `a\b.php`.
 
 Use `property_get` with `{name: "$arr['a b']"}` to read an array entry with a space in its key.
 Use `property_set` with `{name: "$arr['a b']", value: "99"}` to change that entry.
@@ -357,10 +412,10 @@ apart). Only expressions are allowed.
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |
 | Watch shows `null` after `step_into` | Watches run in frame 0 only; a caller variable is not in the callee frame | Expected: frame 0 only. Watch callee variables, or step out to see caller variables. |
 | `context` fails after a `Fatal error` break | The script is in shutdown; Xdebug crashes on `context_get` here, so xdbg guards it and returns an error | Use `eval` instead; stack and context are not available in shutdown. |
-| Error `the script is running; wait for the pending call, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
+| Error `the script is running; wait for the pending call, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session; `pause` does not work with Xdebug 3.3.2. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
 | Error `state=unknown, the script may be running or paused` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Check `status`. If the damaged packet was the reply, the state stays `unknown` while the engine is connected, even if the script is paused. Then only `stop` or `detach` end it. |
-| Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
-| `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. Run one request at a time. |
+| Error `xdebug port … is busy` | Another debugger (IDE, other xdbg instance) holds the port | Do not kill the process. It can be the IDE debugger of the user. The error can show the holder after `held by:`. Ask the user to stop that debugger, or wait for it to finish. As an alternative, set another `--dbg-port` in the MCP config, set the same `xdebug.client_port` in the container, and restart both. |
+| `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. More connections than `--max-sessions` (default 3) arrived. Stop finished sessions, raise the flag, or run fewer requests. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
 
 ---
@@ -379,15 +434,16 @@ apart). Only expressions are allowed.
 | *"Continue until line N"* | `run_to_line` (`{file, line}`; temporary breakpoint, removed afterwards) |
 | *"Run until this function returns"* | `step_out` |
 | *"Set $limit to 5 and go on"* | `property_set('$limit', '5')` → `run` |
-| *"It is stuck in a loop, stop there"* | `stop` or `detach`. `pause` interrupts a run only if the engine supports asynchronous commands; Xdebug 3.3.2 does not |
+| *"It is stuck in a loop, stop there"* | `stop` or `detach`. `pause` interrupts a run only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: `pause` returns `engine does not support async break (supports_async=0)` at once and the run stays pending |
 | *"Remove that breakpoint"* | `breakpoint_list` → `breakpoint_remove('<id>')` |
 | *"Remove all breakpoints"* | `breakpoint_clear` |
 | *"A request returns 500 and I do not know where"* | `set_exception_breakpoint {exception: "Fatal error"}` (or the class from the log) → `request` → `run` → inspect `stack`/`context` or `eval` |
 | *"Debug this method, I have only the name"* | `set_function_breakpoint {function: "Foo::bar"}` → `request` → `run` |
 | *"What does this function return?"* | `set_function_breakpoint {function: "f", on: "return"}` → `request` → `run` (check `return_value=`) |
-| *"I'm done debugging"* | `detach` or `stop` → `container_disable` (optional) |
+| *"Debug the endpoint that this request calls"* | `set_breakpoint` → `request` → `run` → `sessions_list` → `session_select` → `stack` → `run` → `stop` |
+| *"I'm done debugging"* | `detach` or `stop` (each session, see `sessions_list`) → `container_disable` (optional) |
 | *"Why didn't it break?"* | Check `container_status`, `breakpoint_list`, verify file path and line number. Try `listen` + manual launch to test connectivity. |
-| *"The port is busy"* | Ask user to close PhpStorm/browser debugger, or run `lsof -i :9003` and kill the process. |
+| *"The port is busy"* | Ask the user to stop the other debugger, or use another `--dbg-port` with the same `xdebug.client_port` in the container. Do not kill the process. |
 
 ---
 

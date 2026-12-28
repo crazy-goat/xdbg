@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -23,12 +22,11 @@ func newCaptureSession(t *testing.T) (*session, *fakeEngine) {
 	t.Helper()
 	eng, conn := newPipe(t)
 	s := newSession("/l", "/d")
-	s.conn = conn
-	s.r = bufio.NewReader(conn)
-	s.state = "break"
-	s.stdout = &stdoutBuffer{}
+	s.cur = newEngineConn(s, conn)
+	s.cur.state = "break"
+	s.cur.stdout = &stdoutBuffer{}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	s.startReader(conn, s.r)
+	s.cur.startReader()
 	return s, eng
 }
 
@@ -429,7 +427,7 @@ func TestAdoptSendsStdoutCopy(t *testing.T) {
 
 func TestOldConnectionOutputStaysOld(t *testing.T) {
 	s, eng := newCaptureSession(t)
-	old := s.stdout
+	old := s.cur.stdout
 	old.write([]byte("Set-Cookie: s=x"))
 	s.pending = []bp{{file: "/d/a.php", line: 3, qid: "q1"}}
 	s.captureStdout = true
@@ -439,8 +437,8 @@ func TestOldConnectionOutputStaysOld(t *testing.T) {
 	if got := s.Status(); strings.Contains(got, "stdout") {
 		t.Fatalf("status = %q; want no output of the old connection", got)
 	}
-	s.stdout.write([]byte("new"))
-	if got := s.stdout.take(); !strings.Contains(got, "| new\n") {
+	s.cur.stdout.write([]byte("new"))
+	if got := s.cur.stdout.take(); !strings.Contains(got, "| new\n") {
 		t.Fatalf("block = %q; want the line state of a new connection", got)
 	}
 	_ = eng.conn.Close()
@@ -464,8 +462,8 @@ func TestCaptureStdoutRefused(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.captureStdout = true
 	cmds := adoptFake(t, s, map[string]string{"stdout": `<response command="stdout" success="0"/>`})
-	if !slices.Contains(cmds, "run") || s.stdout != nil {
-		t.Fatalf("commands = %q, buffer = %v; want the session to run without capture", cmds, s.stdout)
+	if !slices.Contains(cmds, "run") || s.cur.stdout != nil {
+		t.Fatalf("commands = %q, buffer = %v; want the session to run without capture", cmds, s.cur.stdout)
 	}
 	if n := strings.Count(logs(), "stdout capture"); n != 1 {
 		t.Fatalf("log = %q; want one line about the capture", logs())

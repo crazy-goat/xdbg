@@ -35,7 +35,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
 | **CLI / Symfony commands** | No MCP path at all | `xdbg_run_command "bin/console app:foo"`, then `xdbg_run` stops at the breakpoint |
 | **Host ↔ container paths** | Breakpoints need container paths; stacks show container paths | Set breakpoints with host paths; stacks come back as host paths |
 | **Port conflicts** | Two debuggers fight over 9003 | A brief listen detects a holder on the same or an overlapping address and lsof names it; xdbg waits up to 10 s for its turn, then tells you who's blocking |
-| **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`); releases when the first connection is set up — PhpStorm, browser Xdebug, and other tools work freely between calls |
+| **Port 9003 always busy** | Debugger holds the port all session | Binds only during a tool call (`xdbg_request`, `xdbg_run_command`, `xdbg_listen`, `xdbg_run`, `xdbg_step_*`); releases when the call returns — PhpStorm, browser Xdebug, and other tools work freely between calls |
 
 ## How it works (30-second version)
 
@@ -47,16 +47,18 @@ plus CLI/Symfony command debugging and host↔container path translation.
 3. The MCP server is one long-lived process, so the session survives across
    tool calls. Your agent sets a breakpoint, fires the request, inspects
    variables, steps — all in one conversation.
-4. The DBGp port is **ephemeral** — bound only during a tool call. xdbg
-   releases it when the setup of the first connection ends (with no
-   breakpoints, when the script ends), or when no connection arrives before the
-   timeout, so the port is free again while the session is still being driven. Between calls,
-   port 9003 is free for PhpStorm, browser Xdebug, or any other debugger.
+4. The DBGp port is **ephemeral** — bound only during a tool call that waits
+   for Xdebug. xdbg releases it when that call returns, so the port is free
+   again while you inspect a paused script. Between calls, port 9003 is free for
+   PhpStorm, browser Xdebug, or any other debugger. With `--max-sessions 1`,
+   the port closes when the setup of the first connection ends (with no
+   breakpoints, when the script ends).
 
-xdbg debugs one connection at a time. Extra connections that arrive while the
-port is open are accepted, logged and closed, and their script runs on without a
-debugger; [`xdbg_status`](#xdbg_status) counts them. Connections that arrive
-while the port is closed are refused by the OS: xdbg cannot see or count them.
+xdbg debugs up to `--max-sessions` connections at once (default 3), see
+[Multiple sessions](#multiple-sessions). Connections over the limit are
+accepted, logged and closed, and their script runs on without a debugger;
+[`xdbg_status`](#xdbg_status) counts them. Connections that arrive while the
+port is closed are refused by the OS: xdbg cannot see or count them.
 
 DBGp packets have a maximum payload length of 64 MiB and must end with NUL.
 The length prefix is at most 20 bytes. If a packet has an invalid length or
@@ -207,6 +209,7 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 | `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
 | `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
 | `--capture-stdout` | `true` | Return the [script output](#script-output) in tool results. `--capture-stdout=false` turns it off |
+| `--max-sessions` | `3` | How many Xdebug connections xdbg debugs at once, at least 1. See [Multiple sessions](#multiple-sessions) |
 
 `--listen-addr 127.0.0.1` keeps the debug port off the network. It works with Colima on macOS, where
 the container reaches the host's loopback (Docker Desktop was not tested). It does **not** work with
@@ -227,6 +230,9 @@ Breakpoint paths support spaces and non-ASCII characters.
 Pass the original path, for example `my dir/a b.php`; do not percent-encode it.
 xdbg encodes file URIs for DBGp and decodes engine file URIs for host locations and stacks.
 Plain paths retain literal percent sequences, so a filename such as `literal%20.php` stays unchanged.
+
+Xdebug changes each backslash in a filename to `/` in its reply URIs (observed with PHP 8.3.15 and Xdebug 3.3.2).
+So `status`, `run` and `stack` show a file with the name `a\b.php` as `a/b.php`, and xdbg cannot restore the name.
 
 With a non-empty `--docker-root`, xdbg translates only the root itself and paths inside it.
 For example, local root `/home/dev/app` does not match `/home/dev/application/x.php`.
@@ -255,6 +261,149 @@ xdbg runs each of these commands after the `--container-exec` prefix, in the
 runs `docker compose exec -T php xdebug-on`. Pass only the part that runs inside
 the container. The demo image in `example/docker/php/` has `xdebug-on`,
 `xdebug-off` and `xdebug-status` scripts that you can copy into your own image.
+
+## Multiple sessions
+
+Each PHP process is its own Xdebug connection. xdbg holds up to `--max-sessions`
+of them (default 3) and numbers them 1, 2, 3, … . This covers a script that calls
+another endpoint of the same app, a queued job, and parallel requests.
+
+**A process can join only while a tool call waits:** `xdbg_request`,
+`xdbg_request_from_files`, `xdbg_listen`, `xdbg_run_command`, `xdbg_run`,
+`xdbg_step_*` and `xdbg_run_to_line`. A process that starts at another time gets
+no debugger. When another program holds the port at the start of a run or step,
+the call still works, but no process can join; only the log says so.
+
+- The first session pauses at the script start when breakpoints are set, as
+  before. A process that joins while another session is running or paused gets
+  the breakpoints and runs at once. It stops only at a breakpoint. A session
+  whose script has finished (`stopping`) does not count: when all others have
+  finished, the newcomer pauses at the script start and becomes active. Without
+  breakpoints, every script runs to its end.
+- One session is **active**. All session tools act on it. The first session is
+  active. A session that stops at a breakpoint becomes active when the active one
+  is not paused. When the active session ends, the one with the lowest number
+  becomes active. `xdbg_session_select` selects another one.
+- `xdbg_sessions_list` shows the live sessions. Every session tool takes an
+  optional `session` with a number from that list: `status`, `run`, `step_*`,
+  `run_to_line`, `pause`, `stack`, `context`, `eval`, `property_get`,
+  `property_set`, `detach`, `stop`, `breakpoint_list`, `breakpoint_remove` and
+  `watch_list`. Missing or 0 means the active session. `session` does not change
+  which session is active. A string with a number, such as `"2"`, also works.
+  Another value that is not a positive integer is an error. The other tools
+  return an error when `session` is set. An unknown number returns `no session 5 (live: 1, 2)`, or
+  `no session 5 (no live sessions)`.
+- With more than one session, the results of `run`, `step_*`, `run_to_line`,
+  `pause`, `stack` and `breakpoint_list` have a `session=N` line.
+- `xdbg_run`, `xdbg_step_*` and `xdbg_run_to_line` return early when another
+  session stops at a breakpoint, because the script can wait for that session.
+  The reply names both sessions and the next call:
+
+  ```
+  session 1 still running; session 2 paused at /home/me/app/public/price.php:3
+  session 2 is now the active session: call stack, context or run/step to drive it; sessions_list shows all sessions
+  session 1 can wait for session 2: run session 2 until its script finishes, then call stop with session=2
+  ```
+
+- **A finished script keeps its request open until `xdbg_stop` or
+  `xdbg_detach`** (checked with Xdebug 3.3.2). So the caller of a sub-request
+  waits until you stop the session of the sub-request. The reply of `run` says
+  so. Xdebug can close a session by itself, for example after an uncaught
+  exception. Then the next command for it returns `session N ended: …`, and it
+  needs no `stop`. When the first session has stopped in the meantime, `xdbg_status` shows
+  the result once, as `last_run: …`. Its script output comes with its next
+  result.
+- `xdbg_request`, `xdbg_listen` and `xdbg_run_command` follow their first
+  connection. They also return when a session stops at a breakpoint after that
+  connection. Only one of these calls waits for its first connection at a time;
+  another one waits up to 10 s for its turn. When `--max-sessions` sessions are
+  live, they return an error.
+- With more than one session, `xdbg_status` adds `sessions=N` and one line per
+  session (`*` marks the active one):
+
+  ```
+  sessions=2
+    1 state=running location=- fileuri=/home/me/app/public/index.php appid=123
+  * 2 state=break location=/home/me/app/src/Api/B.php:12 fileuri=/home/me/app/public/index.php appid=124
+  ```
+
+- Breakpoints apply to all sessions. With more than one session, xdbg shows and
+  accepts only the handle (`q1`) as the breakpoint id, because two engines can use
+  the same engine id. When you set a breakpoint while the script of a session
+  runs, that session does not get it; the reply says so. When you remove one
+  then, that session keeps it; the reply says so too.
+- Breakpoints are global, so `xdbg_breakpoint_remove` removes from every
+  session. With more than one session, it returns an error when `session` is
+  set.
+- `xdbg_stop` and `xdbg_detach` end one session only.
+
+### Example: debug a sub-request
+
+`public/order.php` calls `public/price.php` over HTTP. Both are on the same
+server:
+
+```php
+<?php // public/order.php
+$id = 7;
+$price = file_get_contents("http://nginx/price.php?id=$id");
+echo "total: $price\n";
+```
+
+```php
+<?php // public/price.php
+$id = (int) ($_GET['id'] ?? 0);
+$price = $id * 10;
+echo $price;
+```
+
+The URL `http://nginx/` is the web server as the PHP container sees it. The
+agent calls these tools:
+
+| # | Call | Reply |
+|---|---|---|
+| 1 | `set_breakpoint {"file": "public/price.php", "line": 3}` | `breakpoint queued q1 …` |
+| 2 | `request {"url": "http://localhost:8888/order.php"}` | `request fired; session paused at script start — call run/step to drive` |
+| 3 | `run` | `session 1 still running; session 2 paused at …/price.php:3` |
+| 4 | `sessions_list` | the two lines below |
+| 5 | `session_select {"session": 2}` | the status of session 2 |
+| 6 | `stack` | `session=2` and `#0 {main}  …/price.php:3` |
+| 7 | `run` | `state=stopping`, `(script finished)`, and a note that asks for `stop` |
+| 8 | `stop {"session": 2}` | `stopped`, `active session is now 1 (…)`, `call status for its result; …` |
+| 9 | `status` | `last_run: state=stopping …` |
+| 10 | `stop` | `stopped` |
+
+The reply of call 4:
+
+```
+  1 state=running location=- fileuri=/home/me/app/public/order.php appid=7
+* 2 state=break location=/home/me/app/public/price.php:3 fileuri=/home/me/app/public/price.php appid=8
+```
+
+Call 5 is not necessary here, because session 2 is already active. When call 9
+shows `state=running` and no `last_run`, call `status` again. If it stays
+`running`, the script still runs or waits; `stop` or `detach` ends it.
+
+Cost and limits:
+
+- The port now also opens during `xdbg_run` and the steps, and the default
+  `--listen-addr` `0.0.0.0` accepts connections from the network. Where the
+  container can reach it, use `--listen-addr 127.0.0.1` (see the
+  [flags](#flags-reference)).
+- After its `<init>` packet, an engine gets 2 s to answer each setup command,
+  and the whole handshake has 10 s. A tool that sets or removes a breakpoint
+  waits for a running setup, in the worst case up to these 10 s. `status`, `run`,
+  the steps, `stop` and `detach` do not wait.
+- A connection that stays silent holds a place in `--max-sessions` until it
+  fails these limits.
+- **Every paused or waiting session holds one PHP worker.** Many development
+  images set a small `pm.max_children` (2 to 5). Then three sessions can use the
+  whole pool, and further requests hang. Raise `pm.max_children` or lower
+  `--max-sessions`.
+- PHP locks its session file. Two requests with the same session cookie cannot
+  run at the same time: the second one waits for the first before it reaches
+  your code.
+- `--max-sessions 1` debugs one connection at a time, and `xdbg_run` and the
+  steps do not open the port.
 
 ## Tools (`xdbg_*`)
 
@@ -334,7 +483,7 @@ Limits:
 - If Xdebug refuses the `stdout` command, the session runs without capture and
   xdbg logs one line.
 
-### `xdbg_status()`
+### `xdbg_status(int? session)`
 Returns the current debugger state (`no session`, `started`, `break`,
 `running`, `stopping`, `unknown`), the file and line where execution is paused (or `-` when
 not paused), and the number of breakpoints xdbg knows (queued and applied). The
@@ -349,13 +498,17 @@ log then says `init unreadable`). Use it as the
 first call after firing a request or running a command to see whether the
 session was adopted and where the engine stopped. It's safe to call any time,
 with or without an active session. It does not advance execution or mutate
-state.
+state. It reports the active session, or `session`. With more than one session it adds
+`sessions=N` and one line per session (with `session` set, the first line is
+`session=N`), and after a `run` or step that returned
+early it shows that result once as `last_run: …` (see
+[Multiple sessions](#multiple-sessions)).
 
 | State | Meaning | Allowed | How to leave it |
 |---|---|---|---|
 | `no session` | No engine is connected. | `request`, `request_from_files`, `run_command`, `listen`. Breakpoints are queued, listed and removed locally. Watch tools. Other engine commands return `no active session`. | An engine connects. |
 | `started` | The script is paused at its start. | All engine commands (`stack` is empty), `run`, `step_*`, `run_to_line`, breakpoint and watch tools. | `run`, `step_*`, `run_to_line`, `detach`, `stop`. |
-| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
+| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (an error at once with Xdebug 3.3.2, see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
 | `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
 | `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
 | `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may be running or paused. | As `running`. | The late reply arrives, or `stop`, `detach`. If the damaged packet was the reply, no late reply comes: only `stop` or `detach`. |
@@ -364,7 +517,8 @@ In `running` and `unknown`, the other commands that need the engine (`stack`,
 `context`, `eval`, `property_get`, `property_set`, `run`,
 `step_*`, `run_to_line`, and a removal of a breakpoint that the engine has)
 return an error at once and send nothing. The error is
-`the script is running; wait for the pending call, or use stop or detach`, or in
+`the script is running; wait for the pending call, or use stop or detach` (with
+several sessions, `session N: ` comes first), or in
 `unknown`, `state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session`.
 If the damaged packet was the reply of the pending call, the state stays
 `unknown` while the engine is connected, even if the script is paused. Only
@@ -401,9 +555,9 @@ Optional filters:
   undefined variables: an invalid condition is accepted and never stops. Test
   the expression with `xdbg_eval` during a break instead. xdbg adds a warning
   line to the reply when a condition is set.
-- `hit_value` is a hit count to compare with (at least 1). `hit_condition` is
-  `>=`, `==`, or `%`; the default is `>=` when `hit_value` is set. With a
-  condition, only the hits where the condition is true count. A
+- `hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter. `hit_condition` is
+  `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when `hit_value` is set.
+  With a condition, only the hits where the condition is true count. A
   `hit_condition` without `hit_value` is rejected.
 
 Example: `{file:"src/Service/Importer.php", line:6, condition:"$i == 5"}`
@@ -418,8 +572,9 @@ backslash, `*` for all exceptions and PHP errors, or a PHP error type such as
 example `RuntimeException` also stops on `MyEx extends RuntimeException`. Use
 `Fatal error` to stop only on uncaught exceptions. Caught and uncaught
 exceptions look the same and both stop at the throw point. There is no
-condition filter. `hit_value` and `hit_condition` work like in
-`xdbg_set_breakpoint`.
+condition filter. `hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter.
+`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
+`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
 The tool works live and queued like `xdbg_set_breakpoint`. An empty
 `exception` returns `exception required`. A live breakpoint returns
 `exception breakpoint set id=<id> <name> (subclasses match; caught and uncaught both stop at the throw point)`.
@@ -436,12 +591,14 @@ the function or method name from a stack trace or a log, but not the file and
 line. `function` is required. It is a function or method name, for example
 `f` or `bar`. When `class` is empty, `Foo::bar` is split at the last `::`
 into class `Foo` and method `bar`. Use `class` for an instance or static
-method. `on` is `call` (default) or `return`. A `call` stop is inside the
+method. `on` is `call` or `return`. `on` defaults to `call`. A `call` stop is inside the
 callee, so its arguments and `$this` are in the context. A `return` stop is
 at the end of the function; Xdebug shows the return value on a
 `return_value=(<type>) <value>` line only when the caller uses the result.
 When the caller discards the result, there is no `return_value=` line.
-`hit_value` and `hit_condition` work like in `xdbg_set_breakpoint`.
+`hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter.
+`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
+`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
 There is no `condition` parameter: Xdebug ignores conditions on call and
 return breakpoints. Use `hit_value`, or a conditional line breakpoint inside
 the function. Function and method names are not validated: a typo gives a
@@ -458,7 +615,7 @@ The class and function are quoted in DBGp, so namespaced classes work.
 Example: `{function:"bar", class:"Foo"}` or
 `{function:"App\\Service\\Importer::import", on:"return"}`.
 
-### `xdbg_breakpoint_list()`
+### `xdbg_breakpoint_list(int? session)`
 Lists all breakpoints known to the engine, with their ids, state
 (`enabled`/`disabled`), host path, line, condition, hit filter, and hit count.
 Engine entries look like `id=10002 enabled src/Service/Importer.php:4 hit>=3 hits=4`
@@ -476,7 +633,13 @@ An empty list returns `(none)`.
 Use it to check breakpoints before a request. Safe to call any time.
 Rejected queued breakpoints appear as `rejected <handle> <file>:<line>: <error>` with or without an active session.
 
-### `xdbg_breakpoint_remove(string id)`
+With more than one session, the list without `session` shows each breakpoint
+once, by handle, without state and hit count, and ends with
+`(all sessions; for the hit counts of one, pass session)`. With `session`, it
+starts with `session=N` and shows the engine entries of that session, with their
+hit counts and the handle as the id.
+
+### `xdbg_breakpoint_remove(string id, int? session)`
 `id` is an engine id or a local handle from `xdbg_set_breakpoint` or `xdbg_breakpoint_list`.
 To remove a queued or rejected breakpoint without a session, pass its handle, for example `{id:"q1"}`.
 The handle also works after xdbg applies the breakpoint to an engine.
@@ -487,6 +650,9 @@ The tool rejects an empty id without a state change.
 Engine ids must contain only ASCII digits; known local handles such as `q1` remain valid.
 An unknown numeric id goes to the engine if a session is active; otherwise, it returns an error.
 Returns `removed <id>` on success. Call `xdbg_breakpoint_list` first to find the id or handle.
+Breakpoints are global. With more than one session, pass the handle and omit
+`session`: the tool removes from every session, and returns an error when
+`session` is set.
 If a new session replaces the current one during the removal, the call can return
 `session was replaced during the removal; breakpoint <qid> is still set, retry with <qid>`.
 
@@ -519,12 +685,12 @@ silent.
 Removes one watch expression by its id from `xdbg_watch_list` and returns
 `watch <id> removed`. An unknown id returns `no watch with id <id>`.
 
-### `xdbg_watch_list()`
+### `xdbg_watch_list(int? session)`
 Lists watch expressions with their ids, one per line as `[<id>] <expr>`.
 When a session is paused (`state=break`), it evaluates the watches now in
 frame 0 only and returns the `watches:` block with values. Otherwise it adds
 `(not paused; values are shown after the next run/step)`. With no watches it
-returns `(no watches)`.
+returns `(no watches)`. With `session`, it evaluates in that session.
 
 ### `xdbg_watch_clear()`
 Removes all watch expressions and returns `cleared <N> watch(es)`.
@@ -560,12 +726,14 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names, and lines without a colon, return an error with the line number. The error does not show the text of the line.
 An error in a JSON file shows the byte offset or the header name, not the values.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
-`body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
+`method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
+xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give full paths.
+Keep these files in a private directory below your home directory (mode 700, files 600), and delete them after the call.
 
 ### `xdbg_listen(int? timeoutMs)`
 `timeoutMs` defaults to 30000. Arms the DBGp listener and blocks until the
@@ -613,13 +781,14 @@ and `xdbg_step_*` (see [script output](#script-output)).
 The output is limited to its last 64 KiB. xdbg stops reading it 1 second after
 the command exits or is killed, even if a child process keeps the pipe open.
 
-### `xdbg_run(bool? locals)`
+### `xdbg_run(bool? locals, int? session)`
 Resumes execution after a break — the engine runs until the next breakpoint
 or until the script finishes. Returns the new state (`break`/`stopping`) and
 the current location. When the script finishes, the state becomes `stopping`
 and the response notes `(script finished)`. The session stays open
-(`state=stopping`) until you call `xdbg_detach` or `xdbg_stop`; until then
-`xdbg_request` and `xdbg_run_command` fail with `debug session already active
+(`state=stopping`) until you call `xdbg_detach` or `xdbg_stop`, and the request
+of the script waits until then. With `--max-sessions 1`, `xdbg_request` and
+`xdbg_run_command` also fail until then with `debug session already active
 — call detach or stop first`. Call it repeatedly to step through breakpoints.
 Every step tool returns the location as `location=<host path>:<line>` (or `-`
 when there is no location). When one breakpoint caused the stop, the reply adds
@@ -637,7 +806,7 @@ cut at 500 bytes plus `…`. A `Fatal error` break also adds
 At that break, `xdbg_stack` returns `(no stack: script is in shutdown after a fatal error)`,
 and `xdbg_context` and `xdbg_property_get` return an error, and step locals shows
 a `locals: (error: ...)` line, without sending `context_get` or `property_get`
-(Xdebug 3.5 crashes there); `xdbg_eval` still works. Set `locals` to `true` to also list the top-level
+(Xdebug 3.5 crashes there); `xdbg_eval` still works. `locals` defaults to `false`. Set `locals` to `true` to also list the top-level
 local variables of frame 0 in the same reply. The list has at most 30 lines,
 and each value is cut at 120 bytes. Arrays and objects show only their child
 count, for example `$big (array) = array {300 children}`. More variables add
@@ -718,7 +887,7 @@ Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
   `xdbg_property_get` with its full name shows `<uninitialized>`. `xdbg_eval`
   returns error 206.
 
-### `xdbg_run_to_line(string file, int line)`
+### `xdbg_run_to_line(string file, int line, int? session)`
 Continues a paused session (`state=started` or `state=break`) until `line`
 of `file`, using a temporary breakpoint and `run`. `file` is a host path
 (absolute or project-relative), translated like `xdbg_set_breakpoint`. The
@@ -735,52 +904,64 @@ state=break reason=ok
 location=/home/me/app/src/Service/Importer.php:9
 ```
 
-### `xdbg_step_into(bool? locals)`
+### `xdbg_step_into(bool? locals, int? session)`
 Steps into the next line — if the next line is a function call, execution
 pauses at the first line inside the called function. Returns the new state
 and location. When the stop is on an exception or PHP error, it also shows the
 `exception=` line. Use it to follow execution into callees. When there's nothing
-to step into, behaves like `xdbg_step_over`. Set `locals` to `true` to also
+to step into, behaves like `xdbg_step_over`. `locals` defaults to `false`. Set `locals` to `true` to also
 list the top-level local variables. See `xdbg_run` for the format and limits.
 Watches, if any, are evaluated and shown in a `watches:` block after a break.
 
-### `xdbg_step_over(bool? locals)`
+### `xdbg_step_over(bool? locals, int? session)`
 Steps over the next line — if the line is a function call, the function runs
 to completion and execution pauses on the next line of the caller. Returns
 the new state and location, and the `exception=` line when the stop is on an
 exception or PHP error. Use it to advance without descending into
-callees. Set `locals` to `true` to also list the top-level local variables.
+callees. `locals` defaults to `false`. Set `locals` to `true` to also list the top-level local variables.
 Watches, if any, are evaluated and shown in a `watches:` block after a break.
 Use it while stepping through short functions, and use `xdbg_context` when
 you need full detail. See `xdbg_run` for the format and limits.
 
-### `xdbg_step_out(bool? locals)`
+### `xdbg_step_out(bool? locals, int? session)`
 Steps out of the current function — execution runs until the current
 function returns, then pauses at the caller. Returns the new state and
 location, and the `exception=` line when the stop is on an exception or PHP
-error. Use it to escape a function you stepped into by mistake. Set
+error. Use it to escape a function you stepped into by mistake.
+`locals` defaults to `false`. Set
 `locals` to `true` to also list the top-level local variables. Watches, if
 any, are evaluated and shown in a `watches:` block after a break. See
 `xdbg_run` for the format and limits.
 
-### `xdbg_pause()`
+### `xdbg_pause(int? session)`
 Sends the DBGp `break` command. A running script is interrupted only if the
-engine supports asynchronous commands. Xdebug 3.3.2 does not: it does not read
-`break` while the script runs, and `xdbg_pause` returns
-`break error 4: unimplemented command` only after the script stops. So the call
-can wait as long as the run. To get out of a run, wait for the pending call, or
-use `xdbg_stop` or `xdbg_detach`. MCP calls are handled concurrently, so
-`xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while an `xdbg_run` or
-`xdbg_pause` is pending. When Xdebug reported `supports_async=0`, `xdbg_pause`
-returns `engine does not support async break (supports_async=0)` at once.
+engine supports asynchronous commands (`supports_async`). Xdebug 3.3.2 does
+not: `xdbg_pause` returns
+`engine does not support async break (supports_async=0)` at once, sends nothing
+to the engine, and the run stays pending. To get out of a run, wait for the
+pending call, or use `xdbg_stop` or `xdbg_detach`. MCP calls are handled
+concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
+an `xdbg_run` is pending. With an engine that accepts `break`, the reply is
+`pause sent; …` and the pending call reports where the script stops.
 
-### `xdbg_stack()`
+To check this with the [example stack](example/), start it with
+`docker compose up -d --build` in `example/` (Xdebug connects to port 9003, so
+use `--dbg-port 9003`; run xdbg with `--local-root` set to `example/` and
+`--docker-root /var/www/html`), call these tools:
+
+1. `xdbg_container_enable` (needs `--xdebug-enable-cmd xdebug-on`, as in `example/opencode.json`).
+2. `xdbg_set_function_breakpoint` `{function:"never_called"}`, so that the script stays paused at its start.
+3. `xdbg_run_command` `{command:"php -r 'for ($i = 0; $i < 10; $i++) { sleep(1); }'"}`.
+4. `xdbg_run`, and while it is pending, `xdbg_pause`. `xdbg_pause` returns the
+   error above at once. `xdbg_run` returns `(script finished)` after about 10 s.
+
+### `xdbg_stack(int? session)`
 Returns the call stack at the current pause point, with each frame's depth,
 function name, file (translated to a host path) and line. Returns the error `no active session` when there is no session, `(no stack — not paused?)` when the session is not at a break (for example right after `xdbg_request` returns at the script start), and `(no stack: script is in shutdown after a fatal error)` after a `Fatal error` break. Use it to understand
 how you got to the current location. Safe to call any time, but only
 meaningful while paused.
 
-### `xdbg_context(int? stackDepth, int? context)`
+### `xdbg_context(int? stackDepth, int? context, int? session)`
 `stackDepth` defaults to 0 (the top frame). `context` defaults to 0 and selects
 what to list: 0 = locals, 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`,
 `$_COOKIE`, `$_FILES`, `$_ENV`, `$_REQUEST`, `$argv`, `$argc`), 2 = user-defined
@@ -798,7 +979,7 @@ After a `Fatal error` break, context is unavailable and the tool returns
 `context not available: script is in shutdown after a fatal error (Xdebug 3.5 crashes on context_get here); use eval`
 without sending a command. Use `xdbg_eval` instead.
 
-### `xdbg_eval(string expression)`
+### `xdbg_eval(string expression, int? session)`
 `expression` is a PHP expression (e.g. `$foo->bar()` or `count($items)`).
 Evaluates the expression in the current scope and returns the result. Use it
 to test hypotheses, call methods, inspect computed values, or probe framework
@@ -817,7 +998,7 @@ expressions are allowed: `echo`, `return` and statements return error 206,
 Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full
 names are not usable.
 
-### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData, int? context)`
+### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData, int? context, int? session)`
 `name` is a variable name or a full name as xdbg prints it (e.g. `$foo` or
 `$order->items[0]["sku"]`); `stackDepth` defaults to 0. `page` defaults to
 0 and shows one page of 100 children. `depth` defaults to 1 and sets the
@@ -846,7 +1027,7 @@ A name with a NUL byte returns `name must not contain NUL` without an engine com
 After a `Fatal error` break, the tool returns the same shutdown error as `xdbg_context` without sending a command.
 Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full names are not usable.
 
-### `xdbg_property_set(string name, string value)`
+### `xdbg_property_set(string name, string value, int? session)`
 `name` is a variable name; `value` is a PHP literal (e.g. `"bar"` or `42`).
 Sets the variable to the given value in the current scope. Use it to test how
 the code behaves with different inputs without editing the source. The value
@@ -856,16 +1037,31 @@ An engine `<error>` response or `success="0"` returns an error result instead.
 Property names have the same support and NUL restriction as `xdbg_property_get`.
 For example, `{name:"$arr['a b']", value:"99"}` changes the array entry with the key `a b`.
 
-### `xdbg_detach()`
+### `xdbg_detach(int? session)`
 Detaches from the engine: lets the script finish on its own and drops the
 session. xdbg closes the DBGp connection (the listener on port 9003 already closed after the setup of the session). Use it when you're done
 debugging but want the request/command to complete normally. Returns
 `detached`.
 
-### `xdbg_stop()`
+### `xdbg_stop(int? session)`
 Stops the debugged script immediately — the engine terminates the PHP
 process and the session ends. xdbg closes the DBGp connection. Use it
 to abort a stuck request or command. Returns `stopped`.
+
+### `xdbg_sessions_list()`
+Lists the live sessions, one line each: the number, state, location, `fileuri`
+and `appid`. `*` marks the active session. With no live session it returns
+`(no live sessions)`. `appid` is the process id of PHP and is not unique. See
+[Multiple sessions](#multiple-sessions).
+```
+* 1 state=break location=/home/me/app/src/Api/Foo.php:42 fileuri=/home/me/app/public/index.php appid=123
+  2 state=started location=- fileuri=/home/me/app/bin/console appid=456
+```
+
+### `xdbg_session_select(int session)`
+Makes `session` the active one, and returns its status. The tools without
+`session` then act on it. A session that stops at a breakpoint later becomes
+active when the selected one is not paused.
 
 ### `xdbg_container_status()` / `xdbg_container_enable()` / `xdbg_container_disable()`
 No arguments. Available only when the corresponding `--xdebug-*-cmd` flag is

@@ -7,11 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Several debug sessions at once, so that you can debug sub-requests and parallel requests (#45). **This changes behaviour by default**; `--max-sessions 1` keeps one connection at a time.
+  - xdbg holds up to `--max-sessions` Xdebug connections (new flag, default 3). A connection that joins while another session is running or paused gets the breakpoints and stops only at one. When the other sessions have all finished their scripts, it pauses at the script start.
+  - `run`, `step_*` and `run_to_line` return early when another session stops at a breakpoint, and the reply names the next call. `status` later shows the result once as `last_run: ...`. With `--max-sessions` above 1, these calls open the DBGp port while they run.
+  - New tools `sessions_list` and `session_select`. The session tools and `watch_list` accept an optional `session`; without it they act on the active session.
+  - With more than one session, `status` adds `sessions=N` and one line per session. Results that name a location add `session=N`. A finished script reports that its request stays open until `stop`.
+  - Breakpoints apply to all sessions. With more than one session, xdbg shows and removes them by their handle (`q1`), and `breakpoint_remove` does not accept `session`.
+  - The tools that do not take `session` return an error when it is set.
+  - After `stop` or `detach`, `status` no longer shows `stdout_buffered` for that session.
 - xdbg now captures the script output (DBGp `stdout -c 1`, copy mode) and returns it in a `--- stdout (N bytes) ---` block at the end of the `run`, `step_*`, `run_to_line`, `eval`, `request`, `request_from_files`, `run_command` and `listen` results. `status` shows `stdout_buffered=N bytes`. The HTTP response and the command output do not change. stderr cannot be captured. Under php-fpm the block also has the response headers. In this block only, cookie values after `Set-Cookie:`, anywhere in a line, show as `<hidden>`; other secrets, and the command output of `run_command`, are shown as printed. Control characters except newline and tab are dropped from the block; U+2028 and U+2029 become line breaks. **This changes existing results and is on by default**; `--capture-stdout=false` turns it off (#48)
 - While the DBGp port is open, xdbg now accepts every extra Xdebug connection, logs its `fileuri`, `appid` and `idekey`, and closes it, so its script runs on without a debugger. `status` shows `rejected=N` and `last_rejected=...` when N is more than 0 (#44)
 - `status` reports `state=running`, with no location, while `run`, `step_*` or `run_to_line` is pending (#112)
 
 ### Changed
+- Each setup command after `<init>` now has a limit of 2 s, inside the 10 s limit of the whole handshake. A connection lost during the setup now gives an error that names the command. An `<init>` packet over 64 KiB is refused (#45)
+- `status` and the other tools no longer wait while a script without breakpoints runs to its end; `status` shows `state=running` then, and commands that need a paused script return the running error (#45)
 - The DBGp port now stays open until the setup of the first connection ends, not only until Xdebug connects. With no breakpoints, this includes the run of the script (at most 10 s). Connections in this time are closed by xdbg instead of refused by the OS (#44)
 - While the state is `running` or `unknown`, `stack`, `context`, `eval`, `property_get`, `property_set`, `run`, `step_*`, `run_to_line`, and `breakpoint_remove` or `breakpoint_clear` of a breakpoint that the engine has, return an error at once. Before, they waited until the script stopped. A refused `breakpoint_clear` removes nothing (#112)
 - `set_breakpoint`, `set_exception_breakpoint` and `set_function_breakpoint` now say in the reply when a running script means that the current session does not get the queued breakpoint (#112)
@@ -23,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `run_command` output is now limited to its last 64 KiB, also when the command succeeds. Earlier output is dropped and the reply says so (#94)
 
 ### Fixed
-- A DBGp length line that never ends with NUL is now rejected after 20 bytes, so a client cannot grow xdbg's memory without bound. The `session started` log line now cleans control characters from `fileuri`, so a client cannot forge log lines (#180)
+- `pause` during a run now returns `engine does not support async break (supports_async=0)` at once with Xdebug 3.3.2. Before, xdbg did not read the `supports_async` value of the engine, so `pause` waited until the script stopped and then returned `break error 4: unimplemented command`. A `break` that an engine accepts now replies `pause sent; ...` (#113)
 - The limit of 1000 non-matching DBGp packets now applies to each command separately. A reply to another command no longer resets the count, and only the command that reaches the limit fails. The session stays open. The result of a late reply to the failed command is dropped. The error names the command. When `run` or `step_*` (also inside `run_to_line`) fails this way, the script may still be running: `status` shows the new state `unknown` with no location until the late reply arrives and restores the state. Until then, `run`, `step_*` and `run_to_line` are refused, and `stop` or `detach` are the way out (#111)
 - `run_command` now cancels the command when the Xdebug connection times out or the DBGp handshake fails, and returns the output so far with the error. It kills only the local process that it started; its child processes and the process inside the container can still be running, and the error says so. A command with an established session, such as one paused at a breakpoint, stays alive (#94)
 - A child that keeps the output pipe open no longer blocks the `run_command` reply: xdbg stops reading 1 s after the command exits or is killed (#94)

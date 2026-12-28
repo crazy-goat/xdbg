@@ -8,9 +8,11 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -112,7 +114,7 @@ func newMCP(s *session) *mcpServer {
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
-		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
+		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break. When the script calls another PHP process (sub-request) that stops at a breakpoint, run, step_* and run_to_line return early; the reply names the next call.", obj(stepLocalsSchema())},
 		{"run_to_line", "Continue a paused session (state started or break) until the given host file and line. Uses a temporary breakpoint and removes it afterwards, so no permanent breakpoint is left behind. Another breakpoint can stop execution first; the reply then shows that location and a note. Returns the state and location (file:line).", obj(map[string]any{
 			"file": prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line": prop("integer", "1-based line"),
@@ -120,7 +122,7 @@ func newMCP(s *session) *mcpServer {
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
-		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands; Xdebug 3.3.2 does not, and answers with an error after the script stops. To get out of a run, wait for the pending call, or use stop or detach.", obj(nil)},
+		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. To get out of a run, wait for the pending call, or use stop or detach.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
 			"stackDepth": prop("integer", "stack frame, default 0"),
@@ -138,6 +140,8 @@ func newMCP(s *session) *mcpServer {
 		{"property_set", "Set a variable to a PHP literal value.", obj(map[string]any{"name": prop("string", "variable name"), "value": prop("string", "PHP value")}, "name", "value")},
 		{"detach", "Detach: let the script finish, drop the session.", obj(nil)},
 		{"stop", "Stop: terminate the debugged script.", obj(nil)},
+		{"sessions_list", "List the live debug sessions, one line each: id, state, location, fileuri, appid. `*` marks the active session. Each PHP process (sub-request, worker, parallel request) is its own session.", obj(nil)},
+		{"session_select", "Make a session the active one, so that the tools without `session` act on it. Returns its status.", obj(map[string]any{"session": prop("integer", "session id from sessions_list")}, "session")},
 	}
 	if s.statusCmd != "" {
 		t = append(t, mcpTool{"container_status", "Check whether Xdebug is enabled in the container.", obj(nil)})
@@ -148,7 +152,55 @@ func newMCP(s *session) *mcpServer {
 	if s.disableCmd != "" {
 		t = append(t, mcpTool{"container_disable", "Disable Xdebug in the container.", obj(nil)})
 	}
+	for _, tool := range t {
+		if sessionTools[tool.Name] {
+			desc := "session id from sessions_list (a positive integer, also as a string); missing or 0 = the active session"
+			if tool.Name == "breakpoint_remove" {
+				desc = "breakpoints are global: with several live sessions this is an error, so omit it"
+			}
+			tool.InputSchema["properties"].(map[string]any)["session"] = prop("integer", desc)
+		}
+	}
 	return &mcpServer{sess: s, tools: t}
+}
+
+func (m *mcpServer) hasTool(name string) bool {
+	return slices.ContainsFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
+}
+
+// sessionTools are the tools that act on one session and take `session`.
+var sessionTools = map[string]bool{
+	"status": true, "run": true, "run_to_line": true, "step_into": true, "step_over": true,
+	"step_out": true, "pause": true, "stack": true, "context": true, "eval": true,
+	"property_get": true, "property_set": true, "detach": true, "stop": true,
+	"breakpoint_list": true, "breakpoint_remove": true, "watch_list": true,
+}
+
+// sessionArg reads the `session` argument; 0, also when missing, is the active
+// session. A string with such a number works too, as for the other integer
+// arguments. Any other value that is not a positive integer is an error, so that a
+// wrong value never acts on the active session.
+func sessionArg(a map[string]any) (int, error) {
+	n := -1
+	switch v := a["session"].(type) {
+	case nil:
+		n = 0
+	case float64:
+		if v == math.Trunc(v) && v <= math.MaxInt32 {
+			n = int(v)
+		}
+	case int:
+		n = v
+	case string:
+		if i, err := strconv.Atoi(v); err == nil {
+			n = i
+		}
+	}
+	if n < 0 {
+		got, _ := json.Marshal(a["session"]) //nolint:errcheck // the value came from JSON
+		return 0, fmt.Errorf("session must be a positive integer (see sessions_list), got %s", got)
+	}
+	return n, nil
 }
 
 func (m *mcpServer) serve() { m.serveIO(os.Stdin, os.Stdout) }
@@ -250,9 +302,38 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 
 func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	s := m.sess
+	id := 0
+	// A tool that does not take `session` must not act on every session when the
+	// caller means one.
+	if a["session"] != nil && !sessionTools[name] && name != "session_select" && m.hasTool(name) {
+		why := ""
+		switch {
+		case strings.Contains(name, "breakpoint"):
+			why = ": breakpoints are global"
+		case strings.HasPrefix(name, "watch_"):
+			why = ": watches are global"
+		}
+		return "", fmt.Errorf("%s takes no session%s; call it again without session", name, why)
+	}
+	if sessionTools[name] || name == "session_select" {
+		var err error
+		if id, err = sessionArg(a); err != nil {
+			return "", err
+		}
+		// The same text for every tool; the method picks the session again.
+		if id != 0 {
+			if _, err := s.pick(id); err != nil {
+				return "", err
+			}
+		}
+	}
 	switch name {
 	case "status":
-		return s.Status(), nil
+		return s.statusOf(id)
+	case "sessions_list":
+		return s.SessionsList(), nil
+	case "session_select":
+		return s.SessionSelect(id)
 	case "set_breakpoint":
 		b := bp{file: getStr(a, "file"), line: getInt(a, "line"), condition: getStr(a, "condition"), hitValue: getInt(a, "hit_value"), hitCond: getStr(a, "hit_condition")}
 		return s.SetBreakpoint(b)
@@ -261,9 +342,9 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "set_function_breakpoint":
 		return s.SetFunctionBreakpoint(getStr(a, "function"), getStr(a, "class"), getStr(a, "on"), getInt(a, "hit_value"), getStr(a, "hit_condition"))
 	case "breakpoint_list":
-		return s.BreakpointList()
+		return s.breakpointListOf(id)
 	case "breakpoint_remove":
-		return s.BreakpointRemove(getStr(a, "id"))
+		return s.breakpointRemoveOf(id, getStr(a, "id"))
 	case "breakpoint_clear":
 		return s.BreakpointClearAll()
 	case "watch_add":
@@ -271,7 +352,7 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "watch_remove":
 		return s.WatchRemove(getInt(a, "id"))
 	case "watch_list":
-		return s.WatchList()
+		return s.watchListOf(id)
 	case "watch_clear":
 		return s.WatchClear()
 	case "request":
@@ -295,23 +376,23 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		}
 		return s.RunCommand(getStr(a, "command"), time.Duration(t)*time.Millisecond)
 	case "run":
-		return s.step("run", getBool(a, "locals"))
+		return s.stepOf(id, "run", getBool(a, "locals"))
 	case "run_to_line":
-		return s.RunToLine(getStr(a, "file"), getInt(a, "line"))
+		return s.runToLineOf(id, getStr(a, "file"), getInt(a, "line"))
 	case "step_into":
-		return s.step("step_into", getBool(a, "locals"))
+		return s.stepOf(id, "step_into", getBool(a, "locals"))
 	case "step_over":
-		return s.step("step_over", getBool(a, "locals"))
+		return s.stepOf(id, "step_over", getBool(a, "locals"))
 	case "step_out":
-		return s.step("step_out", getBool(a, "locals"))
+		return s.stepOf(id, "step_out", getBool(a, "locals"))
 	case "pause":
-		return s.step("break", false)
+		return s.stepOf(id, "break", false)
 	case "stack":
-		return s.Stack()
+		return s.stackOf(id)
 	case "context":
-		return s.Context(getInt(a, "stackDepth"), getInt(a, "context"))
+		return s.contextOf(id, getInt(a, "stackDepth"), getInt(a, "context"))
 	case "eval":
-		return s.Eval(getStr(a, "expression"))
+		return s.evalOf(id, getStr(a, "expression"))
 	case "property_get":
 		page := getInt(a, "page")
 		if page < 0 {
@@ -334,13 +415,13 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		if maxData < 0 {
 			maxData = 0
 		}
-		return s.PropertyGet(getStr(a, "name"), getInt(a, "stackDepth"), page, depth, maxData, getInt(a, "context"))
+		return s.propertyGetOf(id, getStr(a, "name"), getInt(a, "stackDepth"), page, depth, maxData, getInt(a, "context"))
 	case "property_set":
-		return s.PropertySet(getStr(a, "name"), getStr(a, "value"))
+		return s.propertySetOf(id, getStr(a, "name"), getStr(a, "value"))
 	case "detach":
-		return s.Detach()
+		return s.detachOf(id)
 	case "stop":
-		return s.Stop()
+		return s.stopOf(id)
 	case "container_status":
 		return s.XdebugContainerStatus()
 	case "container_enable":

@@ -41,7 +41,7 @@ Fpm -> Script: execute FooController::bar()
 Script -> Xdebug: Xdebug hooks fire
 Xdebug -> Listener: dial out\nhost.docker.internal:9003
 Listener -> Core: adopt connection
-Core -> Listener: close :9003 (one connection per call)
+Core -> Listener: close :9003 (with --max-sessions 1;\nby default when the call returns)
 Core -> Xdebug: apply breakpoints\nbreakpoint_set FooController.php:42
 Core --> Agent: session paused at script start
 
@@ -82,6 +82,19 @@ MCP -> Core: dispatch
 Core -> Xdebug: run
 Xdebug --> Core: stopping (script finished)
 Core --> Agent: script finished
+
+== Sub-request (several sessions) ==
+
+note over Agent, Xdebug
+Each PHP process is its own connection. When the script calls another
+endpoint, run returns "session 1 still running; session 2 paused at ...".
+end note
+
+Agent -> MCP: xdbg_sessions_list()
+Agent -> MCP: xdbg_session_select(2)
+Agent -> MCP: xdbg_stack(), xdbg_run()
+Agent -> MCP: xdbg_stop(session=2)
+note right of Core: session 1 continues after this stop
 
 == Cleanup ==
 

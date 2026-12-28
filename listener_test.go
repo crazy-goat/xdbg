@@ -72,7 +72,7 @@ func TestAcquireListenerSessionActive(t *testing.T) {
 	_, conn := newPipe(t)
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
-	s.conn = conn
+	s.cur = newEngineConn(s, conn)
 	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active") {
 		t.Fatalf("err = %v", err)
 	}
@@ -100,6 +100,7 @@ func TestAcquireListenerBusyPort(t *testing.T) {
 	defer holder.Close()
 	s := newSession("/l", "/d")
 	s.dbgAddr = holder.Addr().String()
+	s.lsofGrace = loadedLsofGrace
 	start := time.Now()
 	ln, err := s.acquireListener(500 * time.Millisecond)
 	if err == nil {
@@ -112,7 +113,7 @@ func TestAcquireListenerBusyPort(t *testing.T) {
 	if _, lerr := exec.LookPath("lsof"); lerr == nil && !strings.Contains(err.Error(), "held by:") {
 		t.Errorf("lsof is installed, the error should name the holder: %v", err)
 	}
-	if d := time.Since(start); d < 400*time.Millisecond || d > 5*time.Second {
+	if d := time.Since(start); d < 400*time.Millisecond || d > lsofTimeout {
 		t.Fatalf("waited %s, want about 500ms", d)
 	}
 }
@@ -185,12 +186,18 @@ func TestCloseLn(t *testing.T) {
 	}
 }
 
+// loadedLsofGrace gives a slow lsof on a loaded machine more time to name the
+// holder, in tests that do not check the grace itself. It stays below
+// lsofTimeout, which still caps the run, so a machine that is slower than this
+// can still fail these tests.
+const loadedLsofGrace = lsofTimeout - time.Second
+
 // testHolder is portHolder with a generous time limit.
 func testHolder(t *testing.T, addr string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	got, err := portHolder(ctx, addr)
+	got, err := newSession("/l", "/d").portHolder(ctx, addr)
 	if err != nil {
 		t.Fatalf("portHolder(%q): %v", addr, err)
 	}
