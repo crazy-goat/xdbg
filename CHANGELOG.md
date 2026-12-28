@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- `breakpoint_clear`, `breakpoint_remove` and the temporary breakpoint cleanup of `run_to_line` no longer send engine breakpoint ids of a previous session to a replacement engine. When the session is replaced during `breakpoint_clear`, the reply adds a note; breakpoints of the new session stay (#87)
 - `context`, `eval`, step locals, watches and `return_value` now show an empty string as `""`, null as `null` and an uninitialized value as `<uninitialized>`, instead of no value. `property_get` now does the same for null and uninitialized; it already showed strings in quotes. Outside `property_get`, a string is shown in quotes when its text is `null`, `<uninitialized>` or `""`, or a double-quoted Go string of one of these, at any depth. Other strings are unchanged (#101)
 - `request` and `request_from_files` now cancel the HTTP request and a stalled response body read when the Xdebug connection times out or the DBGp handshake fails. A request with an established session, such as one paused at a breakpoint, stays alive (#82)
 - `request` and `request_from_files` now return a `no Xdebug connection` error with the HTTP status as soon as the request finishes without an engine connection, instead of waiting for the full timeout (#82)

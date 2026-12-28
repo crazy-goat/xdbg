@@ -378,6 +378,9 @@ Removes every breakpoint: queued (not yet applied) and applied (active in
 the engine). Safe to call with or without an active session. Use it to reset
 state between debugging scenarios. Returns the number of breakpoints cleared.
 An invalid engine id returns an error before xdbg clears the local queue.
+Engine ids are sent only to the session that issued them. If a new session
+replaces it during the clear, the reply adds a note, and the breakpoints of
+the new session stay.
 
 ### `xdbg_watch_add(string expression)`
 Adds a watch expression and returns `watch <id> added: <expr>`. xdbg evaluates

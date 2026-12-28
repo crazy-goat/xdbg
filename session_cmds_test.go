@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -327,4 +329,136 @@ func TestToolsShowValueMarkers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// waitBlockedOnSeq waits until a goroutine that runs method is blocked on the
+// seqMu read lock, that is, after it took its snapshot and before it sends.
+func waitBlockedOnSeq(t *testing.T, method string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, "[sync.RWMutex.RLock") && strings.Contains(g, "(*session)."+method+"(") {
+				return
+			}
+		}
+	}
+	t.Fatalf("%s did not block on seqMu", method)
+}
+
+// replaceSession makes s adopt a new engine, which applies the pending
+// breakpoints with engine id 77. The returned channel receives every later
+// command that is not part of the handshake.
+func replaceSession(t *testing.T, s *session) <-chan string {
+	t.Helper()
+	eng, conn := newPipe(t)
+	commands := make(chan string, 10)
+	go func() {
+		eng.send(xmlProlog + `<init fileuri="file:///d/new.php"/>`)
+		for {
+			command, tx, err := eng.readCmdErr()
+			if err != nil {
+				return
+			}
+			name, _, _ := strings.Cut(command, " ")
+			reply := `<response command="` + name + `" id="77"/>`
+			switch name {
+			case "feature_get":
+				reply = featureAsyncResponse
+			case "feature_set", "breakpoint_set":
+			default:
+				commands <- command
+			}
+			eng.send(xmlProlog + withTx(reply, tx))
+		}
+	}()
+	s.adopt(conn)
+	return commands
+}
+
+func assertNoCommands(t *testing.T, commands <-chan string) {
+	t.Helper()
+	select {
+	case command := <-commands:
+		t.Errorf("replacement engine got %q; want nothing", command)
+	default:
+	}
+}
+
+func TestBreakpointClearAllSessionReplaced(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	s.pending = []bp{
+		{file: "/d/a.php", line: 1, id: "3", qid: "q1"},
+		{file: "/d/b.php", line: 2, id: "9", qid: "q2"},
+	}
+
+	s.seqMu.Lock() // park the clear between its snapshot and its first removal
+	result := make(chan string, 1)
+	go func() {
+		out, err := s.BreakpointClearAll()
+		result <- fmt.Sprint(out, err)
+	}()
+	waitBlockedOnSeq(t, "BreakpointClearAll")
+	s.mu.Lock()
+	s.pending = append(s.pending, bp{file: "/d/c.php", line: 3, qid: "q3"})
+	s.mu.Unlock()
+	commands := replaceSession(t, s)
+	s.seqMu.Unlock()
+
+	want := "cleared 2 breakpoint(s)\nnote: the session was replaced during the clear; breakpoints of the new session were not removed (see breakpoint_list)<nil>"
+	if got := <-result; got != want {
+		t.Errorf("BreakpointClearAll() = %q, want %q", got, want)
+	}
+	assertNoCommands(t, commands)
+	if want := []bp{{file: "/d/c.php", line: 3, qid: "q3", id: "77"}}; !slices.Equal(s.pending, want) {
+		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	}
+}
+
+func TestBreakpointRemoveSessionReplaced(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 1, id: "3", qid: "q1"}}
+
+	s.seqMu.Lock() // park the removal between its snapshot and its command
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.BreakpointRemove("q1")
+		result <- err
+	}()
+	waitBlockedOnSeq(t, "BreakpointRemove")
+	commands := replaceSession(t, s)
+	s.seqMu.Unlock()
+
+	if err := <-result; err == nil || err.Error() != "no active session" {
+		t.Errorf("BreakpointRemove() error = %v, want no active session", err)
+	}
+	assertNoCommands(t, commands)
+	if want := []bp{{file: "/d/a.php", line: 1, qid: "q1", id: "77"}}; !slices.Equal(s.pending, want) {
+		t.Errorf("pending = %+v, want %+v", s.pending, want)
+	}
+}
+
+func TestRunToLineSessionReplacedDuringRun(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	// The replacement needs a breakpoint, else adopt runs the script to the end.
+	s.pending = []bp{{file: "/d/a.php", line: 1, qid: "q1"}}
+	running := make(chan struct{})
+	go func() {
+		_, tx := eng.readCmd()
+		eng.send(xmlProlog + withTx(`<response command="breakpoint_set" id="5"/>`, tx))
+		eng.readCmd() // run: no reply
+		close(running)
+	}()
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.RunToLine("a.php", 9)
+		result <- err
+	}()
+	<-running
+	commands := replaceSession(t, s)
+
+	if err := <-result; err == nil {
+		t.Error("RunToLine() = nil error, want the lost connection")
+	}
+	assertNoCommands(t, commands)
 }
