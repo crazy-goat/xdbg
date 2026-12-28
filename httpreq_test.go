@@ -354,7 +354,7 @@ func TestDoRequest_HostHeader(t *testing.T) {
 						t.Errorf("received %s = %q, want %q", name, got, want)
 					}
 				}
-				addr := listenerAddr(s) // open until the engine connects
+				addr := listenerAddr(s) // listener is open before the request is sent
 				go func() { engineErr <- serveRequestTestEngine(addr) }()
 				w.WriteHeader(http.StatusOK)
 			}))

@@ -1557,8 +1557,8 @@ func TestListenWaitFailedHandshake(t *testing.T) {
 	_, err := s.ListenWait(10 * time.Second)
 	requireConnected()
 
-	if err == nil || !strings.Contains(err.Error(), "handshake failed") {
-		t.Fatalf("ListenWait error = %v, want a handshake error", err)
+	if err == nil || !strings.Contains(err.Error(), "handshake failed") || !strings.Contains(err.Error(), "parse init") {
+		t.Fatalf("ListenWait error = %v, want a handshake error from the XML parser", err)
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("ListenWait took %s, it must not wait for the timeout", time.Since(start))

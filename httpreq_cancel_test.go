@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,6 +121,7 @@ func TestDoRequestPausedRequestSurvivesAndFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
 	engineErr := make(chan error, 1)
 	connReady := make(chan net.Conn, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +136,9 @@ func TestDoRequestPausedRequestSurvivesAndFinishes(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	// Runs before server.Close, which waits for the handler: a failed test
+	// must not hang there.
+	defer release()
 
 	read := make(chan string, 1)
 	// This test replaces the global client, so it must not run in parallel.
@@ -157,10 +162,15 @@ func TestDoRequestPausedRequestSurvivesAndFinishes(t *testing.T) {
 	if _, err := s.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-engineErr; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-engineErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake DBGp engine did not finish")
 	}
-	close(finish)
+	release()
 	select {
 	case body := <-read:
 		if body != "done" {

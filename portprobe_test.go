@@ -75,9 +75,14 @@ func TestAcquireListenerAfterTimeWaitSkipsLsof(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
+			// The dial can reach another process that listens on 127.0.0.1 with
+			// the same port, so old may never get a connection.
+			if err := old.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			server, err := old.Accept()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("no connection on %s; did the dial reach another listener on this port? %v", old.Addr(), err)
 			}
 			server.Close() // closing first leaves TIME_WAIT on the listening port
 			if _, err := client.Read(make([]byte, 1)); err == nil {
