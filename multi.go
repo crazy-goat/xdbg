@@ -940,7 +940,7 @@ func (s *session) pausedNoteLocked(c *engineConn) string {
 	c.mu.Lock()
 	note := fmt.Sprintf("session %d paused at %s", c.id, c.location())
 	if exception := c.exceptionLocked(200); exception != "" {
-		note += "\n" + strings.ReplaceAll(exception, "\n", " ")
+		note += "\n" + cleanClientText(strings.ReplaceAll(exception, "\n", " "), 300)
 	}
 	c.mu.Unlock()
 	if c == s.cur {
