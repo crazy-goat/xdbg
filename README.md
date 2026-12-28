@@ -726,6 +726,8 @@ It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
+xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give full paths.
+Keep these files in a private directory below your home directory (mode 700, files 600), and delete them after the call.
 
 ### `xdbg_listen(int? timeoutMs)`
 `timeoutMs` defaults to 30000. Arms the DBGp listener and blocks until the

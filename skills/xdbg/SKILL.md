@@ -118,20 +118,35 @@ stop, `location` is the caller line while stack frame 0 is the function.
 
 ### Handling secrets (JWT, cookies, API keys)
 
-Never paste tokens into tool arguments. Use `request_from_files`:
+Never paste tokens into tool arguments. Use `request_from_files`.
 
-1. Save headers to `/tmp/headers.txt`:
+The files can hold tokens. Keep them in a private directory below your home
+directory, not in a shared temporary directory.
+
+1. Make the directory (mode 700) and the empty files (mode 600):
+   ```bash
+   (umask 077 && mkdir -p "$HOME/tmp" && dir=$(mktemp -d "$HOME/tmp/xdbg.XXXXXX") &&
+     touch "$dir/headers.txt" "$dir/body.json" && echo "$dir")
+   ```
+   The command prints the directory, for example `/home/me/tmp/xdbg.a1B2c3`.
+2. Put the headers in `headers.txt`. If the file needs a token that is not in a
+   file or a variable, ask the user to add it:
    ```
    Content-Type: application/json
-   Authorization: Bearer eyJhbG...
+   Authorization: Bearer <token>
    ```
-2. Save body to `/tmp/body.json`:
+3. Put the body in `body.json`:
    ```json
    {"product_id": 123}
    ```
-3. `request_from_files`:
+4. Call `request_from_files` with the full paths. xdbg does not expand `~` or
+   `$HOME` in these arguments.
    ```json
-   {"url": "http://127.0.0.1:8090/api/orders", "method": "POST", "headers_file": "/tmp/headers.txt", "body_file": "/tmp/body.json"}
+   {"url": "http://127.0.0.1:8090/api/orders", "method": "POST", "headers_file": "/home/me/tmp/xdbg.a1B2c3/headers.txt", "body_file": "/home/me/tmp/xdbg.a1B2c3/body.json"}
+   ```
+5. When the call returns, delete the directory. xdbg reads the files only once.
+   ```bash
+   rm -r /home/me/tmp/xdbg.a1B2c3
    ```
 
 ---
@@ -397,7 +412,7 @@ apart). Only expressions are allowed.
 | `context` fails after a `Fatal error` break | The script is in shutdown; Xdebug crashes on `context_get` here, so xdbg guards it and returns an error | Use `eval` instead; stack and context are not available in shutdown. |
 | Error `the script is running; wait for the pending call, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
 | Error `state=unknown, the script may be running or paused` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Check `status`. If the damaged packet was the reply, the state stays `unknown` while the engine is connected, even if the script is paused. Then only `stop` or `detach` end it. |
-| Port 9003 busy | Another debugger (PhpStorm, xdbg instance) holds it | `lsof -i :9003` to find the process. Kill it, or use `--dbg-port` on a different port. |
+| Error `xdebug port … is busy` | Another debugger (IDE, other xdbg instance) holds the port | Do not kill the process. It can be the IDE debugger of the user. The error can show the holder after `held by:`. Ask the user to stop that debugger, or wait for it to finish. As an alternative, set another `--dbg-port` in the MCP config, set the same `xdebug.client_port` in the container, and restart both. |
 | `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. More connections than `--max-sessions` (default 3) arrived. Stop finished sessions, raise the flag, or run fewer requests. |
 | Path translation wrong | `--local-root` or `--docker-root` mismatch | Verify paths: host root should map to container root. Breakpoint file paths must be under `local-root`. |
 
@@ -426,7 +441,7 @@ apart). Only expressions are allowed.
 | *"Debug the endpoint that this request calls"* | `set_breakpoint` → `request` → `run` → `sessions_list` → `session_select` → `stack` → `run` → `stop` |
 | *"I'm done debugging"* | `detach` or `stop` (each session, see `sessions_list`) → `container_disable` (optional) |
 | *"Why didn't it break?"* | Check `container_status`, `breakpoint_list`, verify file path and line number. Try `listen` + manual launch to test connectivity. |
-| *"The port is busy"* | Ask user to close PhpStorm/browser debugger, or run `lsof -i :9003` and kill the process. |
+| *"The port is busy"* | Ask the user to stop the other debugger, or use another `--dbg-port` with the same `xdebug.client_port` in the container. Do not kill the process. |
 
 ---
 
