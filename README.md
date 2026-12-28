@@ -61,8 +61,8 @@ accepted, logged and closed, and their script runs on without a debugger;
 port is closed are refused by the OS: xdbg cannot see or count them.
 
 DBGp packets have a maximum payload length of 64 MiB and must end with NUL.
-If a packet has an invalid length or terminator, xdbg closes the engine
-connection and returns an error.
+The length prefix is at most 20 bytes. If a packet has an invalid length or
+terminator, xdbg closes the engine connection and returns an error.
 
 DBGp `<error>` responses return MCP tool results with `isError: true` and text `<command> error <code>: <message>`.
 The engine connection stays open after an engine error.

@@ -28,6 +28,11 @@ import (
 
 const maxPacketLen = 64 << 20 // 64 MiB
 
+// maxLengthLine is the longest DBGp length prefix, in bytes, without the NUL.
+// A 64 MiB packet needs 8 digits; 20 leaves room for leading zeros and still
+// stops a client that never sends NUL.
+const maxLengthLine = 20
+
 // maxInitLen limits the <init> packet of a connection. One of Xdebug is a few
 // hundred bytes.
 const maxInitLen = 64 << 10

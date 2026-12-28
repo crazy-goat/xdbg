@@ -244,7 +244,7 @@ func (c *engineConn) readInit() error {
 func (c *engineConn) setup(pending []bp) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	log.Printf("session started: %s", c.s.toHost(c.fileuri))
+	log.Printf("session started: %s", cleanClientText(c.s.toHost(c.fileuri), 256))
 
 	c.rawLocked("feature_set", "-n max_depth -v "+strconv.Itoa(defaultMaxDepth)) //nolint:errcheck // best-effort feature negotiation
 	c.rawLocked("feature_set", "-n max_children -v 100")                         //nolint:errcheck // best-effort feature negotiation
@@ -435,7 +435,7 @@ func readPacketFrom(r *bufio.Reader) (string, error) { return readPacketMax(r, m
 
 // readPacketMax reads one DBGp packet with a payload of at most maxLen bytes.
 func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
-	lenStr, err := r.ReadString(0)
+	lenStr, err := readLengthLine(r)
 	if err != nil {
 		return "", err
 	}
@@ -458,6 +458,26 @@ func readPacketMax(r *bufio.Reader, maxLen int) (string, error) {
 		return "", fmt.Errorf("expected NUL after packet, got %q", b)
 	}
 	return string(buf), nil
+}
+
+// readLengthLine reads the DBGp length prefix up to its NUL. It fails after
+// maxLengthLine bytes without a NUL, so a client cannot grow the buffer
+// without bound.
+func readLengthLine(r *bufio.Reader) (string, error) {
+	buf := make([]byte, 0, maxLengthLine+1)
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		buf = append(buf, b)
+		if b == 0 {
+			return string(buf), nil
+		}
+		if len(buf) > maxLengthLine {
+			return "", fmt.Errorf("bad length: length line longer than %d bytes", maxLengthLine)
+		}
+	}
 }
 
 // rawLocked sends one command and reads its reply synchronously. It is used by
