@@ -151,15 +151,16 @@ func applyHeaders(req *http.Request, h map[string]string) error {
 	// Sorted, so that the error is the same on every run.
 	seen := make(map[string]string, len(h))
 	for _, k := range slices.Sorted(maps.Keys(h)) {
-		key := http.CanonicalHeaderKey(k)
+		// Not CanonicalHeaderKey: it leaves invalid names such as "x a" unchanged.
+		key := strings.ToLower(k)
 		if strings.EqualFold(k, "Host") {
-			key = "Host"
+			key = "host"
 		}
 		if other, ok := seen[key]; ok {
 			return fmt.Errorf("duplicate header names %q and %q differ only in case", other, k)
 		}
 		seen[key] = k
-		if key == "Host" {
+		if key == "host" {
 			req.Host = h[k]
 		} else {
 			req.Header.Set(k, h[k])
@@ -221,6 +222,7 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 
 // parseHeadersFile parses a JSON object with string values or HTTP-style
 // "Name: Value" lines. The line format ignores blank lines and lines that start with #.
+// Its errors give the line number only: the text can hold a secret.
 func parseHeadersFile(data []byte) (map[string]string, error) {
 	m := map[string]string{}
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
@@ -246,11 +248,11 @@ func parseHeadersFile(data []byte) (map[string]string, error) {
 		}
 		idx := strings.Index(line, ":")
 		if idx < 0 {
-			return nil, fmt.Errorf("invalid header line: %q", line)
+			return nil, fmt.Errorf("invalid header line %d: want \"Name: Value\"", i+1)
 		}
 		name := strings.TrimSpace(line[:idx])
 		if !validHeaderName(name) {
-			return nil, fmt.Errorf("invalid header name %q on line %d", name, i+1)
+			return nil, fmt.Errorf("invalid header name on line %d", i+1)
 		}
 		m[name] = strings.TrimSpace(line[idx+1:])
 	}

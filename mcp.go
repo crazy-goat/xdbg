@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -273,7 +275,11 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "watch_clear":
 		return s.WatchClear()
 	case "request":
-		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), getStrMap(a, "headers"), getStr(a, "body"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
+		headers, err := getStrMap(a, "headers")
+		if err != nil {
+			return "", fmt.Errorf("headers: %w", err)
+		}
+		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), headers, getStr(a, "body"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
 	case "request_from_files":
 		return s.DoRequestFromFiles(getStr(a, "url"), getStr(a, "method"), getStr(a, "headers_file"), getStr(a, "body_file"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
 	case "listen":
@@ -378,14 +384,17 @@ func getBool(m map[string]any, k string) bool {
 	return false
 }
 
-func getStrMap(m map[string]any, k string) map[string]string {
+func getStrMap(m map[string]any, k string) (map[string]string, error) {
 	out := map[string]string{}
 	if mm, ok := m[k].(map[string]any); ok {
-		for kk, vv := range mm {
-			if s, ok := vv.(string); ok {
-				out[kk] = s
+		// Sorted, so that the error names the same header on every run.
+		for _, kk := range slices.Sorted(maps.Keys(mm)) {
+			s, ok := mm[kk].(string)
+			if !ok {
+				return nil, fmt.Errorf("header %q must have a string value", kk)
 			}
+			out[kk] = s
 		}
 	}
-	return out
+	return out, nil
 }

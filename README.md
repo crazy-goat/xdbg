@@ -416,7 +416,7 @@ Removes all watch expressions and returns `cleared <N> watch(es)`.
 
 ### `xdbg_request(string url, string? method, map<string,string>? headers, string? body, int? timeoutMs)`
 `url` is required; `method` defaults to `GET`; `headers` is an object of
-string→string; `body` is a raw string; `timeoutMs` defaults to 15000. Fires
+string→string (a value that is not a string is an error); `body` is a raw string; `timeoutMs` defaults to 15000. Fires
 an HTTP request at the app with full control over method, headers, and body.
 Because the container has `xdebug.start_with_request=yes`, the request makes
 php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
@@ -439,7 +439,7 @@ A request with an established session is not cancelled.
 `url` is required. `headers_file` is a path to a JSON object with string values
 (one line or multiple lines), or a file with `Name: Value` lines.
 The line format ignores blank lines and lines that start with `#`.
-Header names in the line format must use RFC 7230 token characters; empty or invalid names return an error with the line number.
+Header names in the line format must use RFC 7230 token characters; empty or invalid names, and lines without a colon, return an error with the line number. The error does not show the text of the line.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
 `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.

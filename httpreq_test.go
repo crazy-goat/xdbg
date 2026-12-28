@@ -94,12 +94,12 @@ func TestParseHeadersFile_InvalidName(t *testing.T) {
 		name, data, wantErr string
 	}{
 		{"malformed JSON", `{bad": x`, ""},
-		{"empty", " : x", `invalid header name "" on line 1`},
-		{"space", "# comment\n\nBad Name: x", `invalid header name "Bad Name" on line 3`},
-		{"quote", `Bad"Name: x`, `invalid header name "Bad\"Name" on line 1`},
-		{"separator", "Bad(Name): x", `invalid header name "Bad(Name)" on line 1`},
-		{"control", "Bad\tName: x", `invalid header name "Bad\tName" on line 1`},
-		{"non-ASCII", "X-ä: x", `invalid header name "X-ä" on line 1`},
+		{"empty", " : x", "invalid header name on line 1"},
+		{"space", "# comment\n\nBad Name: x", "invalid header name on line 3"},
+		{"quote", `Bad"Name: x`, "invalid header name on line 1"},
+		{"separator", "Bad(Name): x", "invalid header name on line 1"},
+		{"control", "Bad\tName: x", "invalid header name on line 1"},
+		{"non-ASCII", "X-ä: x", "invalid header name on line 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := parseHeadersFile([]byte(tc.data))
@@ -844,9 +844,14 @@ func TestDoRequest_CaseVariantDuplicateHeaders(t *testing.T) {
 		{name: "JSON Host", fileData: `{"host":"secret1","HOST":"secret2"}`, first: "HOST", second: "host"},
 		{name: "lines", fileData: "x-a: secret1\nX-A: secret2\n", first: "X-A", second: "x-a"},
 		{name: "lines Host", fileData: "Host: secret1\nhOsT: secret2\n", first: "Host", second: "hOsT"},
+		// Invalid names must fail here too, not later in net/http.
+		{name: "inline invalid name", inline: map[string]string{"x a": "secret1", "X A": "secret2"}, first: "X A", second: "x a"},
+		{name: "JSON leading space", fileData: `{" x-a":"secret1"," X-A":"secret2"}`, first: " X-A", second: " x-a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newHTTPSession()
+			// An open listener would log this; openOnce is the only writer of s.ready.
+			ready := s.ready
 			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				t.Error("a request with duplicate headers must not be sent")
 			}))
@@ -869,6 +874,9 @@ func TestDoRequest_CaseVariantDuplicateHeaders(t *testing.T) {
 			if strings.Contains(err.Error(), "secret") {
 				t.Fatalf("the error must not contain header values: %v", err)
 			}
+			if listenerAddr(s) != "" || s.ready != ready {
+				t.Fatal("the DBGp listener must not be opened")
+			}
 		})
 	}
 }
@@ -881,6 +889,35 @@ func TestParseHeadersFile_ExactDuplicateLastWins(t *testing.T) {
 			got, err := parseHeadersFile([]byte(data))
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("parseHeadersFile = %v, %v; want %v without an error", got, err, want)
+			}
+		})
+	}
+}
+
+func TestApplyHeaders_SeveralConflictsSameError(t *testing.T) {
+	headers := map[string]string{"x-a": "1", "X-A": "2", "x-A": "3", "host": "4", "Host": "5", "HOST": "6"}
+	for range 50 {
+		req, err := http.NewRequest("GET", "http://127.0.0.1/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = applyHeaders(req, headers)
+		if want := `duplicate header names "HOST" and "Host" differ only in case`; err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	}
+}
+
+func TestParseHeadersFile_ErrorsHideLineText(t *testing.T) {
+	for name, tc := range map[string]struct{ data, want string }{
+		"no colon":            {"X-A: 1\nAuthorization Bearer s3cret\n", `invalid header line 2: want "Name: Value"`},
+		"colon inside token":  {"Authorization Bearer s3cret:more\n", "invalid header name on line 1"},
+		"wrapped token alone": {"s3cret\n", `invalid header line 1: want "Name: Value"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseHeadersFile([]byte(tc.data))
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
 	}
