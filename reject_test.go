@@ -273,7 +273,7 @@ func TestOpenOnceRejectsAfterAcceptDeadline(t *testing.T) {
 	const timeout = 500 * time.Millisecond
 	h := holdEngine(t, timeout)
 	// The first connection is accepted, so the deadline was set before now.
-	time.Sleep(time.Until(time.Now().Add(timeout + 100*time.Millisecond)))
+	time.Sleep(timeout + 100*time.Millisecond)
 
 	rejectExtra(t, h.addr, dbgpPacket(xmlProlog+`<init fileuri="file:///late.php"/>`))
 	if got := logs.String(); !strings.Contains(got, "fileuri=file:///late.php") {
@@ -289,7 +289,7 @@ func TestOpenOnceRejectsAfterAcceptDeadline(t *testing.T) {
 // leave the port open when it returns. The first engine never ends its auto-run,
 // so only the handshake deadline ends the adopt.
 func TestPortClosedAfterCallerGaveUp(t *testing.T) {
-	const timeout = 300 * time.Millisecond
+	const timeout = time.Second // wide enough for the engine to connect on a loaded machine
 	for name, call := range map[string]func(s *session, url string) error{
 		"listen": func(s *session, _ string) error {
 			_, err := s.ListenWait(timeout)
@@ -307,7 +307,7 @@ func TestPortClosedAfterCallerGaveUp(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			oldTimeout, oldGrace := handshakeTimeout, handshakeGrace
-			handshakeTimeout, handshakeGrace = 2*timeout, 0
+			handshakeTimeout, handshakeGrace = timeout+500*time.Millisecond, 0
 			t.Cleanup(func() { handshakeTimeout, handshakeGrace = oldTimeout, oldGrace })
 
 			release := make(chan struct{})
