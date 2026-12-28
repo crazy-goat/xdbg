@@ -196,6 +196,95 @@ func statements(re *regexp.Regexp, section string) map[string][]string {
 	return out
 }
 
+// failFunc records one problem of a tool.
+type failFunc func(format string, args ...any)
+
+// checkSignature compares the names, types and optional marks of a heading with
+// the input schema.
+func checkSignature(documented []docParam, schema, properties map[string]any, fail failFunc) {
+	required, ok := schema["required"].([]string)
+	if !ok && schema["required"] != nil {
+		fail("schema required is not a string list: %#v", schema["required"])
+	}
+	seen := make(map[string]bool, len(documented))
+	for _, p := range documented {
+		if seen[p.name] {
+			fail("README.md repeats parameter %q", p.name)
+		}
+		seen[p.name] = true
+		property, ok := properties[p.name].(map[string]any)
+		if !ok {
+			fail("README.md parameter %q is not in the input schema", p.name)
+			continue
+		}
+		if want := schemaType(property); p.typ != want {
+			fail("parameter %q: README type %q, schema type %q", p.name, p.typ, want)
+		}
+		if want := !slices.Contains(required, p.name); p.optional != want {
+			fail("parameter %q: README optional=%t, schema optional=%t", p.name, p.optional, want)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
+		if !seen[name] {
+			fail("schema parameter %q is not in the README.md heading", name)
+		}
+	}
+}
+
+// checkValues compares the enum values, defaults and minimums that a section
+// states with the input schema.
+func checkValues(section string, properties map[string]any, fail failFunc) {
+	enums := statements(docEnum, section)
+	defaults := statements(docDefault, section)
+	minimums := statements(docMinimum, section)
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
+		property, _ := properties[name].(map[string]any)
+		description, _ := property["description"].(string)
+		if strings.TrimSpace(description) == "" {
+			fail("parameter %q has no schema description", name)
+		}
+		checkEnum(name, property["enum"], enums[name], fail)
+		checkStated(name, "default", schemaDefault(description), defaults[name], fail)
+		minimum := ""
+		if v, ok := property["minimum"]; ok {
+			minimum = fmt.Sprint(v)
+		}
+		checkStated(name, "minimum", minimum, minimums[name], fail)
+	}
+}
+
+func checkEnum(name string, schema any, lists []string, fail failFunc) {
+	enum, ok := schema.([]string)
+	if !ok && schema != nil {
+		fail("parameter %q: schema enum is not a string list: %#v", name, schema)
+		return
+	}
+	if len(enum) > 0 && len(lists) == 0 {
+		fail("parameter %q: README has no enum values, schema enum %q", name, enum)
+	}
+	for _, list := range lists {
+		var values []string
+		for _, m := range docBackticks.FindAllStringSubmatch(list, -1) {
+			values = append(values, m[1])
+		}
+		if !slices.Equal(slices.Sorted(slices.Values(values)), slices.Sorted(slices.Values(enum))) {
+			fail("parameter %q: README enum %q, schema enum %q", name, values, enum)
+		}
+	}
+}
+
+// checkStated compares a default or a minimum; "" means that the schema has none.
+func checkStated(name, what, want string, stated []string, fail failFunc) {
+	if want != "" && len(stated) == 0 {
+		fail("parameter %q: README has no %s, schema %s %q", name, what, what, want)
+	}
+	for _, got := range stated {
+		if got != want {
+			fail("parameter %q: README %s %q, schema %s %q", name, what, got, what, want)
+		}
+	}
+}
+
 // checkToolDocs compares the README tool sections with the input schemas.
 func checkToolDocs(readme string, tools []mcpTool) []string {
 	docParams, docText, problems := readmeSections(readme)
@@ -213,75 +302,8 @@ func checkToolDocs(readme string, tools []mcpTool) []string {
 			fail("README.md has no tool heading")
 			continue
 		}
-		required, _ := tool.InputSchema["required"].([]string)
-		enums := statements(docEnum, docText[tool.Name])
-		defaults := statements(docDefault, docText[tool.Name])
-		minimums := statements(docMinimum, docText[tool.Name])
-		seen := make(map[string]bool, len(documented))
-		for _, p := range documented {
-			if seen[p.name] {
-				fail("README.md repeats parameter %q", p.name)
-			}
-			seen[p.name] = true
-			property, ok := properties[p.name].(map[string]any)
-			if !ok {
-				fail("README.md parameter %q is not in the input schema", p.name)
-				continue
-			}
-			if want := schemaType(property); p.typ != want {
-				fail("parameter %q: README type %q, schema type %q", p.name, p.typ, want)
-			}
-			if want := !slices.Contains(required, p.name); p.optional != want {
-				fail("parameter %q: README optional=%t, schema optional=%t", p.name, p.optional, want)
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(properties)) {
-			property, _ := properties[name].(map[string]any)
-			if !seen[name] {
-				fail("schema parameter %q is not in the README.md heading", name)
-			}
-			description, _ := property["description"].(string)
-			if strings.TrimSpace(description) == "" {
-				fail("parameter %q has no schema description", name)
-			}
-
-			enum, _ := property["enum"].([]string)
-			if len(enum) > 0 && len(enums[name]) == 0 {
-				fail("parameter %q: README has no enum values, schema enum %q", name, enum)
-			}
-			for _, list := range enums[name] {
-				var values []string
-				for _, m := range docBackticks.FindAllStringSubmatch(list, -1) {
-					values = append(values, m[1])
-				}
-				if !slices.Equal(slices.Sorted(slices.Values(values)), slices.Sorted(slices.Values(enum))) {
-					fail("parameter %q: README enum %q, schema enum %q", name, values, enum)
-				}
-			}
-
-			def := schemaDefault(description)
-			if def != "" && len(defaults[name]) == 0 {
-				fail("parameter %q: README has no default, schema default %q", name, def)
-			}
-			for _, got := range defaults[name] {
-				if got != def {
-					fail("parameter %q: README default %q, schema default %q", name, got, def)
-				}
-			}
-
-			minimum := ""
-			if v, ok := property["minimum"]; ok {
-				minimum = fmt.Sprint(v)
-			}
-			if minimum != "" && len(minimums[name]) == 0 {
-				fail("parameter %q: README has no minimum, schema minimum %q", name, minimum)
-			}
-			for _, got := range minimums[name] {
-				if got != minimum {
-					fail("parameter %q: README minimum %q, schema minimum %q", name, got, minimum)
-				}
-			}
-		}
+		checkSignature(documented, tool.InputSchema, properties, fail)
+		checkValues(docText[tool.Name], properties, fail)
 	}
 	return problems
 }
@@ -293,40 +315,53 @@ func TestREADMEToolParamsMatchSchema(t *testing.T) {
 }
 
 func TestCheckToolDocs(t *testing.T) {
-	tools := []mcpTool{{Name: "demo", InputSchema: obj(map[string]any{
-		"file":    prop("string", "path"),
-		"count":   map[string]any{"type": "integer", "minimum": 1, "description": "count (>= 1)"},
-		"mode":    map[string]any{"type": "string", "enum": []string{"a", "b"}, "description": "mode; default a"},
-		"headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "headers"},
-		"locals":  prop("boolean", "default false"),
-	}, "file")}}
+	newTools := func() []mcpTool {
+		return []mcpTool{{Name: "demo", InputSchema: obj(map[string]any{
+			"file":    prop("string", "path"),
+			"count":   map[string]any{"type": "integer", "minimum": 1, "description": "count (>= 1)"},
+			"mode":    map[string]any{"type": "string", "enum": []string{"a", "b"}, "description": "mode; default a"},
+			"headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "headers"},
+			"locals":  prop("boolean", "default false"),
+		}, "file")}}
+	}
 	const good = "### \x60xdbg_demo(string file, int? count, string? mode, map<string,string>? headers, bool? locals)\x60\n" +
 		"\x60count\x60 is a count (at least 1). \x60mode\x60 is \x60a\x60 or\n\x60b\x60. \x60mode\x60 defaults to \x60a\x60.\n" +
 		"\x60locals\x60 defaults to \x60false\x60.\n"
 
 	for _, tc := range []struct {
 		name, old, new, want string
+		schema               func(map[string]any) // changes the input schema
 	}{
 		{name: "good"},
-		{"type", "int? count", "string? count", `demo: parameter "count": README type "string", schema type "int"`},
-		{"map type", "map<string,string>?", "map<string,int>?", `README type "map<string,int>", schema type "map<string,string>"`},
-		{"required written as optional", "string file", "string? file", `parameter "file": README optional=true, schema optional=false`},
-		{"optional written as required", "bool? locals", "bool locals", `parameter "locals": README optional=false, schema optional=true`},
-		{"unknown parameter", "string file,", "string file, int other,", `parameter "other" is not in the input schema`},
-		{"missing parameter", ", bool? locals", "", `schema parameter "locals" is not in the README.md heading`},
-		{"no type", "string file", "file", `cannot parse README parameter "file"`},
-		{"enum value", "or\n\x60b\x60", "or\n\x60c\x60", `README enum ["a" "c"], schema enum ["a" "b"]`},
-		{"no enum", "\x60mode\x60 is", "mode is", `README has no enum values`},
-		{"default", "to \x60false\x60", "to \x60true\x60", `README default "true", schema default "false"`},
-		{"no default", "\x60locals\x60 defaults", "locals defaults", `README has no default, schema default "false"`},
-		{"minimum", "at least 1", "at least 0", `README minimum "0", schema minimum "1"`},
-		{"no minimum", "(at least 1)", "", `README has no minimum, schema minimum "1"`},
-		{"text of another section", "\x60locals\x60 defaults", "\n## Other\n\x60locals\x60 defaults", `README has no default`},
-		{"no heading", "xdbg_demo", "xdbg_other", "README.md has no tool heading"},
+		{"type", "int? count", "string? count", `demo: parameter "count": README type "string", schema type "int"`, nil},
+		{"map type", "map<string,string>?", "map<string,int>?", `README type "map<string,int>", schema type "map<string,string>"`, nil},
+		{"required written as optional", "string file", "string? file", `parameter "file": README optional=true, schema optional=false`, nil},
+		{"optional written as required", "bool? locals", "bool locals", `parameter "locals": README optional=false, schema optional=true`, nil},
+		{"unknown parameter", "string file,", "string file, int other,", `parameter "other" is not in the input schema`, nil},
+		{"missing parameter", ", bool? locals", "", `schema parameter "locals" is not in the README.md heading`, nil},
+		{"no type", "string file", "file", `cannot parse README parameter "file"`, nil},
+		{"enum value", "or\n\x60b\x60", "or\n\x60c\x60", `README enum ["a" "c"], schema enum ["a" "b"]`, nil},
+		{"no enum", "\x60mode\x60 is", "mode is", `README has no enum values`, nil},
+		{"default", "to \x60false\x60", "to \x60true\x60", `README default "true", schema default "false"`, nil},
+		{"no default", "\x60locals\x60 defaults", "locals defaults", `README has no default, schema default "false"`, nil},
+		{"minimum", "at least 1", "at least 0", `README minimum "0", schema minimum "1"`, nil},
+		{"no minimum", "(at least 1)", "", `README has no minimum, schema minimum "1"`, nil},
+		{"text of another section", "\x60locals\x60 defaults", "\n## Other\n\x60locals\x60 defaults", `README has no default`, nil},
+		{"no heading", "xdbg_demo", "xdbg_other", "README.md has no tool heading", nil},
+		{"enum of another type", "\x60mode\x60 is", "mode is", `parameter "mode": schema enum is not a string list`, func(schema map[string]any) {
+			schema["properties"].(map[string]any)["mode"].(map[string]any)["enum"] = []any{"a", "b"}
+		}},
+		{"required of another type", "", "", `schema required is not a string list`, func(schema map[string]any) {
+			schema["required"] = []any{"file"}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !strings.Contains(good, tc.old) {
 				t.Fatalf("the good README has no %q", tc.old)
+			}
+			tools := newTools()
+			if tc.schema != nil {
+				tc.schema(tools[0].InputSchema)
 			}
 			problems := checkToolDocs(strings.Replace(good, tc.old, tc.new, 1), tools)
 			if tc.want == "" {

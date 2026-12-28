@@ -555,7 +555,7 @@ Optional filters:
   undefined variables: an invalid condition is accepted and never stops. Test
   the expression with `xdbg_eval` during a break instead. xdbg adds a warning
   line to the reply when a condition is set.
-- `hit_value` is a hit count to compare with (at least 1). `hit_condition` is
+- `hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter. `hit_condition` is
   `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when `hit_value` is set.
   With a condition, only the hits where the condition is true count. A
   `hit_condition` without `hit_value` is rejected.
@@ -572,7 +572,7 @@ backslash, `*` for all exceptions and PHP errors, or a PHP error type such as
 example `RuntimeException` also stops on `MyEx extends RuntimeException`. Use
 `Fatal error` to stop only on uncaught exceptions. Caught and uncaught
 exceptions look the same and both stop at the throw point. There is no
-condition filter. `hit_value` is a hit count to compare with (at least 1).
+condition filter. `hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter.
 `hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
 `hit_value` is set. Both work like in `xdbg_set_breakpoint`.
 The tool works live and queued like `xdbg_set_breakpoint`. An empty
@@ -591,13 +591,12 @@ the function or method name from a stack trace or a log, but not the file and
 line. `function` is required. It is a function or method name, for example
 `f` or `bar`. When `class` is empty, `Foo::bar` is split at the last `::`
 into class `Foo` and method `bar`. Use `class` for an instance or static
-method. `on` is `call` or `return`. `on` defaults to `call`.
-A `call` stop is inside the
+method. `on` is `call` or `return`. `on` defaults to `call`. A `call` stop is inside the
 callee, so its arguments and `$this` are in the context. A `return` stop is
 at the end of the function; Xdebug shows the return value on a
 `return_value=(<type>) <value>` line only when the caller uses the result.
 When the caller discards the result, there is no `return_value=` line.
-`hit_value` is a hit count to compare with (at least 1).
+`hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter.
 `hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
 `hit_value` is set. Both work like in `xdbg_set_breakpoint`.
 There is no `condition` parameter: Xdebug ignores conditions on call and
@@ -727,8 +726,7 @@ The line format ignores blank lines and lines that start with `#`.
 Header names in the line format must use RFC 7230 token characters; empty or invalid names, and lines without a colon, return an error with the line number. The error does not show the text of the line.
 An error in a JSON file shows the byte offset or the header name, not the values.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
-`method` defaults to `GET`. `body_file` is a path to raw body bytes;
-`timeoutMs` defaults to 15000.
+`method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
