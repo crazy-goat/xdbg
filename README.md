@@ -423,7 +423,7 @@ Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
 `xdbg_stack`, `xdbg_context`, `xdbg_eval`. When you are done, call
 `xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
-HTTP client errors return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
+HTTP client errors, which include a response body that ends early, return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
 When the request finishes and Xdebug did not connect, the tool returns a
 `no Xdebug connection` error with the HTTP status. It does not wait for `timeoutMs`.
 When the tool fails because of the timeout or the DBGp handshake, it cancels the HTTP request.

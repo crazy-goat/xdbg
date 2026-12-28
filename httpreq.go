@@ -41,15 +41,24 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 	reqDone := make(chan requestResult, 1)
 	go func() {
 		defer cancel()
+		fail := func(err error) {
+			// A cancelled context means that we gave up: that is not news.
+			if ctx.Err() == nil {
+				log.Printf("request error: %v", err)
+			}
+			reqDone <- requestResult{err: err}
+		}
 		// No client timeout: the request legitimately blocks while paused at a breakpoint.
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			log.Printf("request error: %v", err)
-			reqDone <- requestResult{err: err}
+			fail(err)
 			return
 		}
 		defer resp.Body.Close()
-		io.Copy(io.Discard, resp.Body)
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			fail(fmt.Errorf("read response body: %w", err))
+			return
+		}
 		reqDone <- requestResult{status: resp.Status}
 		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
 	}()

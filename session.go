@@ -44,13 +44,14 @@ var handshakeTimeout = 10 * time.Second
 // failure instead of the caller racing it.
 var handshakeGrace = 2 * time.Second
 
-// commandExitGrace is how long RunCommand keeps watching for a DBGp connection
-// after the container command exits. It honours an engine that connects just
-// before the process exits without waiting for the full timeout.
+// commandExitGrace is how long RunCommand and DoRequest keep watching for a
+// DBGp connection after the container command or the HTTP request ends. It
+// honours an engine that connects just before that end without waiting for the
+// full timeout.
 const commandExitGrace = 500 * time.Millisecond
 
-// requestResult is how the triggering HTTP request ended: err is the client
-// error, or nil after a response with status was read.
+// requestResult is how the triggering HTTP request ended: err is the client or
+// body read error, or nil after the whole response with status was read.
 type requestResult struct {
 	status string
 	err    error
@@ -2084,7 +2085,8 @@ func (s *session) awaitHandshake(ready <-chan struct{}) error {
 // cannot leave a paused session the client does not know about. It keeps the
 // session when adopt finished in the meantime. The ready check runs under mu,
 // which adopt holds for the whole handshake, so adopt cannot finish between the
-// check and the drop.
+// check and the drop. It also cancels the attempt, so a connection that Accept
+// returned but acceptConnection has not published yet is not adopted later.
 func (s *session) dropOrphan(ready <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2092,6 +2094,9 @@ func (s *session) dropOrphan(ready <-chan struct{}) {
 	case <-ready:
 		return
 	default:
+	}
+	if s.acceptAttempt != nil {
+		s.acceptAttempt.cancelled = true
 	}
 	if s.acceptedConn != nil {
 		s.acceptedConn.Close()

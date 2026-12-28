@@ -134,6 +134,7 @@ func TestDoRequestPausedRequestSurvivesAndFinishes(t *testing.T) {
 	defer server.Close()
 
 	read := make(chan string, 1)
+	// This test replaces the global client, so it must not run in parallel.
 	oldClient := http.DefaultClient
 	http.DefaultClient = &http.Client{Transport: bodyTransport{read: read}}
 	defer func() { http.DefaultClient = oldClient }()
@@ -198,7 +199,8 @@ func TestDoRequestResponseBeforeAdoptFinishes(t *testing.T) {
 			engineErr <- err
 			return
 		}
-		// The handshake starts only after the response and the exit grace.
+		// The connection is accepted at once, but the handshake starts later
+		// than commandExitGrace after the response.
 		go func() {
 			defer conn.Close()
 			time.Sleep(commandExitGrace + 200*time.Millisecond)
@@ -213,5 +215,125 @@ func TestDoRequestResponseBeforeAdoptFinishes(t *testing.T) {
 	}
 	if err := <-engineErr; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// writeTruncatedBody promises more bytes than it sends, so the client fails in
+// the body read after the handler returns.
+func writeTruncatedBody(w http.ResponseWriter) {
+	w.Header().Set("Content-Length", "100")
+	_, _ = io.WriteString(w, "partial")
+}
+
+func TestDoRequestTruncatedBodyIsRequestError(t *testing.T) {
+	s := newHTTPSession()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTruncatedBody(w)
+	}))
+	defer server.Close()
+
+	_, err := s.DoRequest(server.URL, "GET", nil, "", 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "request failed: read response body") {
+		t.Fatalf("err = %v; want a body read error", err)
+	}
+	if listenerAddr(s) != "" {
+		t.Fatal("the listener must be closed")
+	}
+}
+
+func TestDoRequestTruncatedBodyKeepsAdoptedSession(t *testing.T) {
+	s := newHTTPSession()
+	engineErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		addr := listenerAddr(s)
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			engineErr <- err
+			return
+		}
+		// The port refuses connections once the first one is accepted and
+		// reported. listenerAddr cannot tell: adopt holds s.mu from here on.
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			extra, err := net.DialTimeout("tcp", addr, time.Second)
+			if err != nil {
+				break
+			}
+			extra.Close()
+			time.Sleep(10 * time.Millisecond)
+		}
+		go func() {
+			defer conn.Close()
+			time.Sleep(200 * time.Millisecond) // the body error arrives during adopt
+			engineErr <- serveStoppingEngine(conn)
+		}()
+		writeTruncatedBody(w)
+	}))
+	defer server.Close()
+
+	text, err := s.DoRequest(server.URL, "GET", nil, "", 5*time.Second)
+	if err != nil || text != "request fired; script ran to completion" {
+		t.Fatalf("DoRequest = %q, %v; a body error must not override the session", text, err)
+	}
+	if err := <-engineErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDoRequestEngineAfterGraceIsRefused(t *testing.T) {
+	s := newHTTPSession()
+	dbgAddr := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		dbgAddr <- listenerAddr(s)
+	}))
+	defer server.Close()
+
+	start := time.Now()
+	_, err := s.DoRequest(server.URL, "GET", nil, "", 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "the request finished (200 OK)") {
+		t.Fatalf("err = %v; want the no-connection error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("DoRequest took %s; want it to return after the grace", elapsed)
+	}
+	if listenerAddr(s) != "" {
+		t.Fatal("the listener must be closed")
+	}
+	if conn, err := net.DialTimeout("tcp", <-dbgAddr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("a late engine connected; want it refused")
+	}
+}
+
+// TestDropOrphanCancelsLateAccept covers a connection that Accept returned but
+// acceptConnection has not published yet when the caller gives up.
+func TestDropOrphanCancelsLateAccept(t *testing.T) {
+	s := newSession("/l", "/d")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	attempt := &acceptAttempt{}
+	s.acceptAttempt = attempt
+
+	s.dropOrphan(s.ready)
+
+	conn, engine := net.Pipe()
+	defer engine.Close()
+	_ = engine.SetDeadline(time.Now().Add(time.Second))
+	acceptResult := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.acceptConnection(attempt, conn, ln, acceptResult)
+	}()
+	// A dropped connection reads EOF at once; an adopted one waits for <init>.
+	if _, err := engine.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("engine read = %v; want the late connection closed", err)
+		engine.Close()
+	}
+	<-done
+	if len(acceptResult) != 0 || s.conn != nil {
+		t.Fatal("the late connection was adopted")
 	}
 }
