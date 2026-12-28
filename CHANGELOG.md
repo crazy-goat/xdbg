@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `run_command` output is now limited to its last 64 KiB, also when the command succeeds. Earlier output is dropped and the reply says so (#94)
 
 ### Fixed
+- The limit of 1000 non-matching DBGp packets now applies to each command separately. A reply to another command no longer resets the count, and only the command that reaches the limit fails. The session stays open. The result of a late reply to the failed command is dropped. The error names the command. When `run` or `step_*` (also inside `run_to_line`) fails this way, the script may still be running: `status` shows the new state `unknown` with no location until the late reply arrives and restores the state. Until then, `run`, `step_*` and `run_to_line` are refused, and `pause`, `stop` or `detach` are the way out (#111)
 - `run_command` now cancels the command when the Xdebug connection times out or the DBGp handshake fails, and returns the output so far with the error. It kills only the local process that it started; its child processes and the process inside the container can still be running, and the error says so. A command with an established session, such as one paused at a breakpoint, stays alive (#94)
 - A child that keeps the output pipe open no longer blocks the `run_command` reply: xdbg stops reading 1 s after the command exits or is killed (#94)
 - `run_command` now reports the exit status and output of a command that fails just before Xdebug connects, without an extra 5 s wait (#94)
