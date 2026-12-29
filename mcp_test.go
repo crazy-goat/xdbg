@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -91,8 +92,8 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 		if !ok {
 			t.Fatalf("hit_value schema = %T", props["hit_value"])
 		}
-		if hv["type"] != "integer" || hv["minimum"] != 1 {
-			t.Errorf("hit_value schema = %v; want type integer with minimum 1", hv)
+		if hv["type"] != "integer" || hv["minimum"] != 0 {
+			t.Errorf("hit_value schema = %v; want type integer with minimum 0", hv)
 		}
 		hc, ok := props["hit_condition"].(map[string]any)
 		if !ok {
@@ -107,7 +108,7 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 	t.Fatal("tools/list has no set_breakpoint tool")
 }
 
-func TestBreakpointSchemasRequirePositiveHitValue(t *testing.T) {
+func TestBreakpointSchemasAcceptZeroHitValue(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
 	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
@@ -122,12 +123,86 @@ func TestBreakpointSchemasRequirePositiveHitValue(t *testing.T) {
 		}
 		found++
 		hv, ok := tool.InputSchema["properties"].(map[string]any)["hit_value"].(map[string]any)
-		if !ok || hv["type"] != "integer" || hv["minimum"] != 1 {
-			t.Errorf("%s hit_value schema = %v; want type integer with minimum 1", tool.Name, hv)
+		if !ok || hv["type"] != "integer" || hv["minimum"] != 0 {
+			t.Errorf("%s hit_value schema = %v; want type integer with minimum 0", tool.Name, hv)
 		}
 	}
 	if found != 3 {
 		t.Fatalf("found %d breakpoint tools, want 3", found)
+	}
+}
+
+// The keys state what the code does with the argument; see the readers in
+// mcp.go, multi.go, httpreq.go and session.go.
+func TestSchemaDefaultsAndLimits(t *testing.T) {
+	want := map[string]string{
+		"request.method":                     "default=GET",
+		"request.timeoutMs":                  "default=15000",
+		"request_from_files.method":          "default=GET",
+		"request_from_files.timeoutMs":       "default=15000",
+		"listen.timeoutMs":                   "default=30000",
+		"run_command.timeoutMs":              "default=30000",
+		"run.locals":                         "default=false",
+		"step_into.locals":                   "default=false",
+		"step_over.locals":                   "default=false",
+		"step_out.locals":                    "default=false",
+		"set_breakpoint.line":                "minimum=1",
+		"set_breakpoint.hit_value":           "minimum=0",
+		"set_exception_breakpoint.hit_value": "minimum=0",
+		"set_function_breakpoint.on":         "default=call",
+		"set_function_breakpoint.hit_value":  "minimum=0",
+		"run_to_line.line":                   "minimum=1",
+		"context.stackDepth":                 "default=0",
+		"context.context":                    "default=0 minimum=0 maximum=2",
+		"property_get.stackDepth":            "default=0",
+		"property_get.page":                  "default=0 minimum=0",
+		"property_get.depth":                 "default=1 minimum=0 maximum=5",
+		"property_get.maxData":               "default=4096 minimum=0",
+		"property_get.context":               "default=0 minimum=0 maximum=2",
+		"session_select.session":             "minimum=1",
+	}
+	for name := range sessionTools {
+		want[name+".session"] = "default=0 minimum=0"
+	}
+	got := map[string]string{}
+	for _, tool := range allTools() {
+		for name, p := range tool.InputSchema["properties"].(map[string]any) {
+			var keys []string
+			for _, key := range []string{"default", "minimum", "maximum"} {
+				if v, ok := p.(map[string]any)[key]; ok {
+					keys = append(keys, fmt.Sprintf("%s=%v", key, v))
+				}
+			}
+			if keys != nil {
+				got[tool.Name+"."+name] = strings.Join(keys, " ")
+			}
+		}
+	}
+	all := maps.Clone(want)
+	maps.Copy(all, got)
+	for _, name := range slices.Sorted(maps.Keys(all)) {
+		if got[name] != want[name] {
+			t.Errorf("%s: keys %q, want %q", name, got[name], want[name])
+		}
+	}
+}
+
+func TestPathArgumentsSayThatTheyAreNotExpanded(t *testing.T) {
+	found := 0
+	for _, tool := range allTools() {
+		if tool.Name != "request_from_files" {
+			continue
+		}
+		for _, name := range []string{"headers_file", "body_file"} {
+			p, _ := tool.InputSchema["properties"].(map[string]any)[name].(map[string]any)
+			if d, _ := p["description"].(string); !strings.Contains(d, "~ and $HOME are not expanded") {
+				t.Errorf("%s description = %q", name, d)
+			}
+			found++
+		}
+	}
+	if found != 2 {
+		t.Fatalf("found %d path arguments, want 2", found)
 	}
 }
 
@@ -859,5 +934,55 @@ func TestSetFunctionBreakpointToolCall(t *testing.T) {
 	want := "function breakpoint queued return Foo::bar (applied on next session)"
 	if got := fmt.Sprint(res["content"]); !strings.Contains(got, want) {
 		t.Fatalf("set_function_breakpoint content = %q; want %q", got, want)
+	}
+}
+
+// A client can fill the schema defaults into the arguments. Such a call must do
+// the same as a call without them. No engine connects here, so this covers the
+// argument checks and the work that needs no engine.
+func TestSchemaDefaultsDoNotChangeACall(t *testing.T) {
+	required := map[string]any{
+		"file": "a.php", "line": 1.0, "exception": "*", "function": "f", "id": "q1",
+		"url": "http://127.0.0.1:1/", "command": "c", "expression": "1", "name": "$a", "value": "1",
+	}
+	call := func(name string, args map[string]any) string {
+		s := newSession("/l", "/d")
+		s.dbgAddr = "256.0.0.1:0" // the listener fails, so no call waits for an engine
+		s.containerExec = "true"
+		s.statusCmd, s.enableCmd, s.disableCmd = "status", "enable", "disable"
+		text, err := newMCP(s).call(name, args)
+		return fmt.Sprintf("text=%q err=%v", text, err)
+	}
+	for _, tool := range allTools() {
+		bare, filled := map[string]any{}, map[string]any{}
+		names, ok := tool.InputSchema["required"].([]string)
+		if !ok && tool.InputSchema["required"] != nil {
+			t.Fatalf("%s: required = %#v", tool.Name, tool.InputSchema["required"])
+		}
+		for _, name := range names {
+			if required[name] != nil {
+				bare[name], filled[name] = required[name], required[name]
+			}
+		}
+		defaults := map[string]any{}
+		for name, p := range tool.InputSchema["properties"].(map[string]any) {
+			if v, ok := p.(map[string]any)["default"]; ok {
+				defaults[name] = v
+			}
+		}
+		if len(defaults) == 0 {
+			continue
+		}
+		// Through JSON, so that the values have the types that a client sends.
+		raw, err := json.Marshal(defaults)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &filled); err != nil {
+			t.Fatal(err)
+		}
+		if want, got := call(tool.Name, bare), call(tool.Name, filled); got != want {
+			t.Errorf("%s with the defaults %s:\n got %s\nwant %s", tool.Name, raw, got, want)
+		}
 	}
 }

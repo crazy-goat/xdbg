@@ -3488,7 +3488,7 @@ func TestSetExceptionBreakpointValidation(t *testing.T) {
 	if out, err := s.SetExceptionBreakpoint("  ", 0, ""); err == nil || err.Error() != "exception required" || out != "" {
 		t.Fatalf("empty exception = %q, %v; want exception required", out, err)
 	}
-	if _, err := s.SetExceptionBreakpoint("MyEx", -1, ""); err == nil || err.Error() != "hit_value must be >= 1" {
+	if _, err := s.SetExceptionBreakpoint("MyEx", -1, ""); err == nil || err.Error() != "hit_value must be >= 0" {
 		t.Fatalf("negative hit_value error = %v", err)
 	}
 	if _, err := s.SetExceptionBreakpoint("MyEx", 0, "=="); err == nil || err.Error() != "hit_condition needs hit_value" {
@@ -3862,7 +3862,7 @@ func TestSetFunctionBreakpointValidation(t *testing.T) {
 	if _, err := s.SetFunctionBreakpoint("f", "", "exit", 0, ""); err == nil || err.Error() != "on must be call or return" {
 		t.Fatalf("bad on error = %v", err)
 	}
-	if _, err := s.SetFunctionBreakpoint("f", "", "call", -1, ""); err == nil || err.Error() != "hit_value must be >= 1" {
+	if _, err := s.SetFunctionBreakpoint("f", "", "call", -1, ""); err == nil || err.Error() != "hit_value must be >= 0" {
 		t.Fatalf("negative hit_value error = %v", err)
 	}
 	_ = eng.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))

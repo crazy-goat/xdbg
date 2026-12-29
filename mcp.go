@@ -62,7 +62,7 @@ func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, 
 
 // stepLocalsSchema is the optional locals argument shared by run and step_*.
 func stepLocalsSchema() map[string]any {
-	return map[string]any{"locals": prop("boolean", "also list top-level local variables (max 30 lines) after the step; default false")}
+	return map[string]any{"locals": map[string]any{"type": "boolean", "default": false, "description": "also list top-level local variables (max 30 lines) after the step; default false"}}
 }
 
 func newMCP(s *session) *mcpServer {
@@ -70,23 +70,26 @@ func newMCP(s *session) *mcpServer {
 	t := []mcpTool{
 		{"status", "Current debug session state and location.", obj(nil)},
 		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
-			"file":          prop("string", "host path, e.g. src/Foo/Bar.php"),
-			"line":          prop("integer", "1-based line"),
-			"condition":     prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
-			"hit_value":     map[string]any{"type": "integer", "minimum": 1, "description": "hit count to compare with (>= 1)"},
-			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
+			"file":      prop("string", "host path, e.g. src/Foo/Bar.php"),
+			"line":      map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
+			"condition": prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
+			"hit_value": map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
+			// No "default" key in the hit_condition schemas: >= applies only with
+			// hit_value. A client that fills schema defaults into a call would send
+			// hit_condition alone, and xdbg refuses that call.
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
 		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet.", obj(map[string]any{
 			"exception":     prop("string", "exception class name (subclasses match), * for all exceptions and PHP errors, or a PHP error type such as Warning, Notice, Deprecated or Fatal error"),
-			"hit_value":     map[string]any{"type": "integer", "minimum": 1, "description": "hit count to compare with (>= 1)"},
-			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
+			"hit_value":     map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value."},
 		}, "exception")},
 		{"set_function_breakpoint", "Set a breakpoint on a function or method call or return. Stops when the function is called (on: call, default) or returns (on: return). `function` is a function or method name, for example f or bar; Foo::bar is also accepted and is split into class Foo and method bar. Use `class` for an instance or static method. On a return stop, the return value is shown on a return_value= line only when the caller uses the result. Quirks: conditions are ignored on call and return breakpoints, so there is no condition parameter (use hit_value, or a conditional line breakpoint inside the function); function and method names are not validated, so a typo gives a breakpoint that never stops; at a return stop, location is the caller line while stack frame 0 is the function. Works live and queued like set_breakpoint. Reports DBGp errors.", obj(map[string]any{
 			"function":      prop("string", "function or method name, e.g. f or bar; Foo::bar is also accepted and is split into class Foo and method bar"),
 			"class":         prop("string", "class name for an instance or static method, e.g. Foo"),
-			"on":            map[string]any{"type": "string", "enum": []string{"call", "return"}, "description": "stop on call (default) or on return; on return the return value is shown when the caller uses it"},
-			"hit_value":     map[string]any{"type": "integer", "minimum": 1, "description": "hit count to compare with (>= 1)"},
-			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set."},
+			"on":            map[string]any{"type": "string", "enum": []string{"call", "return"}, "default": "call", "description": "stop on call (default) or on return; on return the return value is shown when the caller uses it"},
+			"hit_value":     map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value."},
 		}, "function")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},
@@ -97,27 +100,27 @@ func newMCP(s *session) *mcpServer {
 		{"watch_clear", "Remove all watch expressions.", obj(nil)},
 		{"request", "Fire an HTTP request at the app (any method, headers, body) and wait for the Xdebug connection. When no breakpoints are set, the script runs to completion; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses at script start with breakpoints applied — call run/step to drive, and stop/detach when done so the HTTP request can finish.", obj(map[string]any{
 			"url":       prop("string", "full URL, e.g. http://127.0.0.1:8090/api/foo"),
-			"method":    prop("string", "HTTP method (default GET)"),
+			"method":    map[string]any{"type": "string", "default": "GET", "description": "HTTP method (default GET)"},
 			"headers":   strMap,
 			"body":      prop("string", "raw request body (e.g. JSON)"),
-			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 15000)"),
+			"timeoutMs": map[string]any{"type": "integer", "default": 15000, "description": "max wait for the Xdebug connection (default 15000)"},
 		}, "url")},
 		{"request_from_files", "Like request but reads headers and body from files on disk. Use files to keep sensitive header values (JWT tokens, cookies) out of tool arguments. headers_file: a JSON object with string values (one line or multiple lines), or \"Name: Value\" lines. The line format ignores blank lines and lines that start with #. Header names in the line format must use RFC 7230 token characters. Host sets the request Host, regardless of case. Names that differ only in case are an error; for a repeat of the same spelling, the last value wins. body_file: raw request body bytes.", obj(map[string]any{
 			"url":          prop("string", "full URL, e.g. http://127.0.0.1:8090/api/foo"),
-			"method":       prop("string", "HTTP method (default GET)"),
-			"headers_file": prop("string", "path to a JSON object with string values (one line or multiple lines), or Name: Value lines; the line format ignores blank lines and lines that start with #, and requires RFC 7230 token names; Host sets the request Host, regardless of case; names that differ only in case are an error"),
-			"body_file":    prop("string", "path to body file (raw bytes)"),
-			"timeoutMs":    prop("integer", "max wait for the Xdebug connection (default 15000)"),
+			"method":       map[string]any{"type": "string", "default": "GET", "description": "HTTP method (default GET)"},
+			"headers_file": prop("string", "path to a JSON object with string values (one line or multiple lines), or Name: Value lines; the line format ignores blank lines and lines that start with #, and requires RFC 7230 token names; Host sets the request Host, regardless of case; names that differ only in case are an error; ~ and $HOME are not expanded"),
+			"body_file":    prop("string", "path to body file (raw bytes); ~ and $HOME are not expanded"),
+			"timeoutMs":    map[string]any{"type": "integer", "default": 15000, "description": "max wait for the Xdebug connection (default 15000)"},
 		}, "url")},
-		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion, state=running if it still runs at timeoutMs, and adds a line if the connection is lost. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
+		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion, state=running if it still runs at timeoutMs, and adds a line if the connection is lost. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait (default 30000)"}})},
 		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake the local command process is killed and the error carries its output; its child processes and the process inside the container can still be running.", obj(map[string]any{
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
-			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
+			"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait for the Xdebug connection (default 30000)"},
 		}, "command")},
 		{"run", "Resume to the next breakpoint or end. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break. When the script calls another PHP process (sub-request) that stops at a breakpoint, run, step_* and run_to_line return early; the reply names the next call.", obj(stepLocalsSchema())},
 		{"run_to_line", "Continue a paused session (state started or break) until the given host file and line. Uses a temporary breakpoint and removes it afterwards, so no permanent breakpoint is left behind. Another breakpoint can stop execution first; the reply then shows that location and a note. Returns the state and location (file:line).", obj(map[string]any{
 			"file": prop("string", "host path, e.g. src/Foo/Bar.php"),
-			"line": prop("integer", "1-based line"),
+			"line": map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
 		}, "file", "line")},
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
@@ -125,23 +128,23 @@ func newMCP(s *session) *mcpServer {
 		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. If a run or step is pending, wait for it. Otherwise check status. Use stop or detach to end the session.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
-			"stackDepth": prop("integer", "stack frame, default 0"),
-			"context":    prop("integer", "0 = locals (default), 1 = superglobals ($_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_ENV, $_REQUEST, $argv, $argc), 2 = user-defined constants"),
+			"stackDepth": map[string]any{"type": "integer", "default": 0, "description": "stack frame, default 0"},
+			"context":    map[string]any{"type": "integer", "default": 0, "minimum": 0, "maximum": 2, "description": "0 = locals (default), 1 = superglobals ($_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_ENV, $_REQUEST, $argv, $argc), 2 = user-defined constants"},
 		})},
 		{"eval", "Evaluate a PHP expression in the current scope. Runs in the current frame only (frame 0); has side effects ($i++, method calls that change state).", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
 		{"property_get", "Get one variable/property by name. Children are listed with their full names: pass a full name back to drill in. Large arrays are paged (100 per page). Use context=1 for superglobals ($_SERVER[...]) and context=2 for constants.", obj(map[string]any{
 			"name":       prop("string", "variable name or fullname as xdbg prints it, e.g. $order->items[0][\"sku\"]. xdbg quotes it."),
-			"stackDepth": prop("integer", "stack frame, default 0 (0 = current function)"),
-			"page":       prop("integer", "page of children, default 0. Page size is 100."),
-			"depth":      prop("integer", "levels of children to show, default 1, max 5"),
-			"maxData":    prop("integer", "max bytes of a string value, default 4096, 0 = no limit"),
-			"context":    prop("integer", "0 = locals (default), 1 = superglobals, 2 = user-defined constants"),
+			"stackDepth": map[string]any{"type": "integer", "default": 0, "description": "stack frame, default 0 (0 = current function)"},
+			"page":       map[string]any{"type": "integer", "default": 0, "minimum": 0, "description": "page of children, default 0. Page size is 100."},
+			"depth":      map[string]any{"type": "integer", "default": 1, "minimum": 0, "maximum": 5, "description": "levels of children to show, default 1, max 5"},
+			"maxData":    map[string]any{"type": "integer", "default": 4096, "minimum": 0, "description": "max bytes of a string value, default 4096, 0 = no limit"},
+			"context":    map[string]any{"type": "integer", "default": 0, "minimum": 0, "maximum": 2, "description": "0 = locals (default), 1 = superglobals, 2 = user-defined constants"},
 		}, "name")},
 		{"property_set", "Set a variable to a PHP literal value.", obj(map[string]any{"name": prop("string", "variable name"), "value": prop("string", "PHP value")}, "name", "value")},
 		{"detach", "Detach: let the script finish, drop the session.", obj(nil)},
 		{"stop", "Stop: terminate the debugged script and end the session. A script that runs is not terminated at once: it ends at its next breakpoint, or runs to its end.", obj(nil)},
 		{"sessions_list", "List the live debug sessions, one line each: id, state, location, fileuri, appid. `*` marks the active session. Each PHP process (sub-request, worker, parallel request) is its own session.", obj(nil)},
-		{"session_select", "Make a session the active one, so that the tools without `session` act on it. Returns its status.", obj(map[string]any{"session": prop("integer", "session id from sessions_list")}, "session")},
+		{"session_select", "Make a session the active one, so that the tools without `session` act on it. Returns its status.", obj(map[string]any{"session": map[string]any{"type": "integer", "minimum": 1, "description": "session id from sessions_list"}}, "session")},
 	}
 	if s.statusCmd != "" {
 		t = append(t, mcpTool{"container_status", "Check whether Xdebug is enabled in the container.", obj(nil)})
@@ -158,7 +161,7 @@ func newMCP(s *session) *mcpServer {
 			if tool.Name == "breakpoint_remove" {
 				desc = "breakpoints are global: with several live sessions this is an error, so omit it"
 			}
-			tool.InputSchema["properties"].(map[string]any)["session"] = prop("integer", desc)
+			tool.InputSchema["properties"].(map[string]any)["session"] = map[string]any{"type": "integer", "default": 0, "minimum": 0, "description": desc}
 		}
 	}
 	return &mcpServer{sess: s, tools: t}

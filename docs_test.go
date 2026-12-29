@@ -91,17 +91,13 @@ var (
 	docHeading = regexp.MustCompile("\x60xdbg_([a-z_]+)\\(([^)]*)\\)\x60")
 	docParamRe = regexp.MustCompile(`^(map<[a-z]+, ?[a-z]+>|[a-z]+)(\?)? +([A-Za-z_]+)$`)
 	// The forms that the README must use in the text of a tool section:
-	// "`name` is `a`, `b`, or `c`", "`name` defaults to `x`", "`name` ... (at least 1)".
+	// "`name` is `a`, `b`, or `c`", "`name` defaults to `x`", "`name` ... (at least 1)",
+	// "`name` ... (at most 5)", "`name` ... (at least 0, at most 5)".
 	docEnum      = regexp.MustCompile("\x60([A-Za-z_]+)\x60 is (\x60[^\x60]+\x60(?:,? (?:or )?\x60[^\x60]+\x60)+)")
 	docDefault   = regexp.MustCompile("\x60([A-Za-z_]+)\x60 defaults to \x60?([^\\s\x60,;.)]+)")
-	docMinimum   = regexp.MustCompile("\x60([A-Za-z_]+)\x60[^\x60.]*\\(at least (\\d+)\\)")
+	docMinimum   = regexp.MustCompile("\x60([A-Za-z_]+)\x60[^\x60.]*\\(at least (\\d+)[,)]")
+	docMaximum   = regexp.MustCompile("\x60([A-Za-z_]+)\x60[^\x60.]*\\((?:at least \\d+, )?at most (\\d+)\\)")
 	docBackticks = regexp.MustCompile("\x60([^\x60]+)\x60")
-	// The schema has no "default" key: the descriptions state the defaults.
-	schemaDefaults = []*regexp.Regexp{
-		regexp.MustCompile(`(\d+) = [\w-]+ \(default\)`), // 0 = locals (default)
-		regexp.MustCompile(`on (\w+) \(default\)`),       // on call (default)
-		regexp.MustCompile(`default ([^\s,;.)]+)`),       // default GET
-	}
 )
 
 // splitParams splits a signature at the commas outside <>.
@@ -141,15 +137,6 @@ func schemaType(property map[string]any) string {
 		}
 	}
 	return typ
-}
-
-func schemaDefault(description string) string {
-	for _, re := range schemaDefaults {
-		if m := re.FindStringSubmatch(description); m != nil {
-			return m[1]
-		}
-	}
-	return ""
 }
 
 // readmeSections returns the signatures and the text (on one line) of each tool.
@@ -231,12 +218,13 @@ func checkSignature(documented []docParam, schema, properties map[string]any, fa
 	}
 }
 
-// checkValues compares the enum values, defaults and minimums that a section
-// states with the input schema.
+// checkValues compares the enum values, defaults, minimums and maximums that a
+// section states with the input schema.
 func checkValues(section string, properties map[string]any, fail failFunc) {
 	enums := statements(docEnum, section)
 	defaults := statements(docDefault, section)
 	minimums := statements(docMinimum, section)
+	maximums := statements(docMaximum, section)
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		property, _ := properties[name].(map[string]any)
 		description, _ := property["description"].(string)
@@ -244,13 +232,18 @@ func checkValues(section string, properties map[string]any, fail failFunc) {
 			fail("parameter %q has no schema description", name)
 		}
 		checkEnum(name, property["enum"], enums[name], fail)
-		checkStated(name, "default", schemaDefault(description), defaults[name], fail)
-		minimum := ""
-		if v, ok := property["minimum"]; ok {
-			minimum = fmt.Sprint(v)
-		}
-		checkStated(name, "minimum", minimum, minimums[name], fail)
+		checkStated(name, "default", schemaValue(property, "default"), defaults[name], fail)
+		checkStated(name, "minimum", schemaValue(property, "minimum"), minimums[name], fail)
+		checkStated(name, "maximum", schemaValue(property, "maximum"), maximums[name], fail)
 	}
+}
+
+// schemaValue writes the value of a schema key; "" means that the key is absent.
+func schemaValue(property map[string]any, key string) string {
+	if v, ok := property[key]; ok {
+		return fmt.Sprint(v)
+	}
+	return ""
 }
 
 func checkEnum(name string, schema any, lists []string, fail failFunc) {
@@ -273,7 +266,7 @@ func checkEnum(name string, schema any, lists []string, fail failFunc) {
 	}
 }
 
-// checkStated compares a default or a minimum; "" means that the schema has none.
+// checkStated compares a default or a limit; "" means that the schema has none.
 func checkStated(name, what, want string, stated []string, fail failFunc) {
 	if want != "" && len(stated) == 0 {
 		fail("parameter %q: README has no %s, schema %s %q", name, what, what, want)
@@ -283,6 +276,14 @@ func checkStated(name, what, want string, stated []string, fail failFunc) {
 			fail("parameter %q: README %s %q, schema %s %q", name, what, got, what, want)
 		}
 	}
+}
+
+// sharedSessionText returns the section that states, once for all session
+// tools, what the `session` argument is.
+func sharedSessionText(readme string) string {
+	_, section, _ := strings.Cut(readme, "\n## Multiple sessions\n")
+	section, _, _ = strings.Cut(section, "\n##")
+	return " " + strings.ReplaceAll(section, "\n", " ")
 }
 
 // checkToolDocs compares the README tool sections with the input schemas.
@@ -303,7 +304,11 @@ func checkToolDocs(readme string, tools []mcpTool) []string {
 			continue
 		}
 		checkSignature(documented, tool.InputSchema, properties, fail)
-		checkValues(docText[tool.Name], properties, fail)
+		section := docText[tool.Name]
+		if sessionTools[tool.Name] {
+			section += sharedSessionText(readme)
+		}
+		checkValues(section, properties, fail)
 	}
 	return problems
 }
@@ -318,14 +323,14 @@ func TestCheckToolDocs(t *testing.T) {
 	newTools := func() []mcpTool {
 		return []mcpTool{{Name: "demo", InputSchema: obj(map[string]any{
 			"file":    prop("string", "path"),
-			"count":   map[string]any{"type": "integer", "minimum": 1, "description": "count (>= 1)"},
-			"mode":    map[string]any{"type": "string", "enum": []string{"a", "b"}, "description": "mode; default a"},
+			"count":   map[string]any{"type": "integer", "minimum": 1, "maximum": 9, "description": "count"},
+			"mode":    map[string]any{"type": "string", "enum": []string{"a", "b"}, "default": "a", "description": "mode"},
 			"headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "headers"},
-			"locals":  prop("boolean", "default false"),
+			"locals":  map[string]any{"type": "boolean", "default": false, "description": "locals"},
 		}, "file")}}
 	}
 	const good = "### \x60xdbg_demo(string file, int? count, string? mode, map<string,string>? headers, bool? locals)\x60\n" +
-		"\x60count\x60 is a count (at least 1). \x60mode\x60 is \x60a\x60 or\n\x60b\x60. \x60mode\x60 defaults to \x60a\x60.\n" +
+		"\x60count\x60 is a count (at least 1, at most 9). \x60mode\x60 is \x60a\x60 or\n\x60b\x60. \x60mode\x60 defaults to \x60a\x60.\n" +
 		"\x60locals\x60 defaults to \x60false\x60.\n"
 
 	for _, tc := range []struct {
@@ -344,8 +349,10 @@ func TestCheckToolDocs(t *testing.T) {
 		{"no enum", "\x60mode\x60 is", "mode is", `README has no enum values`, nil},
 		{"default", "to \x60false\x60", "to \x60true\x60", `README default "true", schema default "false"`, nil},
 		{"no default", "\x60locals\x60 defaults", "locals defaults", `README has no default, schema default "false"`, nil},
+		{"maximum", "at most 9", "at most 8", `README maximum "8", schema maximum "9"`, nil},
+		{"no maximum", ", at most 9", "", `README has no maximum, schema maximum "9"`, nil},
 		{"minimum", "at least 1", "at least 0", `README minimum "0", schema minimum "1"`, nil},
-		{"no minimum", "(at least 1)", "", `README has no minimum, schema minimum "1"`, nil},
+		{"no minimum", "at least 1, ", "", `README has no minimum, schema minimum "1"`, nil},
 		{"text of another section", "\x60locals\x60 defaults", "\n## Other\n\x60locals\x60 defaults", `README has no default`, nil},
 		{"no heading", "xdbg_demo", "xdbg_other", "README.md has no tool heading", nil},
 		{"enum of another type", "\x60mode\x60 is", "mode is", `parameter "mode": schema enum is not a string list`, func(schema map[string]any) {
