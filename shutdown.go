@@ -104,14 +104,18 @@ func (s *session) shutdown(ctx context.Context) {
 	}
 }
 
-// killTree makes the end of ctx stop c and every process that c started: c gets
+// killTree makes the cancel of c stop every process that c started too: c gets
 // a process group of its own. A signal to the process group of xdbg, such as
 // Ctrl-C, does not reach that group, so xdbg forwards the signal that it got.
-func killTree(ctx context.Context, c *exec.Cmd) {
+//
+// server is the context of the session, not the one of c. The caller of c can
+// see the end of server and cancel the context of c before the cause arrives
+// there, and then the signal would be lost.
+func killTree(server context.Context, c *exec.Cmd) {
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error {
 		var cause signalCause
-		if errors.As(context.Cause(ctx), &cause) {
+		if errors.As(context.Cause(server), &cause) {
 			syscall.Kill(-c.Process.Pid, cause.sig) //nolint:errcheck // SIGKILL follows
 			time.Sleep(signalGrace)
 		}
