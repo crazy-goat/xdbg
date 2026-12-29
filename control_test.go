@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -175,5 +176,71 @@ func TestStopAndDetachReplyWithoutAnswer(t *testing.T) {
 				t.Errorf("stop = %q; want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// The lock arrives just before the deadline, and the engine does not take a
+// byte of the command in the rest of the time.
+func TestLateLockKeepsConnection(t *testing.T) {
+	s, eng, _ := blockWrite(t)
+	c := s.current()
+	const timeout = 400 * time.Millisecond
+	sent := callAsync(func() (string, error) {
+		_, _, err := c.send("break", "", timeout)
+		return "", err
+	})
+	time.Sleep(timeout - 10*time.Millisecond)
+	// Read the rest of the eval only.
+	for b := []byte{1}; b[0] != 0; {
+		if _, err := eng.conn.Read(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := within(t, sent), "error: break: not sent within 400ms"; !strings.HasPrefix(got, want) {
+		t.Errorf("pause = %q; want the prefix %q", got, want)
+	}
+	if !c.live() {
+		t.Error("the connection was dropped")
+	}
+}
+
+// A write that timed out without a byte leaves the stream intact.
+func TestUnreadCommandKeepsConnection(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.cur.state = "break"
+	c := s.current()
+	got := within(t, callAsync(func() (string, error) { return s.step("break", false) }))
+	if want := "error: break: not sent within 500ms: the engine did not read it"; got != want {
+		t.Errorf("pause = %q; want %q", got, want)
+	}
+	if !c.live() {
+		t.Fatal("the connection was dropped")
+	}
+	answered := eng.answer(`<response command="eval"><property type="int">1</property></response>`)
+	if _, err := s.Eval("1"); err != nil {
+		t.Errorf("eval after the pause: %v", err)
+	}
+	<-answered
+}
+
+func TestStopWithUnreadCommand(t *testing.T) {
+	s, _ := newActivePipe(t)
+	c := s.current()
+	if got, want := within(t, callAsync(s.Stop)), "stopped"+noAnswerNote; got != want {
+		t.Errorf("stop = %q; want %q", got, want)
+	}
+	if c.live() {
+		t.Error("the connection is still live")
+	}
+}
+
+func TestLockWithinNoTimeLeft(t *testing.T) {
+	l := make(writeLock, 1)
+	l.Lock()
+	for _, d := range []time.Duration{0, -time.Second} {
+		got := callAsync(func() (string, error) { return fmt.Sprint(l.LockWithin(d)), nil })
+		if v := await(t, got); v != "false" {
+			t.Errorf("LockWithin(%s) on a held lock = %s", d, v)
+		}
 	}
 }

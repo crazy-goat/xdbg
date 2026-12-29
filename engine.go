@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,12 +144,16 @@ func (l writeLock) Unlock() {
 	}
 }
 
-// LockWithin takes the lock and reports true, or reports false after d. A zero
-// d waits without a limit.
+// LockWithin takes the lock and reports true, or reports false after d. With a
+// zero or negative d it does not wait.
 func (l writeLock) LockWithin(d time.Duration) bool {
 	if d <= 0 {
-		l.Lock()
-		return true
+		select {
+		case l <- struct{}{}:
+			return true
+		default:
+			return false
+		}
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -593,8 +598,9 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 // without taking seqMu: the caller holds it, or sends a control command. The
 // check that the connection still reads is atomic with the waiter registration.
 // A non-zero timeout (a control command) is one limit for the wait for the write
-// lock, the write and the wait for the reply together. A failed write can
-// leave a part of the command in the stream, so it drops the connection.
+// lock, the write and the wait for the reply together. A write of such a command
+// that timed out without a byte leaves the stream intact. Any other failed write
+// can leave a part of the command in it, so it drops the connection.
 func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, string, error) {
 	if !c.live() {
 		return nil, "", fmt.Errorf("no active session")
@@ -602,7 +608,9 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 
 	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{}), continuation: isContinuation(name)}
 	deadline := time.Now().Add(timeout) // used only with a timeout
-	if !c.wmu.LockWithin(timeout) {
+	if timeout <= 0 {
+		c.wmu.Lock()
+	} else if !c.wmu.LockWithin(time.Until(deadline)) {
 		return nil, "", fmt.Errorf("%s: not sent within %s: the write of another command is blocked", name, timeout)
 	}
 	c.rmu.Lock()
@@ -630,7 +638,7 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 	if timeout > 0 {
 		_ = c.conn.SetWriteDeadline(deadline)
 	}
-	_, werr := c.conn.Write([]byte(line + "\x00"))
+	n, werr := c.conn.Write([]byte(line + "\x00"))
 	if timeout > 0 {
 		_ = c.conn.SetWriteDeadline(time.Time{})
 	}
@@ -641,6 +649,9 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 			c.endContinuation() // never sent
 		}
 		close(w.done)
+		if timeout > 0 && n == 0 && errors.Is(werr, os.ErrDeadlineExceeded) {
+			return nil, "", fmt.Errorf("%s: not sent within %s: the engine did not read it", name, timeout)
+		}
 		c.s.dropConn(c)
 		return nil, "", werr
 	}

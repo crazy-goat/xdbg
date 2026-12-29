@@ -451,8 +451,8 @@ the engine did not answer, so xdbg dropped the connection; the script may still 
 appear if the engine reported the end of the script before.
 
 The engine can also stop to read while xdbg writes another command to it.
-`xdbg_stop` and `xdbg_detach` wait 500 ms for that write and then close the
-connection. The reply has the same second line.
+`xdbg_stop` and `xdbg_detach` wait 500 ms in total for the write and the reply,
+and then close the connection. The reply has the same second line.
 
 These results are from Xdebug 3.3.2:
 
@@ -1101,10 +1101,12 @@ another command and the wait for the reply to `break`. Then it returns an error:
 
 - `break: not sent within 500ms: the write of another command is blocked`. xdbg
   sent nothing, and the connection stays.
+- `break: not sent within 500ms: the engine did not read it`. xdbg sent nothing,
+  and the connection stays.
 - `break: no response within 500ms`. The connection stays, and a pending `run`
   continues.
 
-If xdbg cannot write the complete `break` command, it drops the connection.
+If xdbg writes only a part of the `break` command, it drops the connection.
 
 MCP calls are handled
 concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
