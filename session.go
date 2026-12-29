@@ -634,6 +634,23 @@ func printableRune(r rune) rune {
 	return r
 }
 
+// busyReasonLocked says what blocks a new session and what to do. A script
+// that runs counts first. s.mu must be held.
+func (s *session) busyReasonLocked() string {
+	reason := "another call is waiting for an engine"
+	for _, c := range s.liveConnsLocked() {
+		switch c.currentState() {
+		case "running", "unknown":
+			return "the script may still run: check status, or call detach or stop first"
+		case "stopping":
+			reason = "the script has finished: call detach or stop first"
+		default: // started, break
+			reason = "the session is paused: call detach or stop first"
+		}
+	}
+	return reason
+}
+
 // acquireListener tries to open the DBGp port. With one session, when our own
 // listener is already open or the session is live, it tells the caller to
 // finish or stop the existing session. If another
@@ -642,8 +659,9 @@ func printableRune(r rune) rune {
 func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) {
 	s.mu.Lock()
 	if s.maxSessions <= 1 && (s.ln != nil || s.cur.live()) {
+		reason := s.busyReasonLocked()
 		s.mu.Unlock()
-		return nil, fmt.Errorf("debug session already active — the script may still run: check status, or call detach or stop first")
+		return nil, fmt.Errorf("debug session already active — %s", reason)
 	}
 	s.mu.Unlock()
 

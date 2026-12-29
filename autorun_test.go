@@ -153,6 +153,7 @@ func TestAutoRunLateHandshake(t *testing.T) {
 			e := playMulti(t, conn, "a.php")
 			run := e.next("run")
 			if tc.finish {
+				// The margin is the grace time minus this sleep.
 				time.Sleep(commandExitGrace / 5)
 				e.finishRun(run)
 				e.stopped()

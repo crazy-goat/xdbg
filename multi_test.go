@@ -783,7 +783,7 @@ func TestListenAtTheLimit(t *testing.T) {
 	s.maxSessions = 2
 	s.mu.Unlock()
 	_, err := s.ListenWait(time.Second)
-	if err == nil || err.Error() != "2 debug sessions already active (--max-sessions 2) — the script may still run: check status, or call detach or stop first" {
+	if err == nil || err.Error() != "2 debug sessions already active (--max-sessions 2) — the session is paused: call detach or stop first" {
 		t.Errorf("listen = %v", err)
 	}
 }

@@ -73,8 +73,18 @@ func TestAcquireListenerSessionActive(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
 	s.cur = newEngineConn(s, conn)
-	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active — the script may still run: check status") {
-		t.Fatalf("err = %v", err)
+	// The text must be true for the state of the session.
+	for state, advice := range map[string]string{
+		"running":  "the script may still run: check status, or call detach or stop first",
+		"started":  "the session is paused: call detach or stop first",
+		"break":    "the session is paused: call detach or stop first",
+		"stopping": "the script has finished: call detach or stop first",
+	} {
+		s.cur.state = state
+		_, err := s.acquireListener(0)
+		if want := "debug session already active — " + advice; err == nil || err.Error() != want {
+			t.Errorf("state %s: err = %v; want %q", state, err, want)
+		}
 	}
 }
 
@@ -87,7 +97,7 @@ func TestAcquireListenerListenerActive(t *testing.T) {
 	}
 	defer ln.Close()
 	s.ln = ln
-	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active — the script may still run: check status") {
+	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active — another call is waiting for an engine") {
 		t.Fatalf("err = %v", err)
 	}
 }
