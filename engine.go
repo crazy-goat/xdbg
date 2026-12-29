@@ -67,7 +67,7 @@ type engineConn struct {
 	mu       sync.Mutex
 	state    string // "no session" | "started" | "break" | "stopping"; read it with stateLocked
 	file     string // current location, host path
-	line     int
+	line     posInt
 	excClass string // exception class or PHP error from the last break, "" otherwise
 	excCode  string // DBGp error code of the exception or PHP error, if any
 	excMsg   string // exception or PHP error message
@@ -935,5 +935,5 @@ func (c *engineConn) location() string {
 	if c.file == "" || state == "running" || state == "unknown" {
 		return "-"
 	}
-	return fmt.Sprintf("%s:%d", escapeLine(c.file), c.line)
+	return fmt.Sprintf("%s:%s", escapeLine(c.file), c.line)
 }

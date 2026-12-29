@@ -1957,7 +1957,7 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 			s = e.Type + " " + e.Class + "::" + e.Function
 		}
 	default:
-		s = fmt.Sprintf("%s:%d", toHost(e.Filename), e.Lineno)
+		s = fmt.Sprintf("%s:%s", toHost(e.Filename), e.Lineno)
 		if e.Expression != "" {
 			expr := strings.TrimSpace(e.Expression)
 			if dec, err := base64.StdEncoding.DecodeString(expr); err == nil {
@@ -2113,7 +2113,7 @@ func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, 
 	if r.Status == "stopping" {
 		out += fmt.Sprintf("\nnote: the script finished before line %d", line)
 	}
-	if state == "break" && (curFile != s.toHost(b.file) || curLine != line) {
+	if state == "break" && (curFile != s.toHost(b.file) || curLine != unknownPos && curLine != posInt(line)) {
 		out += fmt.Sprintf("\nnote: stopped at another breakpoint before line %d; the temporary breakpoint was removed", line)
 	}
 	return out, nil
@@ -2206,7 +2206,7 @@ func (s *session) stackOf(id int) (string, error) {
 	}
 	header := b.Len()
 	for _, st := range r.Stacks {
-		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, escapeLine(st.Where), escapeLine(s.toHost(st.Filename)), st.Lineno)
+		fmt.Fprintf(&b, "#%s %s  %s:%s\n", st.Level, escapeLine(st.Where), escapeLine(s.toHost(st.Filename)), st.Lineno)
 	}
 	if b.Len() == header {
 		if c.shutdown {

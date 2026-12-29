@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
+- A line number, stack level, `hit_count` or `hit_value` from the engine that is not a valid number does not fail the response now. An unknown line or level shows as `?`, and an unknown `hit_count` or `hit_value` counts as 0 (#160)
 - `request` now returns an error when `headers` is not an object. Before, it sent the request without the headers (#175)
 - `request` and `request_from_files` now reject an invalid header name from `headers` or a JSON file before they open the DBGp port (#175)
 - `request` and `request_from_files` now reject a header value with a control character other than a tab before they open the DBGp port (#175)
