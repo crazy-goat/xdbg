@@ -537,6 +537,25 @@ set_breakpoint: unknown argument "conditon"; valid arguments: condition, file, h
 The names in the `headers` map are header names, not arguments. Fields of the MCP request
 `params`, such as `_meta`, are not arguments.
 
+### Argument types
+
+A tool returns an error when an argument value does not have the type of the
+tool schema. The tool then does nothing. The error names the argument and the
+type that xdbg received. It does not show the value:
+
+```
+set_breakpoint: argument "line" must be an integer, got a number with a fraction
+```
+
+| Schema type | Accepted values |
+|---|---|
+| string | a string |
+| integer | a number without a fraction (`3`, `3.0`), or an integer as text (`"5"`, `"-1"`) |
+| boolean | `true`, `false`, `"true"`, `"false"` |
+
+`null` is the same as a missing argument. `session` and `headers` have their own
+error texts.
+
 ### Script output
 
 With `--capture-stdout` (the default), xdbg asks Xdebug for a copy of what the
