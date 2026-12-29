@@ -446,6 +446,29 @@ results are from Xdebug 3.3.2:
 - After `stop`, the script reads the command at its next breakpoint and ends
   there. A script that reaches no breakpoint runs to its end.
 
+### End of the server
+
+xdbg ends after EOF on stdin, and after `SIGINT`, `SIGTERM` or `SIGHUP`. A
+signal that the parent process ignores stays ignored.
+
+1. After EOF, pending calls have 500 ms to finish. A call that finishes in this
+   time gets its response. A signal gives no such time.
+2. xdbg stops all waits and closes the DBGp port. A call that ends because of
+   this can get no response.
+3. xdbg kills the process groups of the `run_command` and `container_*`
+   commands. After a signal, xdbg first sends that signal to each group and
+   waits 200 ms. This also applies to the command of a paused script.
+4. xdbg detaches **every** live session, not only the active one. The script
+   then runs to its end. xdbg does not use `stop`, because `stop` can end a
+   script at its next breakpoint. See
+   [Stop and detach of a running script](#stop-and-detach-of-a-running-script).
+
+The HTTP connection of `request` closes when xdbg ends. PHP can then abort the
+script when it writes output, unless `ignore_user_abort` is on.
+
+Steps 2 to 4 have a limit of 2 s. `SIGKILL` of xdbg skips all these steps: the
+commands then stay alive.
+
 ## Tools (`xdbg_*`)
 
 The server registers short tool names (`status`, `set_breakpoint`, …). The MCP
@@ -842,13 +865,14 @@ looks like text from xdbg.
 
 If no engine connects within the timeout, or the DBGp handshake fails, the tool
 cancels the command and returns the error with the output so far. A command
-with an established session, such as one paused at a breakpoint, stays alive.
+with an established session, such as one paused at a breakpoint, stays alive
+until xdbg ends.
 
-**Limit of the cancel:** xdbg kills only its direct child process: `sh`, or the
-program that replaced `sh`. The child processes of that process can survive. The
-Docker client ends its compose plugin, but `docker exec` and `docker compose
-exec` do not stop the process inside the container. That process keeps running
-and can change data. Check it before you run the command again, for example with
+**Process group:** the command runs in its own process group. The cancel kills
+the whole group: `sh` and its child processes. A child that makes its own
+process group or session survives. `docker exec` and `docker compose exec` do
+not stop the process inside the container. That process keeps running and can
+change data. Check it before you run the command again, for example with
 `docker compose top php`.
 
 With breakpoints set, the output of the script shows in the results of `xdbg_run`
@@ -1240,10 +1264,10 @@ shell access. xdbg removes terminal control characters from the output, as for
 [`xdbg_run_command`](#xdbg_run_commandstring-command-int-timeoutms).
 
 Each of these commands has a limit of 30 seconds. You cannot change this limit.
-At the limit, xdbg kills the local command process and returns an error with the
-output so far. The child processes of the command and the process inside the
-container can still be running. Run `xdbg_container_status` to see the state before you try
-again. As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
+At the limit, xdbg kills the local command with its child processes and returns
+an error with the output so far. The process inside the container can still be
+running. Run `xdbg_container_status` to see the state before you try again.
+As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
 
 ## Typical flows
 

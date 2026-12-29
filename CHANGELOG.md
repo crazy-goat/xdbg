@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- After EOF on stdin, pending calls have 500 ms to finish. Then xdbg stops them, and a stopped call can get no response. Before, xdbg waited until each call ended (#173)
+- At the end, xdbg detaches every live session, so that its script runs to its end (#173)
+- `run_command` and `container_*` commands run in their own process group. A timeout or a cancel kills the whole group, so a compound command leaves no child process. After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg sends the signal to the group first (#173)
 - `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
 - **This can break a client that reads the `eval` result as the raw value.** (#165)
 - `return_value` shows the class name of an object, as `context` does, for example `return_value=(object Foo) object Foo {2 children}` (#165)
@@ -28,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
+- xdbg ends in a short time after EOF on stdin and after `SIGINT`, `SIGTERM` or `SIGHUP`, also with pending calls. It leaves no local command process (#173)
+- A command that exits by itself at the moment of its time limit is no longer reported as stopped by xdbg (#173)
 - `request` now returns an error when `headers` is not an object. Before, it sent the request without the headers (#175)
 - `request` and `request_from_files` now reject an invalid header name from `headers` or a JSON file before they open the DBGp port (#175)
 - `request` and `request_from_files` now reject a header value with a control character other than a tab before they open the DBGp port (#175)

@@ -178,37 +178,6 @@ func TestRunCommandKeepsPausedCommand(t *testing.T) {
 	}
 }
 
-// TestRunCommandStaysInProcessGroup checks that a signal to the process group
-// of xdbg, such as Ctrl-C, still reaches the command.
-func TestRunCommandStaysInProcessGroup(t *testing.T) {
-	pidFile := filepath.Join(t.TempDir(), "pid")
-	s := newSession("/l", "/d")
-	s.dbgAddr = "127.0.0.1:0"
-	s.containerExec = "echo $$ >'" + pidFile + ".new'; mv '" + pidFile + ".new' '" + pidFile + "'; exec sleep 20 #"
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = s.RunCommand("x", time.Second)
-	}()
-	defer func() { <-done }()
-
-	if !waitForFile(pidFile) {
-		t.Fatal("the command did not start")
-	}
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pgid, err := syscall.Getpgid(pid)
-	if err != nil || pgid != syscall.Getpgrp() {
-		t.Fatalf("command process group = %d, %v; want %d", pgid, err, syscall.Getpgrp())
-	}
-}
-
 // TestRunCommandReportsExitBeforeConnect checks that a command that fails before
 // the engine connects is reported with its status, without waiting for it again.
 func TestRunCommandReportsExitBeforeConnect(t *testing.T) {

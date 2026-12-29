@@ -222,6 +222,9 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) error {
 	deadline := time.Now().Add(portWait)
 	for {
+		if s.ctx.Err() != nil {
+			return errShutdown
+		}
 		if first {
 			s.openMu.Lock()
 		} else if !s.openMu.TryLock() {
