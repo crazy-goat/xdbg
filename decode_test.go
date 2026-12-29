@@ -118,3 +118,48 @@ func TestEngineStatusAndBreakpointTextStaysOnOneLine(t *testing.T) {
 		t.Fatalf("SetBreakpoint() = %q, %v", id, err)
 	}
 }
+
+// --- a break reply without a location (issue #218) --------------------------
+
+func TestBreakReplyWithoutLocationClearsPreviousLocation(t *testing.T) {
+	s, eng := newActiveSession(t, "started")
+	first := eng.answer(xmlProlog + `<response command="step_into" status="break" reason="ok">` +
+		`<message filename="file:///d/a.php" lineno="3"/></response>`)
+	out, err := s.step("step_into", false)
+	<-first
+	if err != nil || !strings.Contains(out, "location=/l/a.php:3") {
+		t.Fatalf("first step() = %q, %v; want the location /l/a.php:3", out, err)
+	}
+
+	second := eng.answer(xmlProlog + `<response command="step_over" status="break" reason="ok"/>`)
+	out, err = s.step("step_over", false)
+	<-second
+	if err != nil || !strings.Contains(out, "\nlocation=-") || strings.Contains(out, "a.php") {
+		t.Fatalf("step() without a message = %q, %v; want location=-", out, err)
+	}
+	if status := s.Status(); !strings.Contains(status, "\nlocation=-\n") {
+		t.Fatalf("Status() = %q; want location=-", status)
+	}
+}
+
+// A reply that does not continue the script keeps the location, also when the
+// engine puts status="break" on it.
+func TestOtherBreakRepliesKeepLocation(t *testing.T) {
+	for _, command := range []string{"eval", "breakpoint_set", "context_get"} {
+		s, eng := newActiveSession(t, "started")
+		done := eng.answer(xmlProlog + `<response command="step_into" status="break" reason="ok">` +
+			`<message filename="file:///d/a.php" lineno="3"/></response>`)
+		if _, err := s.step("step_into", false); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		done = eng.answer(xmlProlog + `<response command="` + command + `" status="break" reason="ok"/>`)
+		if _, _, err := s.cur.send(command, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if status := s.Status(); !strings.Contains(status, "\nlocation=/l/a.php:3") {
+			t.Errorf("Status() after %s = %q; want the location to stay", command, status)
+		}
+	}
+}
