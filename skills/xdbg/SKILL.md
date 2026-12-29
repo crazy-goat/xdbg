@@ -301,8 +301,8 @@ Rules:
 ## Script Output (stdout)
 
 The results of `run`, `step_*`, `run_to_line`, `eval`, `request`,
-`request_from_files`, `run_command` and `listen` can end with the text that the
-script printed since the last such result:
+`request_from_files`, `run_command`, `listen`, `stop` and `detach` can end with
+the text that the script printed since the last such result:
 
 ```
 --- stdout (20 bytes) ---
@@ -319,6 +319,8 @@ script printed since the last such result:
   Other secrets, and the command output of `run_command`, have no mask;
   do not repeat them.
 - `status` shows `stdout_buffered=N bytes` for unread output and keeps it.
+- `stop` and `detach` show the unread output of the session that they end. The
+  first line of the reply stays `stopped` or `detached`.
 - Only the first 64 KiB of unread output are kept. Binary output shows as its size.
 - **stderr is not captured** (`STDERR`, `error_log()`, PHP messages on stderr).
   `run_command` returns it when the script runs to the end; then the reply is the

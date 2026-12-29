@@ -488,8 +488,9 @@ script prints (DBGp `stdout -c 1`). The application keeps its output: the HTTP
 response body and the output of a CLI command do not change.
 
 `xdbg_run`, `xdbg_step_*`, `xdbg_run_to_line`, `xdbg_eval`, `xdbg_request`,
-`xdbg_request_from_files`, `xdbg_run_command` and `xdbg_listen` add the output
-that no earlier result showed, at the end of the reply:
+`xdbg_request_from_files`, `xdbg_run_command`, `xdbg_listen`, `xdbg_stop` and
+`xdbg_detach` add the output that no earlier result showed, at the end of the
+reply:
 
 ```
 state=break reason=ok
@@ -515,6 +516,11 @@ The size in the header counts the bytes that the script printed.
 - When a command fails, its error has the block.
 - `xdbg_status` shows `stdout_buffered=N bytes` for unread output and keeps it.
   `xdbg_pause` and the other tools keep it too. The next session drops it.
+- `xdbg_stop` and `xdbg_detach` show the unread output of the session that they
+  end. The block comes after the text lines, so the first line stays `stopped`
+  or `detached`. The block includes output that arrives while xdbg waits for the
+  answer of Xdebug. A pending `xdbg_run` of the same session can show the output
+  instead. Only one of the two results shows it.
 - `xdbg_run_command` adds no block when the script ran to the end: the command
   output that it returns has the same stdout text. stderr is only in the command
   output.
@@ -547,8 +553,8 @@ Limits:
 - With `ob_start()` or the `output_buffering` setting, Xdebug gets the output
   only when PHP flushes its buffer. So it can show in a later result. To send it
   at once, call `ob_flush()`; `flush()` alone does not empty the PHP buffer.
-- `xdbg_detach` and `xdbg_stop` add no block. Output that the script writes
-  after them is not captured.
+- Output that the script writes after `xdbg_detach` or `xdbg_stop` returns is
+  not captured.
 - If Xdebug refuses the `stdout` command, the session runs without capture and
   xdbg logs one line.
 

@@ -536,3 +536,128 @@ func TestStdoutInRunCommandOnlyOnce(t *testing.T) {
 		t.Fatalf("status = %q; want a cleared buffer", got)
 	}
 }
+
+// outputBlock is the block of the output "abc\n".
+const outputBlock = "\n--- stdout (4 bytes) ---\n| abc\n--- end of stdout ---"
+
+var endCommands = []struct {
+	name, done string
+	end        func(*session, int) (string, error)
+}{
+	{"stop", "stopped", (*session).stopOf},
+	{"detach", "detached", (*session).detachOf},
+}
+
+func TestStdoutInStopAndDetachResult(t *testing.T) {
+	for _, tc := range endCommands {
+		response := `<response command="` + tc.name + `" status="stopped"/>`
+		t.Run(tc.name+" unread", func(t *testing.T) {
+			s, eng := newCaptureSession(t)
+			s.cur.stdout.write([]byte("abc\n"))
+			done := play(eng, response)
+			got, err := tc.end(s, 0)
+			<-done
+			if want := tc.done + outputBlock; err != nil || got != want {
+				t.Fatalf("%s = %q, %v; want %q", tc.name, got, err, want)
+			}
+			// The connection is gone and the output was shown.
+			if got, err := tc.end(s, 0); err != nil || got != tc.done {
+				t.Fatalf("second %s = %q, %v; want no block", tc.name, got, err)
+			}
+		})
+		t.Run(tc.name+" during the wait", func(t *testing.T) {
+			s, eng := newCaptureSession(t)
+			done := play(eng, response, "abc\n")
+			got, err := tc.end(s, 0)
+			<-done
+			if want := tc.done + outputBlock; err != nil || got != want {
+				t.Fatalf("%s = %q, %v; want %q", tc.name, got, err, want)
+			}
+		})
+		t.Run(tc.name+" without output", func(t *testing.T) {
+			s, eng := newCaptureSession(t)
+			done := play(eng, response)
+			got, err := tc.end(s, 0)
+			<-done
+			if err != nil || got != tc.done {
+				t.Fatalf("%s = %q, %v; want %q", tc.name, got, err, tc.done)
+			}
+		})
+		t.Run(tc.name+" without an answer", func(t *testing.T) {
+			s, eng := newCaptureSession(t)
+			s.cur.stdout.write([]byte("abc\n"))
+			eng.drain()
+			got, err := tc.end(s, 0)
+			if want := tc.done + "\nthe engine did not answer, so xdbg dropped the connection; the script may still run" + outputBlock; err != nil || got != want {
+				t.Fatalf("%s = %q, %v; want %q", tc.name, got, err, want)
+			}
+		})
+		t.Run(tc.name+" after the engine closed", func(t *testing.T) {
+			s, eng := newCaptureSession(t)
+			s.cur.stdout.write([]byte("abc\n"))
+			_ = eng.conn.Close()
+			waitFor(t, "the drop", func() bool { return !s.cur.live() })
+			got, err := tc.end(s, 0)
+			if want := tc.done + outputBlock; err != nil || got != want {
+				t.Fatalf("%s = %q, %v; want %q", tc.name, got, err, want)
+			}
+		})
+	}
+}
+
+// The pending run and the call that ends the session both take the output:
+// one of the two results has it.
+func TestStdoutOfPendingRunShownOnce(t *testing.T) {
+	for _, tc := range endCommands {
+		for _, answered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s answered=%t", tc.name, answered), func(t *testing.T) {
+				s, eng := newCaptureSession(t)
+				run := callAsync(func() (string, error) { return s.step("run", false) })
+				_, runTx := eng.readCmd()
+				ended := callAsync(func() (string, error) { return tc.end(s, 0) })
+				_, tx := eng.readCmd()
+				eng.send(stdoutPacket("abc\n"))
+				if answered {
+					eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, runTx))
+					eng.send(xmlProlog + withTx(`<response command="`+tc.name+`" status="stopped"/>`, tx))
+				} else {
+					// The reader has handled the output when it takes this.
+					eng.send(stdoutPacket(""))
+				}
+				both := await(t, run) + "\n" + await(t, ended)
+				if n := strings.Count(both, "| abc\n"); n != 1 {
+					t.Fatalf("results = %q; want the output once, got %d", both, n)
+				}
+			})
+		}
+	}
+}
+
+// Session 1 returns early from run, so its output waits for its next result.
+func TestStdoutOfEarlyReturnInStopAndDetach(t *testing.T) {
+	for _, tc := range endCommands {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMultiSession(t, 3, true)
+			s.captureStdout = true
+			addr, result := listen(t, s)
+			a := dialMulti(t, addr, "a.php")
+			await(t, result)
+
+			run := callAsync(func() (string, error) { return s.step("run", false) })
+			a.next("run")
+			a.write(`<stream type="stdout" encoding="base64">YWJjCg==</stream>`) // "abc\n"
+			waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+			b := dialMulti(t, listenerAddr(s), "b.php")
+			b.breakAt(b.next("run"), "b.php", "4")
+			if got := await(t, run); !strings.HasPrefix(got, "session 1 still running") || strings.Contains(got, "stdout") {
+				t.Fatalf("run = %q; want an early return without output", got)
+			}
+
+			ended := callAsync(func() (string, error) { return tc.end(s, 1) })
+			a.reply(a.next(tc.name), `<response command="`+tc.name+`" status="stopped"/>`)
+			if got := await(t, ended); got != tc.done+outputBlock {
+				t.Fatalf("%s session 1 = %q; want %q", tc.name, got, tc.done+outputBlock)
+			}
+		})
+	}
+}

@@ -56,6 +56,8 @@ func playMulti(t *testing.T, conn net.Conn, script string) *multiEngine {
 				e.reply(line, featureAsyncResponse)
 			case "breakpoint_set":
 				e.reply(line, `<response command="breakpoint_set" id="70001"/>`)
+			case "stdout":
+				e.reply(line, `<response command="stdout" success="1"/>`)
 			default:
 				e.cmds <- line
 			}

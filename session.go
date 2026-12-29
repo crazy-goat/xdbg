@@ -1149,7 +1149,7 @@ func (s *session) statusOf(id int) (string, error) {
 	}
 	c.mu.Lock()
 	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", c.stateLocked(), c.location(), len(s.pending))
-	// No result shows the output of a session that stop or detach has ended.
+	// The reply of stop and detach shows the output of the session that it ends.
 	if n := c.stdout.size(); n > 0 && !c.ended {
 		out += fmt.Sprintf("\nstdout_buffered=%d bytes", n)
 	}
@@ -2428,6 +2428,7 @@ func (s *session) end(id int, name, done string) (string, error) {
 	// the connection is dropped in every case.
 	c.mu.Lock()
 	c.ended, c.lastRun = true, ""
+	output := c.stdout
 	c.mu.Unlock()
 	// It does not take seqMu: control commands must not wait behind a hung
 	// multi-command sequence or a pending run.
@@ -2460,7 +2461,9 @@ func (s *session) end(id int, name, done string) (string, error) {
 				"If it stays running, the script still runs or waits: stop or detach with session=%d ends the session", s.cur.id)
 		}
 	}
-	return done, nil
+	// Taken after the drop, so it has the output that came during the wait. A
+	// pending run takes from the same buffer, so only one result shows it.
+	return withStdout(done, nil, output.take())
 }
 
 // XdebugEnable/Disable/ContainerStatus run the user-supplied shell commands.
