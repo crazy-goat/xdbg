@@ -369,9 +369,10 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 	return resp
 }
 
-// checkArgs refuses the arguments that the schema of the tool does not list, so
-// that a typing error never makes a tool act on another target. A null session
-// is the same as no session. An unknown tool passes; call reports it.
+// checkArgs refuses the arguments that the schema of the tool does not list, and
+// the values that do not have the type of the schema, so that a typing error
+// never makes a tool act on another target. A null value is the same as a
+// missing argument. An unknown tool passes; call reports it.
 func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 	i := slices.IndexFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
 	if i < 0 {
@@ -385,6 +386,17 @@ func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 		}
 	}
 	if len(unknown) == 0 {
+		// Sorted, so that the error names the same argument on every run.
+		for _, k := range slices.Sorted(maps.Keys(a)) {
+			// sessionArg checks session and has its own text.
+			if k == "session" || a[k] == nil {
+				continue
+			}
+			p, _ := props[k].(map[string]any)
+			if err := checkType(p["type"], a[k]); err != nil {
+				return fmt.Errorf("%s: argument %q %w", name, k, err)
+			}
+		}
 		return nil
 	}
 	if len(unknown) == 1 && unknown[0] == "session" {
@@ -406,6 +418,63 @@ func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 		valid = "valid arguments: " + strings.Join(slices.Sorted(maps.Keys(props)), ", ")
 	}
 	return fmt.Errorf("%s: unknown %s %s; %s", name, word, quoteNames(unknown), valid)
+}
+
+// checkType reports whether v, a decoded JSON value that is not null, has the
+// schema type typ. Integers and booleans can also come as text, in the forms
+// that getInt and getBool read. getStrMap checks an object and has its own text.
+// The error never shows the value, which can be long or secret.
+func checkType(typ, v any) error {
+	got := ""
+	switch v.(type) {
+	case string:
+		got = "a string"
+	case float64, int:
+		got = "a number"
+	case bool:
+		got = "a boolean"
+	case []any:
+		got = "an array"
+	case map[string]any:
+		got = "an object"
+	}
+	want := ""
+	switch typ {
+	case "string":
+		if _, ok := v.(string); ok {
+			return nil
+		}
+		want = "a string"
+	case "integer":
+		switch n := v.(type) {
+		case int:
+			return nil
+		case float64:
+			switch {
+			case n != math.Trunc(n):
+				got = "a number with a fraction"
+			// float64(math.MaxInt) is MaxInt+1 on 64-bit, so it does not fit.
+			case n < math.MinInt || n >= math.MaxInt:
+				got = "a number that is out of range"
+			default:
+				return nil
+			}
+		case string:
+			if _, err := strconv.Atoi(n); err == nil {
+				return nil
+			}
+			got = "a string that is not an integer"
+		}
+		want = "an integer"
+	case "boolean":
+		if _, ok := v.(bool); ok || v == "true" || v == "false" {
+			return nil
+		}
+		want = "true or false"
+	default:
+		return nil
+	}
+	return fmt.Errorf("must be %s, got %s", want, got)
 }
 
 // quoteNames joins the names for an error text. The names come from the client:

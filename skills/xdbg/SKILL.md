@@ -18,6 +18,8 @@ with a prefix, for example `xdbg_status` (opencode) or `mcp__xdbg__status`
 
 Pass only the arguments that a tool lists. A tool returns an error for an
 unknown argument and does nothing. The error lists the valid arguments.
+A tool also returns an error for a value of a wrong type, for example
+`condition: 5` or `locals: "yes"`, and does nothing.
 
 ## Which flow to use? — Decision Tree
 
