@@ -1270,9 +1270,9 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		}
 		switch {
 		case c.noRestop && several:
-			note += fmt.Sprintf("\nnote: session %d does not get it: its script started without breakpoints and does not stop", c.id)
+			note += fmt.Sprintf("\nnote: session %d does not get it: its script started without breakpoints, so xdbg does not keep that session at a stop", c.id)
 		case c.noRestop:
-			note += "\nnote: the script started without breakpoints and does not stop; the breakpoint waits for the next session"
+			note += "\nnote: the script started without breakpoints, so xdbg does not keep its session at a stop; the breakpoint waits for the next session"
 		case several:
 			note += fmt.Sprintf("\nnote: session %d gets the breakpoint at its next stop, if its script stops again (state=%s)", c.id, state)
 		default:
@@ -1302,9 +1302,11 @@ func (s *session) applyQueued(c *engineConn) string {
 	removed := c.removeIDs
 	c.removeIDs = nil
 	c.mu.Unlock()
+	var kept strings.Builder
 	for _, id := range removed {
 		if _, _, err := c.send("breakpoint_remove", "-d "+id, 0); err != nil {
-			log.Printf("session %d: removed breakpoint %s is still set: %v", c.id, escapeLine(id), err)
+			fmt.Fprintf(&kept, "\nnote: removed breakpoint %s is still set in the engine: %s",
+				escapeLine(id), truncateBytes(escapeLine(err.Error()), 200))
 		}
 	}
 	s.mu.Lock()
@@ -1348,9 +1350,9 @@ func (s *session) applyQueued(c *engineConn) string {
 		}
 	}
 	if len(active) == 0 {
-		return rejected.String()
+		return kept.String() + rejected.String()
 	}
-	return "\nnote: queued breakpoints are active now: " + strings.Join(active, ", ") + rejected.String()
+	return kept.String() + "\nnote: queued breakpoints are active now: " + strings.Join(active, ", ") + rejected.String()
 }
 
 // whenApplied tells when a queued breakpoint takes effect. The note of a running

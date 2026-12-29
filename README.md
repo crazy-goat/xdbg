@@ -435,8 +435,9 @@ script is not available. The session stays live until then: with
 `xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
 an engine that stays silent and does not close the connection.
 
-A script without breakpoints does not stop. Thus a breakpoint that you set
-during this run waits for the next session.
+xdbg does not keep the session of a script that started without breakpoints at
+a stop, for example at `xdebug_break()`. Thus a breakpoint that you set during
+this run waits for the next session.
 
 ### Breakpoints set during a run
 
@@ -456,6 +457,8 @@ note: the engine rejected breakpoint q4 /home/me/app/src/a.php:9: breakpoint_set
 at its own next stop. A paused session gets it at once. When the script ends
 and does not stop again, xdbg sends nothing, and the breakpoint waits for the
 next session. This is always so for a script that started without breakpoints.
+If the engine refuses a removal at the next stop, the result has a
+`note: removed breakpoint <id> is still set in the engine: …` line.
 
 ### Stop and detach of a running script
 

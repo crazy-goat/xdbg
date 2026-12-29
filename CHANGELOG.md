@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
-- A line, exception or function breakpoint that you set while a script runs is now set in that session at its next stop, if the script stops again. A script that started without breakpoints does not stop again. Before, you had to remove it and set it again. The result of the run or step says so, or says that the engine rejected it. The `note:` text of the set reply changed (#178)
+- A line, exception or function breakpoint that you set while a script runs is now set in that session at its next stop, if the script stops again. xdbg does not keep the session of a script that started without breakpoints at a stop. Before, you had to remove it and set it again. The result of the run or step says so, or says that the engine rejected it. The `note:` text of the set reply changed (#178)
 - With several sessions, `breakpoint_remove` and `breakpoint_clear` now remove the breakpoint from a running session at its next stop. Before, that session kept it (#178)
 - `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
 - **This can break a client that reads the `eval` result as the raw value.** (#165)

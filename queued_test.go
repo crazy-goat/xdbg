@@ -259,14 +259,14 @@ func TestQueuedBreakpointWithMaxSessionsOne(t *testing.T) {
 	a.wantSets("9")
 }
 
-// A script that started without breakpoints does not stop again.
+// xdbg does not keep a session that started without breakpoints at a stop.
 func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
 	s := newMultiSession(t, 1, false)
 	addr, result := listen(t, s)
 	a := dialMulti(t, addr, "a.php")
 	cmd := a.next("run")
 	got, err := s.SetBreakpoint(bp{file: "a.php", line: 9})
-	want := "breakpoint queued q1 /l/a.php:9\nnote: the script started without breakpoints and does not stop; the breakpoint waits for the next session"
+	want := "breakpoint queued q1 /l/a.php:9\nnote: the script started without breakpoints, so xdbg does not keep its session at a stop; the breakpoint waits for the next session"
 	if err != nil || got != want {
 		t.Errorf("SetBreakpoint = %q, %v; want %q", got, err, want)
 	}
@@ -345,5 +345,21 @@ func TestRemovalDuringRunIsSentAtTheNextStop(t *testing.T) {
 			a.breakAt(a.next("run"), "a.php", "9")
 			await(t, next)
 		})
+	}
+}
+
+func TestRefusedLateRemovalIsReported(t *testing.T) {
+	s, a, b := twoSessions(t)
+	run := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+	cmd := a.next("run")
+	removed := callAsync(func() (string, error) { return s.BreakpointRemove("q1") })
+	b.reply(b.next("breakpoint_remove"), bpRemoved)
+	await(t, removed)
+	a.breakAt(cmd, "a.php", "4")
+	a.reply(a.next("breakpoint_remove"), `<response command="breakpoint_remove"><error code="205"><message>no such`+"\n"+`breakpoint</message></error></response>`)
+	got := await(t, run)
+	_, after, ok := strings.Cut(got, "\nnote: removed breakpoint 70001 is still set in the engine: ")
+	if !ok || !strings.Contains(after, `no such\nbreakpoint`) || strings.Contains(after, "\n") {
+		t.Errorf("run = %q", got)
 	}
 }
