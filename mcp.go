@@ -524,7 +524,7 @@ func getStrMap(m map[string]any, k string) (map[string]string, error) {
 	for _, kk := range slices.Sorted(maps.Keys(mm)) {
 		s, ok := mm[kk].(string)
 		if !ok {
-			return nil, fmt.Errorf("header %q must have a string value", kk)
+			return nil, fmt.Errorf("header %s must have a string value", shownHeaderName(kk))
 		}
 		out[kk] = s
 	}

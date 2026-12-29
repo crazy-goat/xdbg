@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `request` now returns an error when `headers` is not an object. Before, it sent the request without the headers (#175)
 - `request` and `request_from_files` now reject an invalid header name from `headers` or a JSON file before they open the DBGp port (#175)
+- `request` and `request_from_files` now reject a header value with a control character other than a tab before they open the DBGp port (#175)
+- An error about a header now cuts the name at the first invalid character and after 64 characters, so that a name that holds a secret does not show it (#175)
 - A line with only spaces or tabs in a `headers_file` is now a blank line, and xdbg ignores it (#175)
 - `container_enable`, `container_disable` and `container_status` now stop a command after 30 seconds and return an error with the output so far. The process inside the container can still be running (#172)
 - A child process that keeps the output open no longer blocks these tools (#172)

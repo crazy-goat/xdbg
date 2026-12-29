@@ -399,12 +399,12 @@ func TestDoRequest_HostHeader(t *testing.T) {
 }
 
 func TestDoRequest_ClientErrorFailsFast(t *testing.T) {
-	t.Run("invalid header", func(t *testing.T) {
+	t.Run("unsupported scheme", func(t *testing.T) {
 		s := newRequestTestSession(t)
 		start := time.Now()
-		text, err := s.DoRequest("http://127.0.0.1:1/", "GET", map[string]string{"X-A": "a\nb"}, "", 10*time.Second)
+		text, err := s.DoRequest("ftp://127.0.0.1:1/", "GET", nil, "", 10*time.Second)
 		elapsed := time.Since(start)
-		if err == nil || !strings.Contains(err.Error(), "request failed:") || !strings.Contains(err.Error(), "invalid header field value") || text != "" {
+		if err == nil || !strings.Contains(err.Error(), "request failed:") || !strings.Contains(err.Error(), "unsupported protocol scheme") || text != "" {
 			t.Fatalf("DoRequest = %q, %v; want the HTTP client error", text, err)
 		}
 		if elapsed > 2*time.Second {
@@ -937,6 +937,7 @@ func TestParseHeadersFile_JSONErrorsHideValues(t *testing.T) {
 // A headers argument that is not an object and a header name that is not a token
 // fail before the request. The error shows no value.
 func TestRequest_BadHeadersSendNothing(t *testing.T) {
+	long := strings.Repeat("a", 70)
 	const notObject = "headers: must be an object with string values"
 	for _, tc := range []struct {
 		name     string
@@ -948,11 +949,25 @@ func TestRequest_BadHeadersSendNothing(t *testing.T) {
 		{name: "array", headers: []any{"secret"}, want: notObject},
 		{name: "number", headers: 1.0, want: notObject},
 		{name: "boolean", headers: false, want: notObject},
-		{name: "inline space", headers: map[string]any{"x a": "secret"}, want: `headers: invalid header name "x a"`},
+		{name: "inline space", headers: map[string]any{"x a": "secret"}, want: `headers: invalid header name "x"...`},
 		{name: "inline empty", headers: map[string]any{"": "secret"}, want: `headers: invalid header name ""`},
-		{name: "inline newline", headers: map[string]any{"x\na": "secret"}, want: `headers: invalid header name "x\na"`},
-		{name: "inline line as name", headers: map[string]any{"Authorization: Bearer secret": ""}, want: `headers: invalid header name "Authorization:..."`},
-		{name: "JSON", fileData: `{" x-a":"secret"}`, want: `headers_file: invalid header name " x-a"`},
+		{name: "inline newline", headers: map[string]any{"x\na": "secret"}, want: `headers: invalid header name "x"...`},
+		{name: "inline line as name", headers: map[string]any{"Authorization: Bearer secret": ""}, want: `headers: invalid header name "Authorization"...`},
+		{name: "inline name, space", headers: map[string]any{"Authorization Bearer secret": "v"}, want: `headers: invalid header name "Authorization"...`},
+		{name: "inline long name", headers: map[string]any{long + " secret": "v"}, want: `headers: invalid header name "` + long[:64] + `"...`},
+		{name: "inline long name, not a string", headers: map[string]any{long + "secret": 1.0}, want: `headers: header "` + long[:64] + `"... must have a string value`},
+		{name: "inline line as name, not a string", headers: map[string]any{"Authorization: Bearer secret": 1.0}, want: `headers: header "Authorization"... must have a string value`},
+		{name: "JSON line as name", fileData: `{"Cookie: secret":"v"}`, want: `headers_file: invalid header name "Cookie"...`},
+		{name: "JSON line as name, null", fileData: `{"Cookie: secret":null}`, want: `headers_file parse: header "Cookie"... must have a string value, not null`},
+		{name: "JSON line as name, not a string", fileData: `{"Cookie: secret":["secret"]}`, want: `headers_file parse: header "Cookie"... must have a string value`},
+		{name: "inline value LF", headers: map[string]any{"X-A": "secret\nsecret"}, want: `headers: invalid header value for "X-A"`},
+		{name: "inline value CR at the end", headers: map[string]any{"X-A": "secret\r"}, want: `headers: invalid header value for "X-A"`},
+		{name: "inline value NUL", headers: map[string]any{"X-A": "secret\x00"}, want: `headers: invalid header value for "X-A"`},
+		{name: "inline value DEL", headers: map[string]any{"X-A": "secret\x7f"}, want: `headers: invalid header value for "X-A"`},
+		{name: "inline Host value", headers: map[string]any{"Host": "secret\n"}, want: `headers: invalid header value for "Host"`},
+		{name: "JSON value", fileData: `{"X-A":"secret\u0001"}`, want: `headers_file: invalid header value for "X-A"`},
+		{name: "line value", fileData: "X-A: secret\rsecret\n", want: `headers_file: invalid header value for "X-A"`},
+		{name: "JSON", fileData: `{" x-a":"secret"}`, want: `headers_file: invalid header name ""...`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newHTTPSession()
@@ -986,5 +1001,16 @@ func TestGetStrMap_AbsentOrNullIsNoHeaders(t *testing.T) {
 		if got, err := getStrMap(args, "headers"); err != nil || len(got) != 0 {
 			t.Errorf("getStrMap(%v) = %v, %v; want no headers", args, got, err)
 		}
+	}
+}
+
+// A tab and non-ASCII bytes are valid in a header value.
+func TestApplyHeaders_ValidValues(t *testing.T) {
+	req, err := http.NewRequest("GET", "http://127.0.0.1/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyHeaders(req, map[string]string{"X-A": "a\tb ż", "X-B": ""}); err != nil {
+		t.Fatal(err)
 	}
 }

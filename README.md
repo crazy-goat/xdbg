@@ -768,8 +768,11 @@ Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
 `xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
 Header names must use RFC 7230 token characters. For an invalid name, xdbg
-returns an error and does not send the request. The error shows the name, not
-the value. It cuts the name at the first colon.
+returns an error and does not send the request. A header value with a control
+character other than a tab is an error too. The error names the header and does
+not show the value.
+In an error, xdbg cuts a header name at the first character that is not valid in
+a header name, and after 64 characters. `...` shows the cut.
 Header names that differ only in case (`X-A` and `x-a`, `Host` and `host`) are an error, and no request is sent. The error shows the names, not the values.
 HTTP client errors, which include a response body that ends early, return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
 When the request finishes and Xdebug did not connect, the tool returns a

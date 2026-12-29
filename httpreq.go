@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -150,25 +151,26 @@ func (s *session) DoRequest(rawurl, method string, headers map[string]string, bo
 	return s.doAndWait(req, timeout)
 }
 
-// applyHeaders sets h on req. A name that is not a token is an error. Two names
-// that differ only in case target the same header, so they are an error too. The
-// errors name the headers but never their values, which can be secrets.
+// applyHeaders sets h on req. A name that is not a token is an error, and so is
+// a value with a control byte other than a tab: net/http refuses it only after
+// the listener has opened. Two names that differ only in case target the same
+// header, so they are an error too. The errors name the headers but never their
+// values, which can be secrets.
 func applyHeaders(req *http.Request, h map[string]string) error {
 	// Sorted, so that the error is the same on every run.
 	seen := make(map[string]string, len(h))
 	for _, k := range slices.Sorted(maps.Keys(h)) {
 		if !validHeaderName(k) {
-			// A whole "Name: Value" line as the name would show the value.
-			if name, _, found := strings.Cut(k, ":"); found {
-				return fmt.Errorf("invalid header name %q", name+":...")
-			}
-			return fmt.Errorf("invalid header name %q", k)
+			return fmt.Errorf("invalid header name %s", shownHeaderName(k))
 		}
 		key := strings.ToLower(k)
 		if other, ok := seen[key]; ok {
-			return fmt.Errorf("duplicate header names %q and %q differ only in case", other, k)
+			return fmt.Errorf("duplicate header names %s and %s differ only in case", shownHeaderName(other), shownHeaderName(k))
 		}
 		seen[key] = k
+		if !validHeaderValue(h[k]) {
+			return fmt.Errorf("invalid header value for %s", shownHeaderName(k))
+		}
 		if key == "host" {
 			req.Host = h[k]
 		} else {
@@ -247,11 +249,11 @@ func parseHeadersFile(data []byte) (map[string]string, error) {
 		for _, name := range slices.Sorted(maps.Keys(values)) {
 			// JSON null silently becomes an empty string, so inspect the raw value.
 			if bytes.Equal(bytes.TrimSpace(values[name]), []byte("null")) {
-				return nil, fmt.Errorf("header %q must have a string value, not null", name)
+				return nil, fmt.Errorf("header %s must have a string value, not null", shownHeaderName(name))
 			}
 			var value string
 			if json.Unmarshal(values[name], &value) != nil {
-				return nil, fmt.Errorf("header %q must have a string value", name)
+				return nil, fmt.Errorf("header %s must have a string value", shownHeaderName(name))
 			}
 			m[name] = value
 		}
@@ -280,13 +282,39 @@ func validHeaderName(name string) bool {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
-			continue
-		}
-		if !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+		if !isTokenByte(name[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isTokenByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+}
+
+// validHeaderValue reports whether net/http accepts v as a header value.
+func validHeaderValue(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c < ' ' && c != '\t' || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// shownHeaderName quotes a header name for an error text. The name can hold a
+// secret, for example a whole "Name: Value" line, so it is cut at the first
+// byte that no header name has, and after 64 bytes. "..." marks a cut.
+func shownHeaderName(name string) string {
+	const maxBytes = 64
+	n := 0
+	for n < len(name) && n < maxBytes && isTokenByte(name[n]) {
+		n++
+	}
+	if n < len(name) {
+		return strconv.Quote(name[:n]) + "..."
+	}
+	return strconv.Quote(name)
 }
