@@ -2584,8 +2584,8 @@ func TestControlCommandsBypassPendingPropertyGet(t *testing.T) {
 		run  func(*session) (string, error)
 		want string
 	}{
-		{"detach", (*session).Detach, "detached"},
-		{"stop", (*session).Stop, "stopped"},
+		{"detach", (*session).Detach, "detached" + noAnswerNote},
+		{"stop", (*session).Stop, "stopped" + noAnswerNote},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, eng := newActivePipe(t)
