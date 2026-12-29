@@ -24,12 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A tool call with an unknown argument now returns an error, and the tool does nothing. Before, xdbg ignored the argument (#189)
 - **This can break a client that sends extra fields in `arguments`.** (#189)
 - Fields of `params`, such as `_meta`, still work (#189)
+- When the engine does not answer, the reply of `stop` and `detach` now has a second line: `the engine did not answer, so xdbg dropped the connection; the script may still run`. The first line stays `stopped` or `detached` (#168)
 - A string that has only whitespace, a line break, a tab or another control character shows in quotes with escapes in `context`, `eval`, step locals, watches and `return_value` (#164, #183)
 - `eval` and `property_get` show a multi-line string as a block. Each line starts with `| `, and the header gives the byte count. `eval` does not cut a string at 300 characters now, on one line or in a block (#164, #183)
 - Exception messages, engine error messages, names, class names, function names, file names, breakpoint conditions, and the status, reason, breakpoint state and breakpoint id from the engine show control characters as escapes. Before, the `run` note for another session and `last_run` replaced line breaks with spaces (#164, #183)
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
+- The log and the errors of `request` and `request_from_files` no longer show the user info, the query values or the fragment of the URL. They show the scheme, host, path and query names, and a URL that does not parse is not shown at all (#216)
+- `stop`, `detach` and `pause` no longer wait without a limit for a blocked write of another command. `stop` and `detach` drop the connection after 500 ms (#168)
+- `pause` now returns an error when the engine does not take or answer `break` within 500 ms (#168)
 - A line number, stack level, `hit_count` or `hit_value` from the engine that is not a valid number does not fail the response now. An unknown line or level shows as `?`, and an unknown `hit_count` or `hit_value` counts as 0 (#160)
 - `request` now returns an error when `headers` is not an object. Before, it sent the request without the headers (#175)
 - `request` and `request_from_files` now reject an invalid header name from `headers` or a JSON file before they open the DBGp port (#175)
