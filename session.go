@@ -2021,7 +2021,7 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
-		out += "\nreturn_value=(" + escapeLine(p.Type) + ") " + summarize(p)
+		out += "\nreturn_value=(" + typeLabel(p) + ") " + summarize(p)
 	}
 	if c.shutdown {
 		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
@@ -2396,7 +2396,7 @@ func (s *session) propertySetOf(id int, name, value string) (string, error) {
 	if r.Success == "0" {
 		return "", fmt.Errorf("property_set failed: success=\"0\"")
 	}
-	return fmt.Sprintf("%s = %s", name, value), nil
+	return escapeLine(name) + " = " + escapeLine(value), nil
 }
 
 // controlTimeout bounds the best-effort detach/stop command so Detach/Stop

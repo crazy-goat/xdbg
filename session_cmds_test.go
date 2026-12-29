@@ -838,3 +838,25 @@ func TestFormatLocalsEmptyFrame(t *testing.T) {
 		t.Fatalf("formatLocals(nil) = %q; want %q", got, want)
 	}
 }
+
+func TestReturnValueShowsClassName(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	r := &xResp{Status: "break"}
+	r.ReturnValue = &struct {
+		Props []xProp `xml:"property"`
+	}{Props: []xProp{{Type: "object", Classname: "Foo", NumChildren: 2}}}
+	want := "\nreturn_value=(object Foo) object Foo {2 children}"
+	if out := s.cur.stepOutputLocked(r); !strings.HasSuffix(out, want) {
+		t.Fatalf("step output = %q; want suffix %q", out, want)
+	}
+}
+
+func TestPropertySetReplyStaysOnOneLine(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	response := eng.answer(xmlProlog + `<response command="property_set" transaction_id="1" success="1"/>`)
+	out, err := s.PropertySet("$a['x\ny']", "\"1\nstate=break\x1b\"")
+	<-response
+	if want := `$a['x\ny'] = "1\nstate=break\x1b"`; err != nil || out != want {
+		t.Fatalf("PropertySet() = %q, %v; want %q", out, err, want)
+	}
+}

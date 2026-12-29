@@ -863,7 +863,8 @@ when there is no location). When one breakpoint caused the stop, the reply adds
 `breakpoint=id=10004 return f` or `breakpoint=id=10002 call Foo::bar`.
 At a return breakpoint stop, a `return_value=(<type>) <value>` line follows
 when Xdebug sends the return value (only when the caller uses the result), for
-example `return_value=(int) 3`. At a return stop, `location` is the caller
+example `return_value=(int) 3`. The type has the same format as in
+`xdbg_context`, so an object shows its class name. At a return stop, `location` is the caller
 line while stack frame 0 is the function. When the engine stops on an exception or PHP
 error, the reply adds `exception=<class>: <message>` after the location; a PHP
 error code adds ` (code <code>)` before the colon, for example
@@ -1187,7 +1188,8 @@ Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full names
 Sets the variable to the given value in the current scope. Use it to test how
 the code behaves with different inputs without editing the source. The value
 is base64-encoded and sent via the DBGp `property_set` command. Returns
-`<name> = <value>` on success.
+`<name> = <value>` on success. Control characters in the name and the value show
+as [escapes](#control-characters), so the reply stays on one line.
 An engine `<error>` response or `success="0"` returns an error result instead.
 Property names have the same support and NUL restriction as `xdbg_property_get`.
 For example, `{name:"$arr['a b']", value:"99"}` changes the array entry with the key `a b`.
