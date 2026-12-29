@@ -181,7 +181,7 @@ func TestSetBreakpointValidation(t *testing.T) {
 func TestSetBreakpointQueuedHitConditionDefaults(t *testing.T) {
 	s := newSession("/l", "/d")
 	out, err := s.SetBreakpoint(bp{file: "a.php", line: 4, hitValue: 3})
-	if err != nil || out != "breakpoint queued q1 /d/a.php:4 hit>=3 (applied on next session)" {
+	if err != nil || out != "breakpoint queued q1 /l/a.php:4 hit>=3 (applied on next session)" {
 		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
 	}
 	if len(s.pending) != 1 || s.pending[0].hitCond != ">=" || s.pending[0].hitValue != 3 {
@@ -196,7 +196,7 @@ func TestSetBreakpointQueuedHitConditionDefaults(t *testing.T) {
 func TestSetBreakpointQueuedWithoutSession(t *testing.T) {
 	s := newSession("/l", "/d")
 	out, err := s.SetBreakpoint(bp{file: "/l/src/A.php", line: 5})
-	if err != nil || out != "breakpoint queued q1 /d/src/A.php:5 (applied on next session)" {
+	if err != nil || out != "breakpoint queued q1 /l/src/A.php:5 (applied on next session)" {
 		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
 	}
 	if len(s.pending) != 1 || s.pending[0] != (bp{file: "/d/src/A.php", line: 5, qid: "q1"}) {
@@ -212,7 +212,7 @@ func TestSetBreakpointAppliedInSession(t *testing.T) {
 	if command := <-response; command != `breakpoint_set -i 1 -t line -f "file:///d/src/A.php" -n 5` {
 		t.Fatalf("engine got %q", command)
 	}
-	if err != nil || out != "breakpoint set id=12 /d/src/A.php:5" {
+	if err != nil || out != "breakpoint set id=12 /l/src/A.php:5" {
 		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
 	}
 	if len(s.pending) != 1 || engineIDAt(s, 0) != "12" {
