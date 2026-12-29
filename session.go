@@ -2624,6 +2624,11 @@ func (s *session) end(id int, name, done string) (string, error) {
 	r, _, err := c.send(name, "", controlTimeout)
 	if err != nil {
 		log.Printf("%s: %v", name, err) // best-effort: the engine may be mid-run
+		// The session ends all the same, but the caller sees that the engine
+		// refused the command. Without an answer, the note below says so.
+		if r != nil {
+			done += "\n" + truncateBytes(escapeLine(err.Error()), 200)
+		}
 	}
 	// Without a response, nothing confirms what the script does now.
 	c.mu.Lock()

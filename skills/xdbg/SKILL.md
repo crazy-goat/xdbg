@@ -260,6 +260,9 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
 - `stop` and `detach` do not end a running script at once. After `detach`, it
   runs to its end. After `stop`, it ends at its next breakpoint, if it reaches
   one.
+- A second line with an error of the engine, for example `stop error 4: …`, means
+  that the engine refused the command. xdbg has ended the session all the
+  same, but the script can still run. Check its effects before you run it again.
 - A second line `the engine did not answer … the script may still run` in the
   reply of `stop` or `detach` is not an error. The session has ended. Check the
   effects of the script before you run it again.
