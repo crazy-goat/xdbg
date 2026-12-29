@@ -294,3 +294,36 @@ func TestUnknownArgumentIgnoresParamsFields(t *testing.T) {
 		t.Fatalf("result = %+v", resp)
 	}
 }
+
+// A long name is cut and a long list of names is shortened. The many names also
+// make a missing sort fail: a random order cannot give this text.
+func TestUnknownArgumentTextStaysShort(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	many := map[string]any{}
+	for _, k := range "onmlkjihgfedcba" {
+		many[string(k)] = 1.0
+	}
+	exact := strings.Repeat("é", 64)
+	for _, c := range []struct {
+		args map[string]any
+		want string // the names part of the error
+	}{
+		{many, `arguments "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" and 5 more`},
+		{map[string]any{exact: 1.0}, `argument "` + exact + `"`},
+		{map[string]any{exact + strings.Repeat("x", 300): 1.0}, `argument "` + exact + `"...`},
+	} {
+		want := "stack: unknown " + c.want + "; valid arguments: session"
+		if _, err := m.call("stack", c.args); err == nil || err.Error() != want {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+}
+
+// The check runs before the session is picked.
+func TestUnknownArgumentBeforeSessionPick(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	_, err := m.call("stack", map[string]any{"session": 99.0, "no_such_arg": 1.0})
+	if want := `stack: unknown argument "no_such_arg"; valid arguments: session`; err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+}

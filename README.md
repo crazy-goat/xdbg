@@ -415,8 +415,9 @@ client adds a prefix: opencode shows `xdbg_status`, Claude Code shows
 ### Unknown arguments
 
 A tool returns an error when a call has an argument that the tool does not
-list. The tool then does nothing. The error names all unknown arguments and
-lists the valid ones:
+list. The tool then does nothing. The error names the unknown arguments and
+lists the valid ones. It shows at most 10 names and cuts each name at 64
+characters. It uses the tool name without the client prefix:
 
 ```
 set_breakpoint: unknown argument "conditon"; valid arguments: condition, file, hit_condition, hit_value, line

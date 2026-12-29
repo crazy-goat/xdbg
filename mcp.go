@@ -328,15 +328,30 @@ func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 	if len(unknown) > 1 {
 		word = "arguments"
 	}
-	// The names come from the client: quoting keeps them on one line.
-	for i, k := range unknown {
-		unknown[i] = strconv.Quote(k)
-	}
 	valid := "it takes no arguments"
 	if len(props) > 0 {
 		valid = "valid arguments: " + strings.Join(slices.Sorted(maps.Keys(props)), ", ")
 	}
-	return fmt.Errorf("%s: unknown %s %s; %s", name, word, strings.Join(unknown, ", "), valid)
+	return fmt.Errorf("%s: unknown %s %s; %s", name, word, quoteNames(unknown), valid)
+}
+
+// quoteNames joins the names for an error text. The names come from the client:
+// quoting keeps them on one line, and the limits keep the text short.
+func quoteNames(names []string) string {
+	const maxNames, maxRunes = 10, 64
+	out := make([]string, 0, maxNames)
+	for _, name := range names[:min(len(names), maxNames)] {
+		if r := []rune(name); len(r) > maxRunes {
+			out = append(out, strconv.Quote(string(r[:maxRunes]))+"...")
+		} else {
+			out = append(out, strconv.Quote(name))
+		}
+	}
+	text := strings.Join(out, ", ")
+	if more := len(names) - maxNames; more > 0 {
+		text += fmt.Sprintf(" and %d more", more)
+	}
+	return text
 }
 
 func (m *mcpServer) call(name string, a map[string]any) (string, error) {
