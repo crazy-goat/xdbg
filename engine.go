@@ -58,7 +58,7 @@ type engineConn struct {
 	lostErr       error
 	// closed is set when the connection is dropped or replaced.
 	closed atomic.Bool
-	// quiet marks a run without breakpoints: a stop in it ends no waiting call.
+	// quiet marks a run of autoRun: the reader reports no stop of it.
 	quiet atomic.Bool
 	// answered counts the replies to continuation commands.
 	answered  atomic.Int64
@@ -74,6 +74,7 @@ type engineConn struct {
 	shutdown bool   // stopped on "Fatal error"; stack and context are unavailable
 	finished bool   // the engine reported the end of the script
 	lastRun  string // result of a run or step that returned early; status shows it once
+	bpNotes  string // lines of applyQueued for the current stop
 	dropped  bool   // the connection ended; a replaced one is only closed
 	fileuri  string // script of <init>
 	appid    string // process id of <init>; not unique across containers
@@ -291,6 +292,14 @@ func (c *engineConn) setup(pending []bp) (string, error) {
 	// An engine error leaves a command without effect; a lost connection fails
 	// the handshake, with the first command that did not get through.
 	return c.lostStep, c.lostErr
+}
+
+// setNotes records the lines of applyQueued, for the results that are built
+// from the state of c.
+func (c *engineConn) setNotes(notes string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bpNotes = notes
 }
 
 // dropLocked closes the engine connection and resets its state. Caller holds
@@ -839,6 +848,7 @@ func (c *engineConn) settleContinuation(r *xResp) bool {
 		return false
 	}
 	c.applyRespLocked(r)
+	c.bpNotes = ""
 	// Only run and step_* report the end of the script, not stop or detach.
 	c.finished = c.finished || r.Status == "stopping"
 	c.setContLocked(0, nil)
