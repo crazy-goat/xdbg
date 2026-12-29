@@ -541,6 +541,8 @@ stopped
 stop error 4: <message of the engine>
 ```
 
+The script can still run then. Check its effects before you run it again.
+
 These results are from Xdebug 3.3.2:
 
 - After `detach`, the script runs to its end.
