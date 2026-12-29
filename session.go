@@ -1821,7 +1821,7 @@ func (c *engineConn) watchesLocked(ws []watch) string {
 		case p == nil:
 			b.WriteString("(no result)")
 		default:
-			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
+			fmt.Fprintf(&b, "(%s) %s", typeLabel(*p), truncateBytes(summarize(*p), maxWatchValueBytes))
 		}
 	}
 	return b.String()
@@ -2021,7 +2021,7 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
-		out += "\nreturn_value=(" + escapeLine(p.Type) + ") " + summarize(p)
+		out += "\nreturn_value=(" + typeLabel(p) + ") " + summarize(p)
 	}
 	if c.shutdown {
 		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
@@ -2154,6 +2154,9 @@ func (c *engineConn) stepLocalsLocked() string {
 func formatLocals(props []xProp) string {
 	var b strings.Builder
 	b.WriteString("locals:")
+	if len(props) == 0 {
+		b.WriteString(" (no variables)")
+	}
 	for i, p := range props {
 		if i == maxLocalsLines {
 			break
@@ -2305,7 +2308,8 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 	if p.Type == "string" && !isContainer(*p) {
 		// The whole value that the engine sent: a block, or one line.
 		v := decodeVal(*p)
-		text, sep := renderString(v), " "
+		// The header of a block names the type; a line needs the label.
+		text, sep := "("+typeLabel(*p)+") "+renderString(v), " "
 		if block, ok := stringBlock(v); ok {
 			text, sep = block, "\n"
 		}
@@ -2314,7 +2318,7 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 		}
 		return text, nil
 	}
-	return summarize(*p), nil
+	return "(" + typeLabel(*p) + ") " + summarize(*p), nil
 }
 
 func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, context int) (string, error) {
@@ -2392,7 +2396,7 @@ func (s *session) propertySetOf(id int, name, value string) (string, error) {
 	if r.Success == "0" {
 		return "", fmt.Errorf("property_set failed: success=\"0\"")
 	}
-	return fmt.Sprintf("%s = %s", name, value), nil
+	return escapeLine(name) + " = " + escapeLine(value), nil
 }
 
 // controlTimeout bounds the best-effort detach/stop command so Detach/Stop
