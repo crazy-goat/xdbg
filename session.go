@@ -656,9 +656,11 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 		// port to actually be free. lsof is slow, so it runs only when the
 		// cheap check finds something to confirm and name.
 		if probe && mayBeHeld(s.dbgAddr) {
-			holder, err := s.findHolder(s.dbgAddr, deadline)
-			// A stalled lsof cannot clear the suspicion, so the port stays busy.
-			if holder != "" || err != nil {
+			holder, namedPort, err := s.findHolder(s.dbgAddr, deadline)
+			// A stalled lsof, or an lsof with no line for the port, cannot clear
+			// the suspicion, so the port stays busy. A line for the port that
+			// does not conflict clears it: the holder is on another address.
+			if holder != "" || err != nil || !namedPort {
 				if time.Now().After(deadline) {
 					return nil, busyError(s.dbgAddr, holder)
 				}
@@ -674,7 +676,7 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 			return nil, fmt.Errorf("listen %s: %w", s.dbgAddr, err)
 		}
 		if time.Now().After(deadline) {
-			holder, _ := s.findHolder(s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
+			holder, _, _ := s.findHolder(s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
 			return nil, busyError(s.dbgAddr, holder)
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -771,12 +773,11 @@ func isAddrInUse(err error) bool {
 // conflicts reports whether a listener lsof names `name` would take the
 // connection a listener on bindHost wants to receive. A holder on the same
 // address and a holder on a wildcard address both take it; when xdbg binds a
-// wildcard, every holder does. A name it cannot read conflicts, which keeps the
-// port-only verdict the default --listen-addr 0.0.0.0 has always had.
+// wildcard, every holder does. A name it cannot read is no holder.
 func conflicts(bindHost, name string) bool {
 	host, ok := lsofHost(name)
 	if !ok {
-		return true
+		return false
 	}
 	if isWildcardHost(bindHost) || isWildcardHost(host) {
 		return true
@@ -832,7 +833,7 @@ func lsofCommand(ctx context.Context, args ...string) *exec.Cmd {
 
 // findHolder runs portHolder with a time limit that keeps acquireListener from
 // running more than s.lsofGrace past deadline.
-func (s *session) findHolder(addr string, deadline time.Time) (string, error) {
+func (s *session) findHolder(addr string, deadline time.Time) (string, bool, error) {
 	limit := min(lsofTimeout, max(time.Until(deadline), s.lsofGrace))
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
@@ -843,11 +844,16 @@ func (s *session) findHolder(addr string, deadline time.Time) (string, error) {
 // would take the connection addr's listener wants, so binding a specific
 // --listen-addr does not report a debugger on another address as busy. Returns a
 // human-readable string (COMMAND PID USER), or "" when nothing conflicts or lsof
-// is unavailable. The error is non-nil only when ctx ended before lsof did.
-func (s *session) portHolder(ctx context.Context, addr string) (string, error) {
+// is unavailable, and whether lsof had any line for the port. The error is
+// non-nil only when ctx ended before lsof did.
+func (s *session) portHolder(ctx context.Context, addr string) (string, bool, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", nil
+		return "", false, nil
+	}
+	// lsof -n prints numeric addresses, so compare the one net.Listen binds.
+	if tcp, err := net.ResolveTCPAddr("tcp", addr); err == nil && tcp.IP != nil {
+		host = (&net.IPAddr{IP: tcp.IP, Zone: tcp.Zone}).String()
 	}
 	cmd := s.lsofCommand(ctx, "-nP", "-iTCP:"+port, "-sTCP:LISTEN")
 	cmd.WaitDelay = 100 * time.Millisecond
@@ -860,28 +866,32 @@ func (s *session) portHolder(ctx context.Context, addr string) (string, error) {
 	// Wait in the background: an lsof stuck in the kernel (hung mount) cannot be
 	// killed, and waiting for it here would block past the time limit.
 	go func() {
-		out, err := cmd.CombinedOutput()
+		out, err := cmd.Output() // warnings on stderr are not holders
 		done <- result{out, err}
 	}()
 	select {
 	case r := <-done:
 		if r.err != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
-		return portHolderFromLsof(host, string(r.out)), nil
+		holder, seen := portHolderFromLsof(host, port, string(r.out))
+		return holder, seen, nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", false, ctx.Err()
 	}
 }
 
 // portHolderFromLsof picks the holder in lsof's output that would take the
-// connection a listener on bindHost wants, or "" when none does. lsof lists the
-// holders of a port in its own order, so every line is read: the first one is not
-// necessarily the one that matters. macOS writes the state into the NAME column
+// connection a listener on bindHost and port wants, or "" when none does. It
+// also reports whether lsof had any line for the port, conflicting or not. Only
+// a line whose address ends in the port counts: BusyBox lsof ignores the options
+// and lists every open file, without a header. lsof lists the holders of a port
+// in its own order, so every line is read: the first one is not necessarily the
+// one that matters. macOS writes the state into the NAME column
 // (`127.0.0.1:9003 (LISTEN)`); Linux lsof does not.
-func portHolderFromLsof(bindHost, out string) string {
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	for _, line := range lines[1:] { // skip header
+func portHolderFromLsof(bindHost, port, out string) (string, bool) {
+	seen := false
+	for line := range strings.Lines(out) {
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
 			continue
@@ -890,12 +900,16 @@ func portHolderFromLsof(bindHost, out string) string {
 		if name == "(LISTEN)" && len(fields) > 3 {
 			name = fields[len(fields)-2]
 		}
+		if !strings.HasSuffix(name, ":"+port) {
+			continue
+		}
+		seen = true
 		if !conflicts(bindHost, name) {
 			continue
 		}
-		return fmt.Sprintf("%s (pid=%s user=%s)", fields[0], fields[1], fields[2])
+		return fmt.Sprintf("%s (pid=%s user=%s)", fields[0], fields[1], fields[2]), true
 	}
-	return ""
+	return "", seen
 }
 
 // cancelPendingAccept closes the listener and any accepted connection of the

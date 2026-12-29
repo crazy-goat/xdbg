@@ -2673,7 +2673,8 @@ func TestPortHolderConflictRules(t *testing.T) {
 		{"127.0.0.1", "[::ffff:127.0.0.1]:9003", true},
 		{"::1", "127.0.0.1:9003", false},
 		{"::", "127.0.0.1:9003", true},
-		{"127.0.0.1", "garbage", true}, // unreadable name keeps the port-only verdict
+		{"127.0.0.1", "garbage", false}, // an unreadable name is no holder
+		{"0.0.0.0", "garbage", false},
 	}
 	for _, tt := range tests {
 		if got := conflicts(tt.bindHost, tt.name); got != tt.want {
@@ -2697,19 +2698,23 @@ func TestPortHolderFromLsof(t *testing.T) {
 		bindHost string
 		out      string
 		want     string
+		wantSeen bool
 	}{
-		{"the conflicting holder is not the one lsof printed first", "127.0.0.1", macOS, "Python (pid=6672 user=paolovalletta)"},
-		{"the other address's holder is still reachable", "192.168.1.5", macOS, "Python (pid=6653 user=paolovalletta)"},
-		{"no holder conflicts", "10.0.0.1", macOS, ""},
-		{"linux output carries no state in NAME", "127.0.0.1", linux, "python (pid=1234 user=dev)"},
-		{"a wildcard holder conflicts with a specific address", "127.0.0.1", header + "python 1 dev 3u IPv4 1 0t0 TCP *:9003 (LISTEN)\n", "python (pid=1 user=dev)"},
-		{"a holder on another address does not", "127.0.0.1", header + "python 1 dev 3u IPv4 1 0t0 TCP 10.1.1.1:9003 (LISTEN)\n", ""},
-		{"header only", "127.0.0.1", header, ""},
-		{"empty output", "127.0.0.1", "", ""},
+		{"the conflicting holder is not the one lsof printed first", "127.0.0.1", macOS, "Python (pid=6672 user=paolovalletta)", true},
+		{"the other address's holder is still reachable", "192.168.1.5", macOS, "Python (pid=6653 user=paolovalletta)", true},
+		{"no holder conflicts", "10.0.0.1", macOS, "", true},
+		{"linux output carries no state in NAME", "127.0.0.1", linux, "python (pid=1234 user=dev)", true},
+		{"a wildcard holder conflicts with a specific address", "127.0.0.1", header + "python 1 dev 3u IPv4 1 0t0 TCP *:9003 (LISTEN)\n", "python (pid=1 user=dev)", true},
+		{"a holder on another address does not", "127.0.0.1", header + "python 1 dev 3u IPv4 1 0t0 TCP 10.1.1.1:9003 (LISTEN)\n", "", true},
+		{"output without a header", "127.0.0.1", "python 1 dev 3u IPv4 1 0t0 TCP 127.0.0.1:9003\n", "python (pid=1 user=dev)", true},
+		{"a line about another port", "0.0.0.0", header + "python 1 dev 3u IPv4 1 0t0 TCP 127.0.0.1:19003 (LISTEN)\n", "", false},
+		{"header only", "127.0.0.1", header, "", false},
+		{"header only, wildcard", "0.0.0.0", header, "", false},
+		{"empty output", "127.0.0.1", "", "", false},
 	}
 	for _, tt := range tests {
-		if got := portHolderFromLsof(tt.bindHost, tt.out); got != tt.want {
-			t.Errorf("%s: portHolderFromLsof(%q) = %q, want %q", tt.name, tt.bindHost, got, tt.want)
+		if got, seen := portHolderFromLsof(tt.bindHost, "9003", tt.out); got != tt.want || seen != tt.wantSeen {
+			t.Errorf("%s: portHolderFromLsof(%q) = %q, %v, want %q, %v", tt.name, tt.bindHost, got, seen, tt.want, tt.wantSeen)
 		}
 	}
 }

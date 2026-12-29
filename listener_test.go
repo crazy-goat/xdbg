@@ -197,7 +197,7 @@ func testHolder(t *testing.T, addr string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	got, err := newSession("/l", "/d").portHolder(ctx, addr)
+	got, _, err := newSession("/l", "/d").portHolder(ctx, addr)
 	if err != nil {
 		t.Fatalf("portHolder(%q): %v", addr, err)
 	}

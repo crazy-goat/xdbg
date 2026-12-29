@@ -284,3 +284,41 @@ func TestAcquireListenerDifferingAddresses(t *testing.T) {
 		})
 	}
 }
+
+// The busy message names the process on the port or nobody, whatever else the
+// lsof of this machine prints.
+func TestAcquireListenerNamesOnlyAPortHolder(t *testing.T) {
+	const header = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+	tests := []struct {
+		name           string
+		bind           string
+		stdout, stderr string // PORT stands for the port under test
+		held           string // "" when the message must not name a holder
+	}{
+		// BusyBox lsof ignores the options and lists every open file, without a header.
+		{"BusyBox", "0.0.0.0", "1\t/bin/busybox\t0\t/dev/pts/0\n1\t/bin/busybox\t1\t/dev/pts/0\n7\t/usr/bin/php\t3\tsocket:[12345]\n", "", ""},
+		{"warning and a holder", "127.0.0.1", header + "phpstorm 42 dev 3u IPv4 1 0t0 TCP 127.0.0.1:PORT (LISTEN)\n", "lsof: WARNING: can't stat() fuse file system /run/user/1000/doc\n      Output information may be incomplete.\n", "phpstorm (pid=42 user=dev)"},
+		{"warning only", "0.0.0.0", "", "lsof: WARNING: can't stat() fuse file system /run/user/1000/doc\n      Output information may be incomplete.\n", ""},
+		{"localhost", "localhost", header + "phpstorm 42 dev 3u IPv4 1 0t0 TCP 127.0.0.1:PORT (LISTEN)\n", "", "phpstorm (pid=42 user=dev)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			port := portOf(t, listenOrSkip(t, "tcp4", "127.0.0.1"))
+			s := newSession("/l", "/d")
+			s.dbgAddr = net.JoinHostPort(tt.bind, port)
+			s.lsofGrace = loadedLsofGrace
+			stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", `printf %s "$2" >&2; printf %s "$1"`, "lsof",
+					strings.ReplaceAll(tt.stdout, "PORT", port), tt.stderr)
+			})
+			ln, err := s.acquireListener(0)
+			if err == nil {
+				ln.Close()
+				t.Fatal("want a busy-port error")
+			}
+			if want := busyError(s.dbgAddr, tt.held); err.Error() != want.Error() {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+		})
+	}
+}
