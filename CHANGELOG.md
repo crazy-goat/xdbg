@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - A tool now returns an error when an argument value does not have the type of the schema, and the tool does nothing. **Calls that passed before can now fail.** Examples are `condition: 5`, `value: 5`, `line: 3.7`, `timeoutMs: "1m"` and `locals: "yes"`. Before, xdbg read such a value as missing, as 0 or as `false`, or removed the fraction. Integers as text (`"5"`), `"true"`, `"false"` and `null` still work (#203)
+- A tool now returns an error when a required argument is missing or `null`, and the tool does nothing. Before, xdbg read a missing argument as an empty value: `property_set` without `value` set the variable to an empty string (#242)
 
 ### Fixed
 - xdbg now keeps the session of a script that started without breakpoints at a stop when a breakpoint was set during the run, for example when the script stops at `xdebug_break()`, and when `pause` caused the stop. The breakpoint is set in that session. Before, xdbg dropped the session at that stop and the breakpoint waited for the next session. The `note:` text of the set reply changed (#227)
