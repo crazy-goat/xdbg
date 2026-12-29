@@ -726,9 +726,12 @@ func (c *engineConn) applyResp(r *xResp) {
 func (c *engineConn) applyRespLocked(r *xResp) {
 	if r.Status != "" {
 		c.state = escapeLine(r.Status) // printed on state= lines
-		// A break reply can have no message, so the old location must not
-		// stay when this one carries none (#218).
-		c.clearLocationLocked()
+		// The reply to run or step_* can have no message, so the old location
+		// must not stay then (#218). Other replies of a paused engine can carry
+		// status="break" too: the script did not move, so the location stays.
+		if r.Status != "break" || isContinuation(r.Command) {
+			c.clearLocationLocked()
+		}
 		if r.Message != nil {
 			c.excClass = r.Message.Exception
 			c.excCode = r.Message.Code

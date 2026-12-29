@@ -340,7 +340,7 @@ func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	if err != nil || r == nil || r.Status != "break" || s.cur.state != "break" {
 		t.Fatalf("got %+v, %v, state %q", r, err, s.cur.state)
 	}
-	// The real reply is a break without a location, so it clears the old one
+	// The real reply is a step reply without a location, so it clears the old one
 	// (#218); the skipped stream must not set its own location instead.
 	if s.cur.file != "" || s.cur.line != 0 {
 		t.Fatalf("location = %s:%d; want the break reply to clear it and the skipped stream not to set it", s.cur.file, s.cur.line)
@@ -422,7 +422,7 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	if s.cur.state == "stopping" {
 		t.Fatalf("state = %q; a wrong transaction_id must not be adopted", s.cur.state)
 	}
-	// The real reply is a break without a location, so it clears the old one
+	// The real reply is a step reply without a location, so it clears the old one
 	// (#218); the wrong transaction_id must not set its own location instead.
 	if s.cur.file != "" || s.cur.line != 0 {
 		t.Fatalf("location = %s:%d; want the break reply to clear it and the wrong transaction_id not to set it", s.cur.file, s.cur.line)

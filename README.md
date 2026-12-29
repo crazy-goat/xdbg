@@ -881,8 +881,8 @@ of the script waits until then. With `--max-sessions 1`, `xdbg_request` and
 `xdbg_run_command` also fail until then with `debug session already active
 — the script has finished: call detach or stop first`. Call it repeatedly to step through breakpoints.
 Every step tool returns the location as `location=<host path>:<line>` (or `-`
-when there is no location). A break reply that carries no location shows `-`
-and does not keep the location of the previous stop. If the engine sends a line number or a stack level
+when there is no location, also when the engine stops and sends none).
+If the engine sends a line number or a stack level
 that is not a valid number, xdbg shows `?` in its place (also in `xdbg_stack`), for example
 `location=/home/me/app/t.php:?`. When one breakpoint caused the stop, the reply adds
 `breakpoint=id=<id> <describe>` after the location, for example

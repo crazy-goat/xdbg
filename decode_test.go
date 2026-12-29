@@ -141,3 +141,25 @@ func TestBreakReplyWithoutLocationClearsPreviousLocation(t *testing.T) {
 		t.Fatalf("Status() = %q; want location=-", status)
 	}
 }
+
+// A reply that does not continue the script keeps the location, also when the
+// engine puts status="break" on it.
+func TestOtherBreakRepliesKeepLocation(t *testing.T) {
+	for _, command := range []string{"eval", "breakpoint_set", "context_get"} {
+		s, eng := newActiveSession(t, "started")
+		done := eng.answer(xmlProlog + `<response command="step_into" status="break" reason="ok">` +
+			`<message filename="file:///d/a.php" lineno="3"/></response>`)
+		if _, err := s.step("step_into", false); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		done = eng.answer(xmlProlog + `<response command="` + command + `" status="break" reason="ok"/>`)
+		if _, _, err := s.cur.send(command, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if status := s.Status(); !strings.Contains(status, "\nlocation=/l/a.php:3") {
+			t.Errorf("Status() after %s = %q; want the location to stay", command, status)
+		}
+	}
+}
