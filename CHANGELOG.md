@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
+- The log and the errors of `request` and `request_from_files` no longer show the user info, the query values or the fragment of the URL. They show the scheme, host, path and query names, and a URL that does not parse is not shown at all (#216)
 - `stop`, `detach` and `pause` no longer wait without a limit for a blocked write of another command. `stop` and `detach` drop the connection after 500 ms (#168)
 - `pause` now returns an error when the engine does not take or answer `break` within 500 ms (#168)
 - A line number, stack level, `hit_count` or `hit_value` from the engine that is not a valid number does not fail the response now. An unknown line or level shows as `?`, and an unknown `hit_count` or `hit_value` counts as 0 (#160)
