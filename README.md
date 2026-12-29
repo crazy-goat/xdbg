@@ -923,9 +923,9 @@ return_value=(int) 3
 ```
 When watches are registered, every `xdbg_run` and `xdbg_step_*` that stops
 with `status=break` adds a `watches:` block after the location and any
-`locals:` block. Each line is `  [<id>] <expr> = (<type>) <value>`. The type has
-the same format as in `xdbg_context`. A watch error
-shows in its line (for example `eval error 206: ...`) and does not stop the
+`locals:` block. A line with a value is `  [<id>] <expr> = (<type>) <value>`. The
+type has the same format as in `xdbg_context`. A watch error shows in place of the
+value (for example `eval error 206: ...`), and does not stop the
 other watches or fail the step. A null or undefined result shows `(null) null` (see
 [value markers](#value-markers)); a result without a property shows
 `(no result)`; a long value is cut at 200 bytes plus `…`. The type does not count
@@ -1190,7 +1190,6 @@ Property names support spaces, quotes, backslashes, and non-ASCII characters, fo
 Pass the original name; xdbg quotes and escapes it for DBGp.
 A name with a NUL byte returns `name must not contain NUL` without an engine command.
 After a `Fatal error` break, the tool returns the same shutdown error as `xdbg_context` without sending a command.
-Do not drill into `xdbg_eval` results with `xdbg_property_get`: their full names are not usable.
 
 ### `xdbg_property_set(string name, string value, int? session)`
 `name` is a variable name; `value` is a PHP literal (e.g. `"bar"` or `42`).

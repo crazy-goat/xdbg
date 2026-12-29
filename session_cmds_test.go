@@ -804,6 +804,8 @@ func TestEvalAndWatchesShowType(t *testing.T) {
 		{"status text", `<property type="string" size="11">state=break</property>`, "(string) state=break"},
 		{"cut string", `<property type="string" size="20">abc</property>`, "(string) abc (20 bytes, showing 3)"},
 		{"int", `<property type="int">42</property>`, "(int) 42"},
+		{"float", `<property type="float">1.5</property>`, "(float) 1.5"},
+		{"class with a line break", `<property type="object" classname="Foo&#10;Bar" children="1" numchildren="2"></property>`, `(object Foo\nBar) object Foo\nBar {2 children}`},
 		{"array", `<property type="array" children="1" numchildren="3"></property>`, "(array) array {3 children}"},
 		{"null", `<property type="null"></property>`, "(null) null"},
 		{"object", `<property type="object" classname="Foo" children="1" numchildren="2"></property>`, "(object Foo) object Foo {2 children}"},
@@ -840,14 +842,19 @@ func TestFormatLocalsEmptyFrame(t *testing.T) {
 }
 
 func TestReturnValueShowsClassName(t *testing.T) {
-	s, _ := newActiveSession(t, "break")
-	r := &xResp{Status: "break"}
-	r.ReturnValue = &struct {
-		Props []xProp `xml:"property"`
-	}{Props: []xProp{{Type: "object", Classname: "Foo", NumChildren: 2}}}
-	want := "\nreturn_value=(object Foo) object Foo {2 children}"
-	if out := s.cur.stepOutputLocked(r); !strings.HasSuffix(out, want) {
-		t.Fatalf("step output = %q; want suffix %q", out, want)
+	for class, shown := range map[string]string{
+		"Foo":                            "Foo",
+		"Foo\x1b[2J\nstate=break reason": `Foo\x1b[2J\nstate=break reason`,
+	} {
+		s, _ := newActiveSession(t, "break")
+		r := &xResp{Status: "break"}
+		r.ReturnValue = &struct {
+			Props []xProp `xml:"property"`
+		}{Props: []xProp{{Type: "object", Classname: class, NumChildren: 2}}}
+		want := fmt.Sprintf("\nreturn_value=(object %s) object %s {2 children}", shown, shown)
+		if out := s.cur.stepOutputLocked(r); !strings.HasSuffix(out, want) {
+			t.Errorf("step output = %q; want suffix %q", out, want)
+		}
 	}
 }
 
