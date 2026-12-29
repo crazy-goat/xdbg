@@ -32,7 +32,7 @@ unknown argument and does nothing. The error lists the valid arguments.
 Always start with these checks. If container toggling is not configured, skip steps 1–2.
 
 1. **`container_status`** — is Xdebug enabled in the container?
-2. If off: **`container_enable`**
+2. If off: **`container_enable`**. The `container_*` tools stop a command after 30 seconds. The process inside the container can still be running, so check `container_status` before you try again.
 3. **`status`** — is there a stale session from a previous debug run?
 4. If stale: **`detach`** or **`stop`** to end the DBGp session/connection. (Port 9003 is already freed when the setup of the session ends.)
 

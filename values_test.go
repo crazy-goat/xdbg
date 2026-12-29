@@ -133,3 +133,31 @@ func TestCommandOutputHasNoControlCharacters(t *testing.T) {
 		t.Errorf("runShell error = %v", err)
 	}
 }
+
+func TestStackAndLocationStayOnOneLine(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	response := eng.answer(xmlProlog + `<response command="stack_get" transaction_id="1">` +
+		`<stack where="f&#10;state=break" level="0" filename="file:///d/a&#10;b.php" lineno="2"/></response>`)
+	out, err := s.Stack()
+	<-response
+	want := "#0 f\\nstate=break  /l/a\\nb.php:2\n"
+	if err != nil || out != want {
+		t.Errorf("Stack() = %q, %v; want %q", out, err, want)
+	}
+	c := &engineConn{state: "break", file: "/l/a\nb.php", line: 2}
+	if got, want := c.location(), `/l/a\nb.php:2`; got != want {
+		t.Errorf("location() = %q, want %q", got, want)
+	}
+}
+
+func TestBreakpointTextStaysOnOneLine(t *testing.T) {
+	const want = `/l/a.php:3 if $a ||\n$b`
+	b := bp{file: "/l/a.php", line: 3, condition: "$a ||\n$b"}
+	if got := b.describe(func(s string) string { return s }); got != want {
+		t.Errorf("describe = %q, want %q", got, want)
+	}
+	e := xBkpt{Filename: "/l/a.php", Lineno: 3, Expression: base64.StdEncoding.EncodeToString([]byte("$a ||\n$b"))}
+	if got := describeEngineBkpt(e, func(s string) string { return s }); got != want {
+		t.Errorf("describeEngineBkpt = %q, want %q", got, want)
+	}
+}

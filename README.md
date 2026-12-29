@@ -993,8 +993,8 @@ line.
 
 ### Control characters
 
-xdbg shows names, class names, exception messages and engine error messages on
-one line. It writes each control character there as an escape, for example `\n`
+xdbg shows names, class names, function names, file names, breakpoint
+conditions, exception messages and engine error messages on one line. It writes each control character there as an escape, for example `\n`
 or `\x1b`. Tabs stay.
 
 Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
@@ -1192,6 +1192,12 @@ enable/disable commands to toggle Xdebug in the container at runtime, so the
 agent can turn it on for a debug session and off again afterwards without
 shell access. xdbg removes terminal control characters from the output, as for
 [`xdbg_run_command`](#xdbg_run_commandstring-command-int-timeoutms).
+
+Each of these commands has a limit of 30 seconds. You cannot change this limit.
+At the limit, xdbg kills the local command process and returns an error with the
+output so far. The child processes of the command and the process inside the
+container can still be running. Run `xdbg_container_status` to see the state before you try
+again. As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
 
 ## Typical flows
 

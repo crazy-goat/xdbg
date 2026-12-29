@@ -68,12 +68,17 @@ const defaultHandshakeGrace = 2 * time.Second
 // full timeout.
 const commandExitGrace = 500 * time.Millisecond
 
-// defaultCommandWaitDelay is how long RunCommand waits for the output pipe after
-// the command exits or is killed, so a child that keeps the pipe open cannot
-// block the reply.
+// defaultCommandWaitDelay is how long run_command and the container_* tools wait
+// for the output pipe after the command exits or is killed, so a child that keeps
+// the pipe open cannot block the reply.
 const defaultCommandWaitDelay = time.Second
 
-// maxCommandOutput is the maximum size in bytes of the run_command output.
+// defaultContainerTimeout limits a container_enable, container_disable or
+// container_status command.
+const defaultContainerTimeout = 30 * time.Second
+
+// maxCommandOutput is the maximum size in bytes of the output of run_command
+// and of the container_* tools.
 const maxCommandOutput = maxPropertyOutput
 
 // commandOutput collects the output of a command and keeps only its last
@@ -438,7 +443,8 @@ func (b bp) setArgs() string {
 	return strings.Join(parts, " ")
 }
 
-// describe renders the breakpoint location and filters with host paths.
+// describe renders the breakpoint location and filters with host paths, on one
+// line.
 func (b bp) describe(toHost func(string) string) string {
 	var s string
 	switch b.kind {
@@ -458,7 +464,7 @@ func (b bp) describe(toHost func(string) string) string {
 	if b.hitValue > 0 {
 		s += fmt.Sprintf(" hit%s%d", b.hitCond, b.hitValue)
 	}
-	return s
+	return escapeLine(s)
 }
 
 type session struct {
@@ -508,6 +514,7 @@ type session struct {
 	// whose script has ended.
 	commandDoneWait  time.Duration
 	commandWaitDelay time.Duration // see defaultCommandWaitDelay
+	containerTimeout time.Duration // see defaultContainerTimeout
 	lsofGrace        time.Duration // see defaultLsofGrace
 	lsofCommand      func(ctx context.Context, args ...string) *exec.Cmd
 
@@ -549,6 +556,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		handshakeGrace:   defaultHandshakeGrace,
 		commandDoneWait:  5 * time.Second,
 		commandWaitDelay: defaultCommandWaitDelay,
+		containerTimeout: defaultContainerTimeout,
 		lsofGrace:        defaultLsofGrace,
 		lsofCommand:      lsofCommand,
 	}
@@ -1961,7 +1969,7 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 	if e.Type != "exception" && e.HitValue > 0 {
 		s += fmt.Sprintf(" hit%s%d", e.HitCond, e.HitValue)
 	}
-	return s
+	return escapeLine(s)
 }
 
 // exceptionLocked is the exception= line of the current stop, or "". The
@@ -2196,7 +2204,7 @@ func (s *session) stackOf(id int) (string, error) {
 	}
 	header := b.Len()
 	for _, st := range r.Stacks {
-		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, st.Where, s.toHost(st.Filename), st.Lineno)
+		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, escapeLine(st.Where), escapeLine(s.toHost(st.Filename)), st.Lineno)
 	}
 	if b.Len() == header {
 		if c.shutdown {
@@ -2440,15 +2448,46 @@ func (s *session) runShell(cmd string) (string, error) {
 	if cmd == "" {
 		return "", fmt.Errorf("command not configured (pass the relevant --xdebug-*-cmd flag)")
 	}
-	fullCmd := s.containerExec + " " + cmd
-	c := exec.Command("sh", "-c", fullCmd)
-	c.Dir = s.projectDir
-	out, err := c.CombinedOutput()
-	text := strings.TrimSpace(cleanOutput(string(out)))
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", text, err)
+	ctx, cancel := context.WithTimeout(context.Background(), s.containerTimeout)
+	defer cancel()
+	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+cmd)
+	err := c.Run()
+	switch {
+	// The command succeeded; only a child still holds the output pipe.
+	case err == nil || errors.Is(err, exec.ErrWaitDelay):
+		return out.String(), nil
+	case killed.Load():
+		return "", fmt.Errorf("the command did not finish within %s, so xdbg stopped it: %s\noutput so far: %s", s.containerTimeout, killedCommandNote, out)
+	default:
+		return "", fmt.Errorf("%s: %w", out, err)
 	}
-	return text, nil
+}
+
+// killedCommandNote says what a kill of the local command process does not stop.
+const killedCommandNote = "xdbg killed the local command process, but its child processes and the process inside the container can still be running"
+
+// shellCommand prepares "sh -c line" in the project directory, with capped
+// output and a limited wait for the output pipe. The returned value is true
+// after the end of ctx killed the process.
+//
+// The command stays in the process group of xdbg, so that a group signal such
+// as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
+// the program that sh replaced itself with.
+func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *commandOutput, *atomic.Bool) {
+	c := exec.CommandContext(ctx, "sh", "-c", line)
+	c.Dir = s.projectDir
+	out := &commandOutput{}
+	c.Stdout, c.Stderr = out, out
+	c.WaitDelay = s.commandWaitDelay
+	killed := new(atomic.Bool)
+	c.Cancel = func() error {
+		err := c.Process.Kill()
+		if err == nil {
+			killed.Store(true)
+		}
+		return err
+	}
+	return c, out, killed
 }
 
 // --- waiting for a connection ----------------------------------------------
@@ -2721,11 +2760,7 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // the local command process is killed and the error carries its output so far.
 // Otherwise the command stays alive until it finishes by itself. A kill of the
 // local docker client stops neither every child process nor the process inside
-// the container.
-//
-// The command stays in the process group of xdbg, so that a group signal such
-// as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
-// the program that sh replaced itself with.
+// the container. See shellCommand for what the kill stops.
 func (s *session) RunCommand(command string, timeout time.Duration) (string, error) {
 	if command == "" {
 		return "", fmt.Errorf("command required")
@@ -2743,19 +2778,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	c := exec.CommandContext(ctx, "sh", "-c", s.containerExec+" "+command)
-	c.Dir = s.projectDir
-	out := &commandOutput{}
-	c.Stdout, c.Stderr = out, out
-	c.WaitDelay = s.commandWaitDelay
-	var killed atomic.Bool
-	c.Cancel = func() error {
-		err := c.Process.Kill()
-		if err == nil {
-			killed.Store(true)
-		}
-		return err
-	}
+	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+command)
 
 	resultCh := make(chan commandResult, 1)
 	done := make(chan struct{})
@@ -2788,7 +2811,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		case errors.As(err, &exited):
 			return "", err
 		case killed.Load():
-			return "", fmt.Errorf("%w\nthe command was cancelled: xdbg killed the local command process, but its child processes and the process inside the container can still be running\noutput so far: %s", err, out)
+			return "", fmt.Errorf("%w\nthe command was cancelled: %s\noutput so far: %s", err, killedCommandNote, out)
 		default:
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
 		}

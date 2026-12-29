@@ -164,3 +164,76 @@ func TestRunCommandReturnsOutput(t *testing.T) {
 		t.Fatalf("RunCommand() = %q, %v", out, err)
 	}
 }
+
+func TestContainerCommandTimeout(t *testing.T) {
+	for name, cmd := range map[string]string{
+		"single command": "echo started; exec sleep 10",
+		"child process":  "echo started; sleep 10; echo never",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSession("/l", "/d")
+			s.statusCmd = cmd
+			s.containerTimeout = 500 * time.Millisecond
+			s.commandWaitDelay = 100 * time.Millisecond
+
+			start := time.Now()
+			out, err := s.XdebugContainerStatus()
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("returned after %s", d)
+			}
+			want := "the command did not finish within 500ms, so xdbg stopped it: xdbg killed the local command process, but its child processes and the process inside the container can still be running\noutput so far: started"
+			if out != "" || err == nil || err.Error() != want {
+				t.Errorf("XdebugContainerStatus() = %q, %v; want error %q", out, err, want)
+			}
+		})
+	}
+}
+
+// A child that keeps the output pipe open must not block the reply.
+func TestContainerCommandChildHoldsPipe(t *testing.T) {
+	for name, tc := range map[string]struct{ cmd, out, err string }{
+		"success": {cmd: "echo ok; sleep 10 &", out: "ok"},
+		"failure": {cmd: "echo bad; sleep 10 & exit 3", err: "bad: exit status 3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSession("/l", "/d")
+			s.enableCmd = tc.cmd
+			s.commandWaitDelay = 100 * time.Millisecond
+
+			start := time.Now()
+			out, err := s.XdebugEnable()
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("returned after %s", d)
+			}
+			var msg string
+			if err != nil {
+				msg = err.Error()
+			}
+			if out != tc.out || msg != tc.err {
+				t.Errorf("XdebugEnable() = %q, %q; want %q, %q", out, msg, tc.out, tc.err)
+			}
+		})
+	}
+}
+
+func TestContainerCommandLargeOutput(t *testing.T) {
+	const print = "head -c 200000 /dev/zero | tr '\\0' a; echo END"
+	const prefix = "(truncated: earlier output dropped) a"
+	s := newSession("/l", "/d")
+
+	s.statusCmd = print
+	out, err := s.XdebugContainerStatus()
+	if err != nil || !strings.HasPrefix(out, prefix) || !strings.HasSuffix(out, "aEND") || len(out) > maxCommandOutput+len(prefix) {
+		t.Errorf("success: len = %d, err = %v", len(out), err)
+	}
+
+	s.statusCmd = print + "; exit 1"
+	_, err = s.XdebugContainerStatus()
+	if err == nil {
+		t.Fatal("failure: no error")
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, prefix) || !strings.HasSuffix(msg, "aEND: exit status 1") || len(msg) > maxCommandOutput+2*len(prefix) {
+		t.Errorf("failure: len = %d", len(msg))
+	}
+}

@@ -935,5 +935,5 @@ func (c *engineConn) location() string {
 	if c.file == "" || state == "running" || state == "unknown" {
 		return "-"
 	}
-	return fmt.Sprintf("%s:%d", c.file, c.line)
+	return fmt.Sprintf("%s:%d", escapeLine(c.file), c.line)
 }
