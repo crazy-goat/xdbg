@@ -48,9 +48,9 @@ func TestEvalMultiLineStringIsMarked(t *testing.T) {
 		{"final line break", "a\n", "--- string (2 bytes) ---\n| a\n| \n--- end of string ---"},
 		{"tab and backslash", "\ta\\n\nb", "--- string (6 bytes) ---\n| \ta\\n\n| b\n--- end of string ---"},
 		{"CRLF", "a\r\nb", "--- string (4 bytes, CRLF line ends) ---\n| a\n| b\n--- end of string ---"},
-		{"mixed line ends", "a\r\nb\nc", `"a\r\nb\nc"`},
-		{"control character", "a\n\x1bb", `"a\n\x1bb"`},
-		{"line breaks only", "\n\n", `"\n\n"`},
+		{"mixed line ends", "a\r\nb\nc", `(string) "a\r\nb\nc"`},
+		{"control character", "a\n\x1bb", `(string) "a\n\x1bb"`},
+		{"line breaks only", "\n\n", `(string) "\n\n"`},
 		{"long", strings.Repeat("x", 400) + "\ny", "--- string (402 bytes) ---\n| " + strings.Repeat("x", 400) + "\n| y\n--- end of string ---"},
 	} {
 		s, eng := newActiveSession(t, "break")
@@ -200,9 +200,9 @@ func TestStringBlockRefusesInvalidUTF8(t *testing.T) {
 func TestEvalOneLineStringIsComplete(t *testing.T) {
 	long := strings.Repeat("x", 400)
 	for _, tc := range []struct{ name, in, attr, want string }{
-		{"plain", long, "", long},
-		{"quoted", long + "\x1b", "", `"` + long + `\x1b"`},
-		{"cut by the engine", long + "\x1b", ` size="1005"`, `"` + long + `\x1b" (1005 bytes, showing 401)`},
+		{"plain", long, "", "(string) " + long},
+		{"quoted", long + "\x1b", "", `(string) "` + long + `\x1b"`},
+		{"cut by the engine", long + "\x1b", ` size="1005"`, `(string) "` + long + `\x1b" (1005 bytes, showing 401)`},
 		{"cut block", "a\nb", ` size="9"`, "--- string (3 bytes) ---\n| a\n| b\n--- end of string ---\n(9 bytes, showing 3)"},
 	} {
 		s, eng := newActiveSession(t, "break")

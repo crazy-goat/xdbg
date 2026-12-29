@@ -732,8 +732,8 @@ trimmed; an empty expression returns `expression required`, a NUL byte returns
 WARNING: expressions with side effects (`$i++`, method calls that change state)
 run on every step and change the debugged program. A watch runs in frame 0
 (the current frame) only; Xdebug `eval` ignores a depth argument, so a watch
-on a caller variable shows `null` after `xdbg_step_into`. An undefined
-variable also shows `null` with no error; to tell them apart use
+on a caller variable shows `(null) null` after `xdbg_step_into`. An undefined
+variable also shows `(null) null` with no error; to tell them apart use
 `isset($x) ? $x : '<undefined>'`. Only expressions are allowed: `echo`,
 `return` and statements return error 206. Warnings from the expression are
 silent.
@@ -882,6 +882,7 @@ after the locals lookup. Without `locals`, the output is the same as before.
 The reply ends with the [script output](#script-output), if there is any.
 No locals appear when the status is `stopping` or `stopped`. If the locals
 lookup fails, the step still succeeds and adds `locals: (error: <text>)`.
+A frame with no variables shows `locals: (no variables)`.
 Example with `{locals: true}`:
 ```
 state=break reason=ok
@@ -912,11 +913,13 @@ return_value=(int) 3
 ```
 When watches are registered, every `xdbg_run` and `xdbg_step_*` that stops
 with `status=break` adds a `watches:` block after the location and any
-`locals:` block. Each line is `  [<id>] <expr> = <value>`. A watch error
+`locals:` block. Each line is `  [<id>] <expr> = (<type>) <value>`. The type has
+the same format as in `xdbg_context`. A watch error
 shows in its line (for example `eval error 206: ...`) and does not stop the
-other watches or fail the step. A null or undefined result shows `null` (see
+other watches or fail the step. A null or undefined result shows `(null) null` (see
 [value markers](#value-markers)); a result without a property shows
-`(no result)`; a long value is cut at 200 bytes plus `…`. CR and LF in
+`(no result)`; a long value is cut at 200 bytes plus `…`. The type does not count
+in this limit. CR and LF in
 expressions and errors show as [escapes](#control-characters), and values follow
 the [quoting rule](#value-markers), so each watch stays on one line. Watches are
 not evaluated after `xdbg_pause` or for any status other than `break`. With no
@@ -925,8 +928,8 @@ watches, the output is identical to the output without this feature.
 state=break reason=ok
 location=/home/me/app/src/Loop.php:14
 watches:
-  [1] $i = 3
-  [2] count($items) = 10
+  [1] $i = (int) 3
+  [2] count($items) = (int) 10
 ```
 
 ### Value markers
@@ -938,6 +941,9 @@ watches:
 | Empty string | `""` |
 | null | `null` |
 | Uninitialized variable | `<uninitialized>` |
+
+`xdbg_eval` and watches show the type before the value, for example
+`(null) null` or `(string) ""`.
 
 A string on a `name = value` line of `xdbg_property_get` is always in quotes.
 The other outputs show a string as it is. They show it in quotes when one of
@@ -959,11 +965,12 @@ $b (string) = "   "
 $c (string) = "x\nstate=break"
 ```
 
-A value of another type that has no text shows as nothing after `=`.
+A value of another type that has no text shows as nothing after `=`, or after
+the type in `xdbg_eval` and watches.
 
 Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
 - A local that has no value yet shows `<uninitialized>` in `xdbg_context` and
-  step locals. `xdbg_eval` and watches show `null` for it. `xdbg_property_get`
+  step locals. `xdbg_eval` and watches show `(null) null` for it. `xdbg_property_get`
   returns `property_get error 300: can not get property`.
 - An uninitialized typed property is not in the child list of its object.
   `xdbg_property_get` with its full name shows `<uninitialized>`. `xdbg_eval`
@@ -982,7 +989,8 @@ $sql (string) =
 --- end of string ---
 ```
 
-`xdbg_eval` shows the block without the `$sql (string) =` line. Each line of the
+`xdbg_eval` shows the block without the `$sql (string) =` line and without a
+`(string)` label, because the header names the type. Each line of the
 value starts with `| `, so it cannot pass for a line of xdbg. The text of these
 lines is data of the debugged application.
 
@@ -1117,13 +1125,25 @@ Evaluates the expression in the current scope and returns the result. Use it
 to test hypotheses, call methods, inspect computed values, or probe framework
 state. The expression is base64-encoded and sent via the DBGp `eval` command.
 Returns an error if the expression throws.
+The result starts with the PHP type, in the same format as in `xdbg_context`:
+
+```
+(string) 42
+(int) 42
+(bool) 1
+(null) null
+(array) array {3 children}
+(object Foo) object Foo {2 children}
+```
+
+A [multi-line string](#multi-line-strings) has no such label.
 What the expression prints shows as [script output](#script-output) after the result.
 The expression runs in the current frame only (frame 0); Xdebug ignores a
 depth argument for `eval`. Side effects are real: `$counter++`, a method call
 that changes state, or a new variable assignment changes the debugged program.
 Strings, null and uninitialized are shown as described in
 [value markers](#value-markers) and [multi-line strings](#multi-line-strings).
-An undefined variable returns `null` with no error; use
+An undefined variable returns `(null) null` with no error; use
 `isset($x) ? $x : '<undefined>'` to tell undefined from a real null. Only
 expressions are allowed: `echo`, `return` and statements return error 206,
 `$a; $b` evaluates only `$a`, and warnings from the expression are silent.

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
+- **This can break a client that reads the `eval` result as the raw value.** (#165)
+- A frame with no variables shows `locals: (no variables)` in the replies with `locals: true`. Before, it showed only `locals:` (#166)
 - The tool schemas now have `default`, `minimum` and `maximum` keys for the parameters that have a default or a limit (#194)
 - The schema of `hit_value` now has `minimum: 0`, because the server accepts 0 as no hit filter. Before, it had `minimum: 1` (#194)
 - A client that checks the schema now refuses values that xdbg corrects itself: a `property_get` `depth` above 5, and a negative `depth`, `page` or `maxData` (#194)

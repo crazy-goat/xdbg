@@ -73,7 +73,7 @@ func TestStdoutInEvalAndRunToLine(t *testing.T) {
 	done := play(eng, evalResponse, "from-eval")
 	got, err := s.Eval("print('from-eval')")
 	<-done
-	if want := "1\n--- stdout (9 bytes) ---\n| from-eval\n--- end of stdout ---"; err != nil || got != want {
+	if want := "(int) 1\n--- stdout (9 bytes) ---\n| from-eval\n--- end of stdout ---"; err != nil || got != want {
 		t.Fatalf("eval = %q, %v; want %q", got, err, want)
 	}
 

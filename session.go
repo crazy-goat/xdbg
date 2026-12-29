@@ -1821,7 +1821,7 @@ func (c *engineConn) watchesLocked(ws []watch) string {
 		case p == nil:
 			b.WriteString("(no result)")
 		default:
-			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
+			fmt.Fprintf(&b, "(%s) %s", typeLabel(*p), truncateBytes(summarize(*p), maxWatchValueBytes))
 		}
 	}
 	return b.String()
@@ -2154,6 +2154,9 @@ func (c *engineConn) stepLocalsLocked() string {
 func formatLocals(props []xProp) string {
 	var b strings.Builder
 	b.WriteString("locals:")
+	if len(props) == 0 {
+		b.WriteString(" (no variables)")
+	}
 	for i, p := range props {
 		if i == maxLocalsLines {
 			break
@@ -2305,7 +2308,8 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 	if p.Type == "string" && !isContainer(*p) {
 		// The whole value that the engine sent: a block, or one line.
 		v := decodeVal(*p)
-		text, sep := renderString(v), " "
+		// The header of a block names the type; a line needs the label.
+		text, sep := "("+typeLabel(*p)+") "+renderString(v), " "
 		if block, ok := stringBlock(v); ok {
 			text, sep = block, "\n"
 		}
@@ -2314,7 +2318,7 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 		}
 		return text, nil
 	}
-	return summarize(*p), nil
+	return "(" + typeLabel(*p) + ") " + summarize(*p), nil
 }
 
 func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, context int) (string, error) {

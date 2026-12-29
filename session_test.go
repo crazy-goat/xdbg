@@ -3161,7 +3161,7 @@ func TestStepEvaluatesWatches(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("engine commands = %q; want %q", got, want)
 	}
-	for _, line := range []string{"state=break reason=ok", "location=/l/a.php:5", "watches:", "  [1] $i = 3", "  [2] count($items) = 10"} {
+	for _, line := range []string{"state=break reason=ok", "location=/l/a.php:5", "watches:", "  [1] $i = (int) 3", "  [2] count($items) = (int) 10"} {
 		if !strings.Contains(out, line) {
 			t.Errorf("step output = %q; missing %q", out, line)
 		}
@@ -3197,7 +3197,7 @@ func TestStepWithLocalsAndWatches(t *testing.T) {
 	if localsAt < 0 || watchesAt < 0 || watchesAt < localsAt {
 		t.Fatalf("step output = %q; want the watches block after the locals block", out)
 	}
-	if !strings.Contains(out, "  [1] $i = 3") {
+	if !strings.Contains(out, "  [1] $i = (int) 3") {
 		t.Fatalf("step output = %q; want the watch value", out)
 	}
 }
@@ -3230,7 +3230,7 @@ func TestStepWatchErrorContinues(t *testing.T) {
 	}
 	collectStepCommands(t, cmds, 3)
 	if !strings.Contains(out, "  [1] $a = eval error 206: Call to undefined function") ||
-		!strings.Contains(out, "  [2] $b = 2") {
+		!strings.Contains(out, "  [2] $b = (int) 2") {
 		t.Fatalf("step output = %q; want the error for [1] and the value for [2]", out)
 	}
 }
@@ -3272,8 +3272,8 @@ func TestStepWatchMultiline(t *testing.T) {
 	lines := strings.Split(out[idx:], "\n")
 	want := []string{
 		"watches:",
-		`  [1] $a\n$b = 2`,
-		`  [2] $s = "line1\nline2\rline3"`,
+		`  [1] $a\n$b = (int) 2`,
+		`  [2] $s = (string) "line1\nline2\rline3"`,
 	}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("watches lines = %q; want %q", lines, want)
@@ -3299,7 +3299,7 @@ func TestStepWatchNull(t *testing.T) {
 		t.Fatalf("step() error = %v", err)
 	}
 	collectStepCommands(t, cmds, 2)
-	if !strings.Contains(out, "  [1] $nope = null") {
+	if !strings.Contains(out, "  [1] $nope = (null) null") {
 		t.Fatalf("step output = %q; want the null watch line", out)
 	}
 }
@@ -3379,7 +3379,7 @@ func TestWatchListPausedEvaluates(t *testing.T) {
 		t.Fatalf("WatchList() error = %v", err)
 	}
 	collectStepCommands(t, cmds, 1)
-	if !strings.Contains(out, "watches:") || !strings.Contains(out, "  [1] $a = 7") {
+	if !strings.Contains(out, "watches:") || !strings.Contains(out, "  [1] $a = (int) 7") {
 		t.Fatalf("WatchList = %q; want evaluated watch", out)
 	}
 }
@@ -3404,7 +3404,7 @@ func TestWatchValueTruncated(t *testing.T) {
 		t.Fatalf("step() error = %v", err)
 	}
 	collectStepCommands(t, cmds, 2)
-	want := "  [1] $s = " + strings.Repeat("x", maxWatchValueBytes) + "…"
+	want := "  [1] $s = (string) " + strings.Repeat("x", maxWatchValueBytes) + "…"
 	if !strings.Contains(out, want) {
 		t.Fatalf("step output = %q; want the watch value cut at %d bytes with an ellipsis", out, maxWatchValueBytes)
 	}
@@ -3613,7 +3613,7 @@ func TestStepReportsFatalErrorShutdown(t *testing.T) {
 	}
 	go eng.respondTo("eval -i 3 -- "+base64.StdEncoding.EncodeToString([]byte("10"))+"\x00",
 		`<response command="eval"><property type="int">10</property></response>`)
-	if got, err := s.Eval("10"); err != nil || got != "10" {
+	if got, err := s.Eval("10"); err != nil || got != "(int) 10" {
 		t.Fatalf("Eval() = %q, %v; want 10 during shutdown", got, err)
 	}
 }

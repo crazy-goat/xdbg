@@ -75,7 +75,7 @@ func TestEvalSendsBase64AndDecodesResult(t *testing.T) {
 	if command := <-response; command != `eval -i 1 -- c3RydG91cHBlcigieCIp` {
 		t.Fatalf("engine got %q", command)
 	}
-	if err != nil || out != "abc" {
+	if err != nil || out != "(string) abc" {
 		t.Fatalf("Eval() = %q, %v", out, err)
 	}
 }
@@ -319,11 +319,11 @@ func TestToolsShowValueMarkers(t *testing.T) {
 			}
 			line := "$v (" + tc.typ + ") = " + tc.marker
 			check("context", "context_get", line+"\n", func(s *session) (string, error) { return s.Context(0, 0) })
-			check("eval", "eval", tc.marker, func(s *session) (string, error) { return s.Eval("$v") })
+			check("eval", "eval", "("+tc.typ+") "+tc.marker, func(s *session) (string, error) { return s.Eval("$v") })
 			check("property_get", "property_get", line, func(s *session) (string, error) {
 				return s.PropertyGet("$v", 0, 0, defaultMaxDepth, 4096, 0)
 			})
-			check("watch_list", "eval", "watches:\n  [1] $v = "+tc.marker, func(s *session) (string, error) {
+			check("watch_list", "eval", "watches:\n  [1] $v = ("+tc.typ+") "+tc.marker, func(s *session) (string, error) {
 				s.watches = []watch{{id: 1, expr: "$v"}}
 				return s.WatchList()
 			})
@@ -794,4 +794,47 @@ func TestPropertyGetStaysOnItsConnection(t *testing.T) {
 		t.Fatalf("PropertyGet = %v; want no active session", err)
 	}
 	assertNoCommands(t, commands)
+}
+
+// eval and watches show the type, as context does (issue #165). Without it the
+// string "42" and the integer 42 look the same.
+func TestEvalAndWatchesShowType(t *testing.T) {
+	for _, tc := range []struct{ name, prop, want string }{
+		{"string", `<property type="string" size="2">42</property>`, "(string) 42"},
+		{"status text", `<property type="string" size="11">state=break</property>`, "(string) state=break"},
+		{"cut string", `<property type="string" size="20">abc</property>`, "(string) abc (20 bytes, showing 3)"},
+		{"int", `<property type="int">42</property>`, "(int) 42"},
+		{"array", `<property type="array" children="1" numchildren="3"></property>`, "(array) array {3 children}"},
+		{"null", `<property type="null"></property>`, "(null) null"},
+		{"object", `<property type="object" classname="Foo" children="1" numchildren="2"></property>`, "(object Foo) object Foo {2 children}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := xmlProlog + `<response command="eval" transaction_id="1">` + tc.prop + `</response>`
+
+			s, eng := newActiveSession(t, "break")
+			response := eng.answer(reply)
+			out, err := s.Eval("$v")
+			<-response
+			if err != nil || out != tc.want {
+				t.Fatalf("Eval() = %q, %v; want %q", out, err, tc.want)
+			}
+
+			s, eng = newActiveSession(t, "break")
+			response = eng.answer(reply)
+			s.watches = []watch{{id: 1, expr: "$v"}}
+			out, err = s.WatchList()
+			<-response
+			// A watch line has no size note.
+			want := "watches:\n  [1] $v = " + strings.TrimSuffix(tc.want, " (20 bytes, showing 3)")
+			if err != nil || out != want {
+				t.Fatalf("WatchList() = %q, %v; want %q", out, err, want)
+			}
+		})
+	}
+}
+
+func TestFormatLocalsEmptyFrame(t *testing.T) {
+	if got, want := formatLocals(nil), "locals: (no variables)"; got != want {
+		t.Fatalf("formatLocals(nil) = %q; want %q", got, want)
+	}
 }
