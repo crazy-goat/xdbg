@@ -70,23 +70,26 @@ func newMCP(s *session) *mcpServer {
 	t := []mcpTool{
 		{"status", "Current debug session state and location.", obj(nil)},
 		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
-			"file":          prop("string", "host path, e.g. src/Foo/Bar.php"),
-			"line":          map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
-			"condition":     prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
-			"hit_value":     map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
-			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "default": ">=", "description": "how to compare the hit count; default >= when hit_value is set. With a condition, only hits where the condition is true count."},
+			"file":      prop("string", "host path, e.g. src/Foo/Bar.php"),
+			"line":      map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
+			"condition": prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
+			"hit_value": map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
+			// No "default" key in the hit_condition schemas: >= applies only with
+			// hit_value. A client that fills schema defaults into a call would send
+			// hit_condition alone, and xdbg refuses that call.
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
 		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet.", obj(map[string]any{
 			"exception":     prop("string", "exception class name (subclasses match), * for all exceptions and PHP errors, or a PHP error type such as Warning, Notice, Deprecated or Fatal error"),
 			"hit_value":     map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
-			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "default": ">=", "description": "how to compare the hit count; default >= when hit_value is set."},
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value."},
 		}, "exception")},
 		{"set_function_breakpoint", "Set a breakpoint on a function or method call or return. Stops when the function is called (on: call, default) or returns (on: return). `function` is a function or method name, for example f or bar; Foo::bar is also accepted and is split into class Foo and method bar. Use `class` for an instance or static method. On a return stop, the return value is shown on a return_value= line only when the caller uses the result. Quirks: conditions are ignored on call and return breakpoints, so there is no condition parameter (use hit_value, or a conditional line breakpoint inside the function); function and method names are not validated, so a typo gives a breakpoint that never stops; at a return stop, location is the caller line while stack frame 0 is the function. Works live and queued like set_breakpoint. Reports DBGp errors.", obj(map[string]any{
 			"function":      prop("string", "function or method name, e.g. f or bar; Foo::bar is also accepted and is split into class Foo and method bar"),
 			"class":         prop("string", "class name for an instance or static method, e.g. Foo"),
 			"on":            map[string]any{"type": "string", "enum": []string{"call", "return"}, "default": "call", "description": "stop on call (default) or on return; on return the return value is shown when the caller uses it"},
 			"hit_value":     map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
-			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "default": ">=", "description": "how to compare the hit count; default >= when hit_value is set."},
+			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value."},
 		}, "function")},
 		{"breakpoint_list", "List engine, queued, and rejected breakpoints (host paths). Safe with or without an active session.", obj(nil)},
 		{"breakpoint_remove", "Remove a breakpoint by engine id or local handle (e.g. q1). Use the handle from set_breakpoint or breakpoint_list to remove queued breakpoints without a session. Engine errors leave the local queue unchanged.", obj(map[string]any{"id": prop("string", "engine id or local handle (e.g. q1)")}, "id")},

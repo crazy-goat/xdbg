@@ -136,33 +136,30 @@ func TestBreakpointSchemasAcceptZeroHitValue(t *testing.T) {
 // mcp.go, multi.go, httpreq.go and session.go.
 func TestSchemaDefaultsAndLimits(t *testing.T) {
 	want := map[string]string{
-		"request.method":                         "default=GET",
-		"request.timeoutMs":                      "default=15000",
-		"request_from_files.method":              "default=GET",
-		"request_from_files.timeoutMs":           "default=15000",
-		"listen.timeoutMs":                       "default=30000",
-		"run_command.timeoutMs":                  "default=30000",
-		"run.locals":                             "default=false",
-		"step_into.locals":                       "default=false",
-		"step_over.locals":                       "default=false",
-		"step_out.locals":                        "default=false",
-		"set_breakpoint.line":                    "minimum=1",
-		"set_breakpoint.hit_value":               "minimum=0",
-		"set_breakpoint.hit_condition":           "default=>=",
-		"set_exception_breakpoint.hit_value":     "minimum=0",
-		"set_exception_breakpoint.hit_condition": "default=>=",
-		"set_function_breakpoint.on":             "default=call",
-		"set_function_breakpoint.hit_value":      "minimum=0",
-		"set_function_breakpoint.hit_condition":  "default=>=",
-		"run_to_line.line":                       "minimum=1",
-		"context.stackDepth":                     "default=0",
-		"context.context":                        "default=0 minimum=0 maximum=2",
-		"property_get.stackDepth":                "default=0",
-		"property_get.page":                      "default=0 minimum=0",
-		"property_get.depth":                     "default=1 minimum=0 maximum=5",
-		"property_get.maxData":                   "default=4096 minimum=0",
-		"property_get.context":                   "default=0 minimum=0 maximum=2",
-		"session_select.session":                 "minimum=1",
+		"request.method":                     "default=GET",
+		"request.timeoutMs":                  "default=15000",
+		"request_from_files.method":          "default=GET",
+		"request_from_files.timeoutMs":       "default=15000",
+		"listen.timeoutMs":                   "default=30000",
+		"run_command.timeoutMs":              "default=30000",
+		"run.locals":                         "default=false",
+		"step_into.locals":                   "default=false",
+		"step_over.locals":                   "default=false",
+		"step_out.locals":                    "default=false",
+		"set_breakpoint.line":                "minimum=1",
+		"set_breakpoint.hit_value":           "minimum=0",
+		"set_exception_breakpoint.hit_value": "minimum=0",
+		"set_function_breakpoint.on":         "default=call",
+		"set_function_breakpoint.hit_value":  "minimum=0",
+		"run_to_line.line":                   "minimum=1",
+		"context.stackDepth":                 "default=0",
+		"context.context":                    "default=0 minimum=0 maximum=2",
+		"property_get.stackDepth":            "default=0",
+		"property_get.page":                  "default=0 minimum=0",
+		"property_get.depth":                 "default=1 minimum=0 maximum=5",
+		"property_get.maxData":               "default=4096 minimum=0",
+		"property_get.context":               "default=0 minimum=0 maximum=2",
+		"session_select.session":             "minimum=1",
 	}
 	for name := range sessionTools {
 		want[name+".session"] = "default=0 minimum=0"
@@ -937,5 +934,55 @@ func TestSetFunctionBreakpointToolCall(t *testing.T) {
 	want := "function breakpoint queued return Foo::bar (applied on next session)"
 	if got := fmt.Sprint(res["content"]); !strings.Contains(got, want) {
 		t.Fatalf("set_function_breakpoint content = %q; want %q", got, want)
+	}
+}
+
+// A client can fill the schema defaults into the arguments. Such a call must do
+// the same as a call without them. No engine connects here, so this covers the
+// argument checks and the work that needs no engine.
+func TestSchemaDefaultsDoNotChangeACall(t *testing.T) {
+	required := map[string]any{
+		"file": "a.php", "line": 1.0, "exception": "*", "function": "f", "id": "q1",
+		"url": "http://127.0.0.1:1/", "command": "c", "expression": "1", "name": "$a", "value": "1",
+	}
+	call := func(name string, args map[string]any) string {
+		s := newSession("/l", "/d")
+		s.dbgAddr = "256.0.0.1:0" // the listener fails, so no call waits for an engine
+		s.containerExec = "true"
+		s.statusCmd, s.enableCmd, s.disableCmd = "status", "enable", "disable"
+		text, err := newMCP(s).call(name, args)
+		return fmt.Sprintf("text=%q err=%v", text, err)
+	}
+	for _, tool := range allTools() {
+		bare, filled := map[string]any{}, map[string]any{}
+		names, ok := tool.InputSchema["required"].([]string)
+		if !ok && tool.InputSchema["required"] != nil {
+			t.Fatalf("%s: required = %#v", tool.Name, tool.InputSchema["required"])
+		}
+		for _, name := range names {
+			if required[name] != nil {
+				bare[name], filled[name] = required[name], required[name]
+			}
+		}
+		defaults := map[string]any{}
+		for name, p := range tool.InputSchema["properties"].(map[string]any) {
+			if v, ok := p.(map[string]any)["default"]; ok {
+				defaults[name] = v
+			}
+		}
+		if len(defaults) == 0 {
+			continue
+		}
+		// Through JSON, so that the values have the types that a client sends.
+		raw, err := json.Marshal(defaults)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &filled); err != nil {
+			t.Fatal(err)
+		}
+		if want, got := call(tool.Name, bare), call(tool.Name, filled); got != want {
+			t.Errorf("%s with the defaults %s:\n got %s\nwant %s", tool.Name, raw, got, want)
+		}
 	}
 }

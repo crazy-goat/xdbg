@@ -611,7 +611,7 @@ Optional filters:
   the expression with `xdbg_eval` during a break instead. xdbg adds a warning
   line to the reply when a condition is set.
 - `hit_value` is a hit count to compare with (at least 0). 0 is the same as no hit filter. `hit_condition` is
-  `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when `hit_value` is set.
+  `>=`, `==`, or `%`. When `hit_value` is set, xdbg uses `>=` if you give no `hit_condition`.
   With a condition, only the hits where the condition is true count. A
   `hit_condition` without `hit_value` is rejected.
 
@@ -628,8 +628,9 @@ example `RuntimeException` also stops on `MyEx extends RuntimeException`. Use
 `Fatal error` to stop only on uncaught exceptions. Caught and uncaught
 exceptions look the same and both stop at the throw point. There is no
 condition filter. `hit_value` is a hit count to compare with (at least 0). 0 is the same as no hit filter.
-`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
-`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
+`hit_condition` is `>=`, `==`, or `%`. When `hit_value` is set, xdbg uses `>=`
+if you give no `hit_condition`. A `hit_condition` without `hit_value` is
+rejected. Both work like in `xdbg_set_breakpoint`.
 The tool works live and queued like `xdbg_set_breakpoint`. An empty
 `exception` returns `exception required`. A live breakpoint returns
 `exception breakpoint set id=<id> <name> (subclasses match; caught and uncaught both stop at the throw point)`.
@@ -652,8 +653,9 @@ at the end of the function; Xdebug shows the return value on a
 `return_value=(<type>) <value>` line only when the caller uses the result.
 When the caller discards the result, there is no `return_value=` line.
 `hit_value` is a hit count to compare with (at least 0). 0 is the same as no hit filter.
-`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
-`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
+`hit_condition` is `>=`, `==`, or `%`. When `hit_value` is set, xdbg uses `>=`
+if you give no `hit_condition`. A `hit_condition` without `hit_value` is
+rejected. Both work like in `xdbg_set_breakpoint`.
 There is no `condition` parameter: Xdebug ignores conditions on call and
 return breakpoints. Use `hit_value`, or a conditional line breakpoint inside
 the function. Function and method names are not validated: a typo gives a
