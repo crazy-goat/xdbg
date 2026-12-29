@@ -225,6 +225,48 @@ func TestAutoRunPauseKeepsSession(t *testing.T) {
 	}
 }
 
+// A pause that got no reply in time can still stop the script, and a refused
+// pause does not cancel an earlier one: xdbg keeps the session in both cases.
+func TestAutoRunPauseStillCounts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first, second string // success of the reply; "" = no reply
+	}{
+		"no reply":                  {"", "-"},
+		"refused after an accepted": {"1", "0"},
+		"refused after no reply":    {"", "0"},
+		"no reply after a refused":  {"0", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newMultiSession(t, 1, false)
+			addr, result := listen(t, s)
+			a := dialMulti(t, addr, "a.php")
+			cmd := a.next("run")
+			for _, success := range []string{tc.first, tc.second} {
+				if success == "-" {
+					continue
+				}
+				paused := callAsync(func() (string, error) { return s.step("break", false) })
+				tx := a.next("break")
+				want := "error: break: no response within 500ms"
+				if success != "" {
+					a.reply(tx, `<response command="break" success="`+success+`"/>`)
+					want = pauseSent
+				}
+				if success == "0" {
+					want = `error: the engine did not accept break (success="0")`
+				}
+				if got := await(t, paused); got != want {
+					t.Fatalf("pause = %q; want %q", got, want)
+				}
+			}
+			a.breakAt(cmd, "a.php", "5")
+			if got, want := await(t, result), "state=break\nlocation=/l/a.php:5\nbreakpoints=0"; got != want {
+				t.Fatalf("listen = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
 // A command that outlasts its lost connection is not reported as completed.
 func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
 	s := newMultiSession(t, 1, false)

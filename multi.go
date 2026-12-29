@@ -817,7 +817,7 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 // caused the stop. A breakpoint that was set during the run is in the pending
 // list, and applyQueued sets it in c before the stop is reported.
 func (s *session) keepStop(c *engineConn) bool {
-	if c.pauseStop.Load() {
+	if c.pauses.Load() > 0 {
 		return true
 	}
 	s.mu.Lock()

@@ -421,11 +421,12 @@ does not wait.
 | The script at the end of the call | `request` and `run_command` result (`… fired;`) | `listen` result |
 |---|---|---|
 | Ended | `request fired; script ran to completion`, or the command output | `state=no session` |
+| Stopped, and xdbg keeps the session (see below) | `… fired; session paused at <file>:<line> — call run/step to drive` | `state=break` and the location |
 | Still runs | `… fired; session still running — check status` | `state=running` |
 | The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 | `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 
-In the last two cases, `run_command` also returns the command output.
+When the connection closed first, or `stop` or `detach` ended the session, `run_command` also returns the command output.
 
 xdbg does not close the connection of a script that still runs. The script, the
 HTTP request and the command continue. When the script ends, xdbg closes the
@@ -439,7 +440,9 @@ At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
 session when a breakpoint was set during the run, so that the breakpoint takes
 effect in this session, or when `xdbg_pause` caused the stop. Without a
 breakpoint and without pause, xdbg drops the session at the stop, so that the
-request is not left blocked.
+request is not left blocked. A kept session blocks its request or command until
+you continue or end the session. If no xdbg call waits at that time, `xdbg_status`
+shows the stop. Then use `xdbg_run`, `xdbg_stop` or `xdbg_detach`.
 
 ### Breakpoints set during a run
 
@@ -1185,7 +1188,7 @@ another command and the wait for the reply to `break`. Then it returns an error:
 - `break: not sent within 500ms: the engine did not read it`. xdbg sent nothing,
   and the connection stays.
 - `break: no response within 500ms`. The connection stays, and a pending `run`
-  continues.
+  continues. The engine can read the command later and stop the script then.
 
 If xdbg writes only a part of the `break` command, it drops the connection.
 

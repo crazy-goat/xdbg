@@ -215,7 +215,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    ```json
    {"timeoutMs": 60000}
    ```
-   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), or the error `no engine connected within <timeout>`.
+   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), `state=break` (no breakpoints were set at the start; the script stopped and xdbg keeps the session), or the error `no engine connected within <timeout>`.
 5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call if your client supports concurrent calls. An MCP client may serialize calls, so do not rely on another xdbg tool answering while `listen` waits:
    ```bash
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
@@ -260,7 +260,8 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
   effects of the script before you run it again.
 - At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
   session when a breakpoint was set during the run or when `pause` caused the
-  stop. Drive it with `run` or a step, and end it with `stop` or `detach`.
+  stop. The request or command stays blocked until you continue or end the
+  session. Drive it with `run` or a step, and end it with `stop` or `detach`.
   Without a breakpoint and without pause, xdbg drops the session at the stop.
 
 ## Sub-requests and parallel processes (several sessions)
