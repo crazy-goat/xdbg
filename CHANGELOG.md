@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A tool now returns an error when a required argument is missing or `null`, and the tool does nothing. Before, xdbg read a missing argument as an empty value: `property_set` without `value` set the variable to an empty string (#242)
 
 ### Fixed
+- `stop` and `detach` now show the error of the engine on a second line when the engine answers with one, so the caller sees why the session ended. The first line stays `stopped` or `detached` (#223)
 - xdbg now keeps the session of a script that started without breakpoints at a stop when a breakpoint was set during the run, for example when the script stops at `xdebug_break()`, and when `pause` caused the stop. The breakpoint is set in that session. Before, xdbg dropped the session at that stop and the breakpoint waited for the next session. The `note:` text of the set reply changed (#227)
 
 ## [0.6.0] - 2026-12-29

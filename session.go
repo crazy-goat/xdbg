@@ -2568,6 +2568,12 @@ func (s *session) end(id int, name, done string) (string, error) {
 	r, _, err := c.send(name, "", controlTimeout)
 	if err != nil {
 		log.Printf("%s: %v", name, err) // best-effort: the engine may be mid-run
+		// An answer that carries an error says why the session ended, and the
+		// caller sees it as a second line (#223). Without an answer, the note
+		// below says it instead.
+		if r != nil {
+			done += "\n" + truncateBytes(escapeLine(err.Error()), 200)
+		}
 	}
 	// Without a response, nothing confirms what the script does now.
 	c.mu.Lock()

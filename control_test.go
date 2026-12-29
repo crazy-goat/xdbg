@@ -37,6 +37,38 @@ func within(t *testing.T, ch <-chan string) string {
 	}
 }
 
+// TestStopAndDetachShowTheEngineError covers an engine that answers the
+// control command with an error: the caller sees the reason on a second line,
+// and the first line stays the same (#223).
+func TestStopAndDetachShowTheEngineError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*session) (string, error)
+		done string
+	}{
+		{"stop", (*session).Stop, "stopped"},
+		{"detach", (*session).Detach, "detached"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, eng := newActivePipe(t)
+			answerSequence(eng, func(cmd string) string {
+				return `<response command="` + tc.name + `" status="error"><error code="1"><message>the engine refused</message></error></response>`
+			}, 1)
+			out, err := tc.call(s)
+			if err != nil {
+				t.Fatalf("%s() error: %v", tc.name, err)
+			}
+			want := tc.done + "\n" + tc.name + " error 1: the engine refused"
+			if out != want {
+				t.Errorf("%s() = %q; want %q", tc.name, out, want)
+			}
+			if s.cur != nil && s.cur.live() {
+				t.Error("the connection is still live")
+			}
+		})
+	}
+}
+
 func TestStopAndDetachWithBlockedWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -155,7 +187,7 @@ func TestStopAndDetachReplyWithoutAnswer(t *testing.T) {
 		{"silent", false, false, "", "stopped" + noAnswerNote},
 		{"silent after the end of the script", true, false, "", "stopped"},
 		{"no live connection", false, true, "", "stopped"},
-		{"engine error", false, false, `<response command="stop"><error code="4"/></response>`, "stopped"},
+		{"engine error", false, false, `<response command="stop"><error code="4"><message>the engine refused</message></error></response>`, "stopped\nstop error 4: the engine refused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, eng := newActivePipe(t)
