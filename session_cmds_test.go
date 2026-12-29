@@ -167,7 +167,8 @@ func TestSetBreakpointValidation(t *testing.T) {
 	}{
 		{bp{file: "a.php", line: 3, hitValue: 3, hitCond: "<"}, "hit_condition must be one of >=, ==, %"},
 		{bp{file: "a.php", line: 3, hitCond: "=="}, "hit_condition needs hit_value"},
-		{bp{file: "a.php", line: 3, hitValue: -1}, "hit_value must be >= 1"},
+		{bp{file: "a.php", line: 3, hitValue: 0, hitCond: ">="}, "hit_condition needs hit_value"},
+		{bp{file: "a.php", line: 3, hitValue: -1}, "hit_value must be >= 0"},
 	} {
 		if _, err := s.SetBreakpoint(tc.b); err == nil || err.Error() != tc.err {
 			t.Errorf("SetBreakpoint(%+v) error = %v; want %q", tc.b, err, tc.err)
@@ -175,6 +176,15 @@ func TestSetBreakpointValidation(t *testing.T) {
 	}
 	if len(s.pending) != 0 {
 		t.Fatalf("invalid input must not queue a breakpoint: %+v", s.pending)
+	}
+}
+
+// The schema has minimum 0 for hit_value: 0 is no hit filter.
+func TestSetBreakpointAcceptsZeroHitValue(t *testing.T) {
+	s := newSession("/l", "/d")
+	out, err := s.SetBreakpoint(bp{file: "a.php", line: 3, hitValue: 0})
+	if err != nil || out != "breakpoint queued q1 /l/a.php:3 (applied on next session)" {
+		t.Fatalf("SetBreakpoint() = %q, %v", out, err)
 	}
 }
 
