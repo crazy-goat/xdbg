@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- A tool call with an unknown argument now returns an error, and the tool does nothing. Before, xdbg ignored the argument (#189)
+- **This can break a client that sends extra fields in `arguments`.** (#189)
+- Fields of `params`, such as `_meta`, still work (#189)
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

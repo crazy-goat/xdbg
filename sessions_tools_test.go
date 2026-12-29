@@ -124,7 +124,13 @@ func TestBreakpointToolsWithSession(t *testing.T) {
 		"watch_add":        "watch_add takes no session: watches are global; call it again without session",
 		"sessions_list":    "sessions_list takes no session; call it again without session",
 	} {
-		args := map[string]any{"session": float64(2), "file": "c.php", "line": float64(1), "expression": "$a"}
+		args := map[string]any{"session": float64(2)}
+		switch tool {
+		case "set_breakpoint":
+			args["file"], args["line"] = "c.php", float64(1)
+		case "watch_add":
+			args["expression"] = "$a"
+		}
 		if _, err := m.call(tool, args); err == nil || err.Error() != want {
 			t.Errorf("%s = %v", tool, err)
 		}
