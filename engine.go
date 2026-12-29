@@ -72,6 +72,7 @@ type engineConn struct {
 	excCode  string // DBGp error code of the exception or PHP error, if any
 	excMsg   string // exception or PHP error message
 	shutdown bool   // stopped on "Fatal error"; stack and context are unavailable
+	finished bool   // the engine reported the end of the script
 	lastRun  string // result of a run or step that returned early; status shows it once
 	dropped  bool   // the connection ended; a replaced one is only closed
 	fileuri  string // script of <init>
@@ -127,6 +128,21 @@ func newEngineConn(s *session, conn net.Conn) *engineConn {
 
 // live reports whether the connection is neither dropped nor replaced.
 func (c *engineConn) live() bool { return c.conn != nil && !c.closed.Load() }
+
+// unfinished says why the end of the script of an ended session is unknown. It
+// returns "" when the engine reported that end.
+func (c *engineConn) unfinished() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.finished:
+		return ""
+	case c.ended:
+		return "stop or detach ended the session before the script reported its end"
+	default:
+		return "the Xdebug connection closed before the script reported its end; the script may still run"
+	}
+}
 
 // close closes a live connection.
 func (c *engineConn) close() {
@@ -659,6 +675,7 @@ func (c *engineConn) applyResp(r *xResp) {
 func (c *engineConn) applyRespLocked(r *xResp) {
 	if r.Status != "" {
 		c.state = r.Status
+		c.finished = c.finished || r.Status == "stopping"
 		if r.Status != "break" {
 			c.clearLocationLocked()
 		}

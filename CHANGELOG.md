@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Without breakpoints, the run of the script has no 10 s limit now. `request`, `request_from_files`, `listen` and `run_command` wait for it until their `timeoutMs` ends. Then they report `session still running — check status` (`listen`: `state=running`), and xdbg keeps the connection until the script ends. With `--max-sessions 1`, a new call returns `debug session already active` until then, or until `stop` or `detach` (#182)
+
+### Fixed
+- A script without breakpoints that ran longer than 10 s, or lost its Xdebug connection, is no longer reported as completed. The result now says that the connection closed before the script reported its end (#182)
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

@@ -212,7 +212,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    ```json
    {"timeoutMs": 60000}
    ```
-   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion), or the error `no engine connected within <timeout>`.
+   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), or the error `no engine connected within <timeout>`.
 5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call if your client supports concurrent calls. An MCP client may serialize calls, so do not rely on another xdbg tool answering while `listen` waits:
    ```bash
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
@@ -225,7 +225,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
 ### `listen` blocks until the engine connects
 
 `listen` returns only when Xdebug connects or when `timeoutMs` ends.
-If no breakpoints are queued, the script runs to completion and `listen` returns `state=no session`.
+If no breakpoints are queued, the script runs to completion and `listen` returns `state=no session`. See [Scripts without breakpoints](#scripts-without-breakpoints).
 
 If `listen` returns `no engine connected`, or `run` ends with `state=stopping` without a break:
 - The command ran to completion without hitting the breakpoint (wrong line, wrong file).
@@ -237,6 +237,18 @@ If `listen` returns `no engine connected`, or `run` ends with `state=stopping` w
 Set `timeoutMs` generously for `listen` (e.g. 60000 or 120000). The user may need time to switch terminals and run the command. If `listen` times out, the listener closes and you must call `listen` again before the next launch.
 
 ---
+
+## Scripts without breakpoints
+
+`request`, `request_from_files`, `listen` and `run_command` wait for the script
+until `timeoutMs` ends. Read the result before you report that a script ended.
+
+- `session still running — check status` (`state=running` from `listen`): the
+  script continues. Call `status` until it shows `state=no session`. To wait for
+  the result in one call, set a larger `timeoutMs` next time.
+- `the Xdebug connection closed before the script reported its end`: the result
+  is unknown, and the script may still run. Check its effects before you run it
+  again.
 
 ## Sub-requests and parallel processes (several sessions)
 

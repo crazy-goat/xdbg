@@ -530,7 +530,7 @@ func (s *session) closeLn() {
 // pendingConn is a connection with the <init> packet read, not yet published.
 type pendingConn struct {
 	c        *engineConn
-	deadline time.Time // of the handshake, and of a run without breakpoints
+	deadline time.Time // of the handshake
 	step     string    // the failed step of the handshake
 	err      error     // why it failed
 }
@@ -709,7 +709,7 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 			c.state = "running"
 			c.mu.Unlock()
 			c.seqMu.refuse(errScriptRunning)
-			return func() { s.autoRun(c, attempt, p.deadline, noBreakpoints) }
+			return func() { s.autoRun(c, attempt, noBreakpoints) }
 		}
 		// A new paused session is more useful than a finished one.
 		if !replace && s.cur.currentState() == "stopping" {
@@ -766,19 +766,24 @@ func (s *session) settleAdoptLocked(c *engineConn, attempt *acceptAttempt) {
 // explicitly: after `run` the engine reaches "stopping" (script done) and waits
 // for one more command before it releases the connection — `stop` lets the
 // request return. With breakpoints the session stays when it stops at one.
-func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, deadline time.Time, noBreakpoints bool) {
-	// A run without breakpoints keeps the handshake deadline. With breakpoints
-	// the script has no deadline: it may wait for other sessions.
-	remaining := func() time.Duration {
-		if !noBreakpoints {
-			return 0
-		}
-		return max(time.Until(deadline), time.Millisecond)
+//
+// The run has no deadline: the script can take any time, and a connection that
+// xdbg closed would hide its end. The call that waits for the connection ends at
+// its own limit and reports the script as running.
+func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints bool) {
+	if attempt != nil {
+		// A handshake that ended late leaves the script a short time to finish.
+		limit := time.AfterFunc(max(time.Until(attempt.deadline), commandExitGrace), func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.settleLocked(attempt, c, nil)
+		})
+		defer limit.Stop()
 	}
-	r, _, err := c.send("run", "", remaining())
+	r, _, err := c.send("run", "", 0)
 	switch {
 	case r != nil && r.Status == "stopping":
-		c.send("stop", "", remaining()) //nolint:errcheck // best-effort stop
+		c.send("stop", "", s.handshakeTimeout) //nolint:errcheck // best-effort stop
 		s.dropConn(c)
 	case noBreakpoints || err != nil || r.Status != "break":
 		if err != nil {

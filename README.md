@@ -52,7 +52,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
    again while you inspect a paused script. Between calls, port 9003 is free for
    PhpStorm, browser Xdebug, or any other debugger. With `--max-sessions 1`,
    the port closes when the setup of the first connection ends (with no
-   breakpoints, when the script ends).
+   breakpoints, when the script ends or the call reaches its timeout).
 
 xdbg debugs up to `--max-sessions` connections at once (default 3), see
 [Multiple sessions](#multiple-sessions). Connections over the limit are
@@ -405,6 +405,31 @@ Cost and limits:
 - `--max-sessions 1` debugs one connection at a time, and `xdbg_run` and the
   steps do not open the port.
 
+## Scripts without breakpoints
+
+With no breakpoints set, xdbg runs the script of a new connection to its end.
+This run has no time limit of its own. The 10 s handshake limit does not apply
+to it. `xdbg_request`, `xdbg_request_from_files`, `xdbg_listen` and
+`xdbg_run_command` wait for the script until their `timeoutMs` ends. If the
+handshake ends after that time, they give the script 500 ms more. `xdbg_status`
+does not wait.
+
+| The script at the end of the call | `request` and `run_command` result (`… fired;`) | `listen` result |
+|---|---|---|
+| Ended | `request fired; script ran to completion`, or the command output | `state=no session` |
+| Still runs | `… fired; session still running — check status` | `state=running` |
+| The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
+| `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end` | `state=no session`, then the same sentence |
+
+In the last two cases, `run_command` also returns the command output.
+
+xdbg does not close the connection of a script that still runs. The script, the
+HTTP request and the command continue. When the script ends, xdbg closes the
+connection, and `xdbg_status` shows `state=no session`. The later result of the
+script is not available. The session stays live until then: with
+`--max-sessions 1`, a new call returns `debug session already active`.
+`xdbg_stop` or `xdbg_detach` ends the session earlier.
+
 ## Tools (`xdbg_*`)
 
 The server registers short tool names (`status`, `set_breakpoint`, …). The MCP
@@ -702,7 +727,9 @@ string→string (a value that is not a string is an error);
 Because the container has `xdebug.start_with_request=yes`, the request makes
 php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
 breakpoints. When no breakpoints are set, the script runs to completion and
-the tool returns `request fired; script ran to completion`. When breakpoints
+the tool returns `request fired; script ran to completion`. A script that still
+runs at `timeoutMs`, or a lost connection, gives a different result (see
+[Scripts without breakpoints](#scripts-without-breakpoints)). When breakpoints
 are set, the tool returns `request fired; session paused at script start —
 call run/step to drive`: the engine waits at the first line of the script.
 Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
@@ -729,7 +756,7 @@ As in `xdbg_request`, names that differ only in case are an error. When the same
 `method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
-With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
+With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`, or one of the other results in [Scripts without breakpoints](#scripts-without-breakpoints).
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
 xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give full paths.
@@ -745,7 +772,8 @@ returns with `state=started`: the script is paused at its start with
 breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
 to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
 With no breakpoints set, the script runs to completion and the tool returns
-`state=no session`. The reply ends with the [script output](#script-output), if
+`state=no session`, or one of the other results in
+[Scripts without breakpoints](#scripts-without-breakpoints). The reply ends with the [script output](#script-output), if
 there is any. If no engine connects within the timeout, it returns the
 error `no engine connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
 own 10s deadline; if it does not finish, the connection is dropped and the
@@ -757,7 +785,8 @@ failing with "debug session already active".
 `timeoutMs` defaults to 30000. Runs the command inside the container (prefixed
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
-is returned. When breakpoints are set, the tool returns `command fired; session
+is returned (see [Scripts without breakpoints](#scripts-without-breakpoints)
+for a script that did not report its end). When breakpoints are set, the tool returns `command fired; session
 paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
 first breakpoint. The command output is not available until the script
 finishes, except for the [script output](#script-output) in later results. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
