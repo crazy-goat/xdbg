@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -257,6 +259,105 @@ func TestDoRequestValidation(t *testing.T) {
 	}
 	if listenerAddr(s) != "" {
 		t.Fatal("validation errors must not open the DBGp listener")
+	}
+}
+
+func TestShownURL(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"http://127.0.0.1:8090/api/foo", "http://127.0.0.1:8090/api/foo"},
+		{"http://user:secret@127.0.0.1/api?token=secret&next=%2Fhome#part", "http://127.0.0.1/api?token&next"},
+		{"http://127.0.0.1/api?token=one&token=two&flag", "http://127.0.0.1/api?token&flag"},
+		{"http://127.0.0.1/api?=secret&x=1", "http://127.0.0.1/api?x"},
+		{"mailto:secret?token=secret", "mailto:"},
+		{"http://[::1?token=secret", ""},
+	} {
+		if got := shownRawURL(tc.raw); got != tc.want {
+			t.Errorf("shownRawURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestDoRequestErrorsHideURLSecrets(t *testing.T) {
+	logs := captureLog(t)
+	s := newRequestTestSession(t)
+	_, err := s.DoRequest("ftp://user:secret@127.0.0.1:1/api?token=secret#part", "GET", nil, "", 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "request failed:") || !strings.Contains(err.Error(), "token") {
+		t.Fatalf("DoRequest error = %v, want the client error with the query name", err)
+	}
+	for _, secret := range []string{"user", "secret", "part"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("DoRequest error = %v, want no %q in it", err, secret)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "request error:") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := logs.String(); !strings.Contains(got, "request error:") || strings.Contains(got, "secret") || strings.Contains(got, "user") {
+		t.Fatalf("log = %q, want the request error without the user info or query value", got)
+	}
+}
+
+// The HTTP client quotes a redirect target that does not parse.
+func TestDoRequestRedirectErrorHidesLocation(t *testing.T) {
+	logs := captureLog(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://[::1/next?token=REDIRECTSECRET")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	s := newRequestTestSession(t)
+	_, err := s.DoRequest(server.URL+"/api?token=QUERYSECRET", "GET", nil, "", 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "the response has an invalid Location header") {
+		t.Fatalf("DoRequest error = %v, want the invalid Location header", err)
+	}
+	if all := err.Error() + logs.String(); !strings.Contains(all, "request error:") || strings.Contains(all, "SECRET") {
+		t.Fatalf("error and log = %q, want the request error without a secret", all)
+	}
+}
+
+func TestShownRequestErrorKeepsCause(t *testing.T) {
+	err := shownRequestError(&url.Error{Op: "Get", URL: "http://h/?t=SECRET", Err: context.DeadlineExceeded})
+	var urlErr *url.Error
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &urlErr) || !urlErr.Timeout() || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("shownRequestError() = %v, want the same cause without the query value", err)
+	}
+}
+
+func TestDoRequestBuildErrorHidesURL(t *testing.T) {
+	s := newHTTPSession()
+	for _, call := range []func(string) (string, error){
+		func(raw string) (string, error) { return s.DoRequest(raw, "GET", nil, "", time.Second) },
+		func(raw string) (string, error) { return s.DoRequestFromFiles(raw, "GET", "", "", time.Second) },
+	} {
+		_, err := call("http://user:secret@[::1/api?token=secret")
+		if err == nil || !strings.Contains(err.Error(), "request build: invalid URL") {
+			t.Fatalf("error = %v, want a request build error that does not show the URL", err)
+		}
+		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "user") {
+			t.Fatalf("error = %v, want no part of the URL in it", err)
+		}
+	}
+}
+
+func TestDoRequestCompletedLogHidesURLSecrets(t *testing.T) {
+	logs := captureLog(t)
+	s := newHTTPSession()
+	server, _ := newAppServer(t, s)
+	raw := strings.Replace(server.URL, "http://", "http://user:secret@", 1) + "/api?token=secret#part"
+	if _, err := s.DoRequest(raw, "GET", nil, "", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "request completed:") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := logs.String()
+	if !strings.Contains(got, "request completed: GET "+server.URL+"/api?token -> 200 OK") {
+		t.Fatalf("log = %q, want the completed request with the query name only", got)
+	}
+	if strings.Contains(got, "secret") || strings.Contains(got, "user") || strings.Contains(got, "part") {
+		t.Fatalf("log = %q, want no user info, query value or fragment in it", got)
 	}
 }
 
