@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `run_command` output is now limited to its last 64 KiB, also when the command succeeds. Earlier output is dropped and the reply says so (#94)
 
 ### Fixed
+- An engine that closes the connection during the DBGp setup commands is no longer reported as a successful connection. `listen`, `request` and `run_command` return the error, and `status` shows `no session` (#110)
 - `set_breakpoint` now shows the host path in its reply, for a queued and for an applied breakpoint, as the other tools do. Before, it showed the container path (#188)
 - The busy-port message no longer names a wrong process: only a line of `lsof` whose address ends in the port counts. BusyBox `lsof` (Alpine), which lists every open file, and `lsof` warnings give no name now. A listen address that is a host name is resolved before it is compared (#170). The port stays busy when `lsof` cannot name a holder, while a holder on another address still does not block the bind
 - A DBGp length line that never ends with NUL is now rejected after 20 bytes, so a client cannot grow xdbg's memory without bound. The `session started` log line now cleans control characters from `fileuri`, so a client cannot forge log lines (#180)
