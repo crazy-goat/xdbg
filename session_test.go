@@ -2171,7 +2171,7 @@ func TestRunToLineNeedsPausedSession(t *testing.T) {
 func TestRunToLineHit(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.cur.state = "break"
-	s.pending = []bp{{file: "/d/b.php", line: 2, qid: "q1"}}
+	s.pending = []bp{applied(s, "1", bp{file: "/d/b.php", line: 2, qid: "q1"})}
 	before := append([]bp(nil), s.pending...)
 	cmds := answerSequence(eng, func(cmd string) string {
 		switch {
@@ -4173,8 +4173,10 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 		t.Fatalf("status = %q; want the state of the late reply", got)
 	}
 
-	// run works again.
+	// run works again. It first sets the breakpoint that the engine does not
+	// have yet.
 	resumed := step("run")
+	eng.expect(`breakpoint_set -t line -f "file:///d/a.php" -n 9`, bpReply7)
 	cmd, tx = eng.readCmd()
 	if cmd != "run" {
 		t.Fatalf("engine got %q; want run", cmd)

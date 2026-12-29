@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A command that opens `/dev/tty` stops until its time limit when xdbg runs in a terminal (#173)
 - At the end, xdbg detaches every live session, so that its script runs to its end (#173)
 - `run_command` and `container_*` commands run in their own process group. A timeout or a cancel kills the whole group, so a compound command leaves no child process. A command that ends by itself keeps its background jobs, unless its time limit or a cancel comes while xdbg still reads its output. After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg sends the signal to the group first (#173)
+- A line, exception or function breakpoint that you set while a script runs is now set in that session at its next stop, if the script stops again. xdbg does not keep the session of a script that started without breakpoints at a stop. Before, you had to remove it and set it again. The result of the run or step says so, or says that the engine rejected it. The `note:` text of the set reply changed (#178)
+- With several sessions, `breakpoint_remove` and `breakpoint_clear` now remove the breakpoint from a running session at its next stop. Before, that session kept it (#178)
 - `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
 - **This can break a client that reads the `eval` result as the raw value.** (#165)
 - `return_value` shows the class name of an object, as `context` does, for example `return_value=(object Foo) object Foo {2 children}` (#165)
