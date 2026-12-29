@@ -657,8 +657,9 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 		// cheap check finds something to confirm and name.
 		if probe && mayBeHeld(s.dbgAddr) {
 			holder, err := s.findHolder(s.dbgAddr, deadline)
-			// A stalled lsof cannot clear the suspicion, so the port stays busy.
-			if holder != "" || err != nil {
+			// A stalled lsof, or an lsof that names no holder, cannot clear the
+			// suspicion, so the port stays busy.
+			if holder != "" || err != nil || mayBeHeld(s.dbgAddr) {
 				if time.Now().After(deadline) {
 					return nil, busyError(s.dbgAddr, holder)
 				}
