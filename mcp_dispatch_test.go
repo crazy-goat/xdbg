@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -247,7 +248,14 @@ func TestUnknownArgumentEveryTool(t *testing.T) {
 				t.Errorf("err = %v, want prefix %q", err, want)
 			}
 			all := map[string]any{}
-			for name := range tool.InputSchema["properties"].(map[string]any) {
+			props := tool.InputSchema["properties"].(map[string]any)
+			required, _ := tool.InputSchema["required"].([]string)
+			for name := range props {
+				// A required argument needs a value of its own type; the rest can be null.
+				if slices.Contains(required, name) {
+					all[name] = argValue(props[name].(map[string]any))
+					continue
+				}
 				all[name] = nil
 			}
 			if err := m.checkArgs(tool.Name, all); err != nil {
