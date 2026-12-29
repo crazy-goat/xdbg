@@ -106,16 +106,18 @@ func (o *commandOutput) Write(p []byte) (int, error) {
 func (o *commandOutput) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.stringLocked()
+	return o.textLocked(o.buf)
 }
 
 // show is String for the result of a call that returns while the command still
-// runs: a later report starts after this output.
+// runs: a later report starts after this output. An incomplete UTF-8 character
+// at the end waits for that report.
 func (o *commandOutput) show() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.seen = o.total
-	return o.stringLocked()
+	end := incompleteRune(o.buf)
+	o.seen = o.total - (len(o.buf) - end)
+	return o.textLocked(o.buf[:end])
 }
 
 // takeUnseen returns the output that no result has shown as a result block, or
@@ -142,8 +144,9 @@ func (o *commandOutput) takeUnseen() string {
 	return out.String()
 }
 
-func (o *commandOutput) stringLocked() string {
-	out := string(o.buf)
+// textLocked is buf, a part of o.buf, as the text of a result.
+func (o *commandOutput) textLocked(buf []byte) string {
+	out := string(buf)
 	if o.dropped {
 		out = strings.ToValidUTF8(out, "")
 	}
@@ -3078,15 +3081,16 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		select {
 		case <-done:
 		case <-time.After(s.commandDoneWait):
-			shown := late.out.show()
-			if s.keepCommand(late) {
-				if note != "" {
-					return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, shown), nil
-				}
-				return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", shown), nil
-			}
-			<-done // it ended at the limit
 		}
+		// keepCommand alone says whether the command still runs: it can end
+		// at the limit.
+		if shown := late.out.show(); s.keepCommand(late) {
+			if note != "" {
+				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, shown), nil
+			}
+			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", shown), nil
+		}
+		<-done
 		r := result
 		if note != "" {
 			if r.err != nil {

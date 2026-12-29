@@ -932,6 +932,11 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 				c.awaited = false // the result has the end of the script
 			}
 			c.mu.Unlock()
+			// The connection dropped under the claim, and this result does
+			// not say so.
+			if err == nil && c.awaited && !c.live() && c.claims == 0 {
+				s.keepReportLocked(c)
+			}
 			done <- result{out, err}
 			return
 		}
@@ -956,7 +961,6 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 			if c.live() && c.answered.Load() == answered {
 				abandoned = true
 				c.claims--
-				c.awaited = true
 				defer s.mu.Unlock()
 				return fmt.Sprintf("session %d still running; %s\nsession %d can wait for session %d: run session %d until its script finishes, then call stop with session=%d",
 					c.id, s.pausedNoteLocked(w.conn), c.id, w.conn.id, w.conn.id, w.conn.id), true, nil
@@ -1113,7 +1117,7 @@ func (s *session) waitText(what string, c *engineConn, state string) string {
 // A script or a command can end after the call that started it. The next status
 // shows such an end once. session.repMu guards the lists. It is a leaf lock.
 
-// maxReports is how many unread reports xdbg keeps. It drops the oldest one.
+// maxReports is how many unread reports xdbg keeps, see addReportLocked.
 const maxReports = 5
 
 // lateReport is the end of a session or of a run_command command that no
@@ -1156,12 +1160,16 @@ func (s *session) addReport(r lateReport) {
 	s.addReportLocked(r)
 }
 
+// addReportLocked adds r. A full list first loses its oldest report that
+// nobody awaits, and only then its oldest one. s.repMu must be held.
 func (s *session) addReportLocked(r lateReport) {
 	s.reports = append(s.reports, r)
-	if n := len(s.reports) - maxReports; n > 0 {
-		s.reports = slices.Delete(s.reports, 0, n)
-		s.reportsDropped += n
+	if len(s.reports) <= maxReports {
+		return
 	}
+	i := max(0, slices.IndexFunc(s.reports, func(r lateReport) bool { return r.cmd == nil && !r.awaited }))
+	s.reports = slices.Delete(s.reports, i, i+1)
+	s.reportsDropped++
 }
 
 // hasReport reports whether a report of c waits for status.
@@ -1225,7 +1233,7 @@ func (r lateReport) text() string {
 	if cmd := r.cmd; cmd != nil {
 		how := "completed"
 		if cmd.err != nil {
-			how = escapeLine(cmd.err.Error())
+			how = truncateBytes(escapeLine(cmd.err.Error()), 500)
 		}
 		out := fmt.Sprintf("\ncommand_ended: %s: %s", cleanClientText(cmd.name, 200), how)
 		if block := cmd.out.takeUnseen(); block != "" {

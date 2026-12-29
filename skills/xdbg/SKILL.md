@@ -332,6 +332,11 @@ the text that the script printed since the last such result:
   with its unread output, and `command_ended: …` with the new command output of
   `run_command`. `command_running: …` means that the command still runs. xdbg
   keeps 5 unread reports.
+- The same text can show two times. `run` shows the script output of a paused
+  `run_command` session, and `command_ended` shows it again. A PHP child process
+  of the command can have its own `ended: session N` report with the same text.
+- When an outside request connects before the command, `status` does not show
+  the script output of that request.
 - `status` shows `stdout_buffered=N bytes` for unread output and keeps it.
 - `stop` and `detach` show the unread output of the session that they end. The
   first line of the reply stays `stopped` or `detached`.

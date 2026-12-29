@@ -477,10 +477,20 @@ command_ended: bin/console app:import: exit status 1
 - `command_ended: <command>: completed` (or the exit error): that command ended.
   The block has the command output that no result showed. xdbg keeps the last
   64 KiB of command output. A command that xdbg stops has no report.
-- The report of a `run_command` session has no `stdout` block, because the
-  command output has the same text.
-- xdbg keeps 5 unread reports. It drops the oldest one and then shows
-  `reports_dropped=N`.
+- xdbg treats the first connection of `run_command` as the script of the
+  command. The report of that session has no `stdout` block, because the command
+  output usually has the same text. When an outside request connects first, its
+  session is that first connection. Then no report shows its script output.
+- xdbg keeps 5 unread reports. When there are more, it first drops the oldest
+  report that no result announced. Such a report is for a session that no result
+  called running or paused. After that, xdbg drops the oldest report. It then
+  shows `reports_dropped=N`.
+- The same text can show two times, because xdbg cannot match the two streams:
+  - `run` and the steps show the script output of a paused `run_command`
+    session. `command_ended` shows that text again in the command output.
+  - With more than one session, a PHP child process of the command has its own
+    session. Its report can show text that the `run_command` result or
+    `command_ended` also shows.
 
 ### Breakpoints set during a run
 
@@ -979,7 +989,9 @@ call, `xdbg_status` shows its [late result](#late-results). When breakpoints are
 paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
 first breakpoint. The command output is not available until the command ends.
 Then `xdbg_status` shows it ([late results](#late-results)). The
-[script output](#script-output) shows in later results. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
+[script output](#script-output) shows in later results. Thus the same text can
+show two times. The [late results](#late-results) section also describes a child
+process and an outside request that connects first. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 

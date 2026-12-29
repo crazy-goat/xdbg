@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -340,4 +342,179 @@ func (s *session) liveConnsForTest() []*engineConn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.liveConnsLocked()
+}
+
+// lostReportOf is the report of session id whose connection closed.
+func lostReportOf(id int) string {
+	return fmt.Sprintf("\nended: session %d: the connection closed before the script reported its end", id)
+}
+
+// The connection closes after the reply to run, while the call still reads the
+// locals. The result says break, so the status reports the end.
+func TestLateReportOfLossDuringRun(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", true) })
+	a.breakAt(a.next("run"), "a.php", "4")
+	await(t, a.cmds) // the first command for the locals
+	_ = a.conn.Close()
+	if got := await(t, run); !strings.HasPrefix(got, "state=break") {
+		t.Fatalf("run = %q", got)
+	}
+	if got := s.Status(); !strings.HasSuffix(got, lostReportOf(1)) {
+		t.Fatalf("status = %q; want the report", got)
+	}
+}
+
+// A run that returned the end as its error leaves no report.
+func TestNoReportAfterRunSawTheLoss(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.next("run")
+	_ = a.conn.Close()
+	if got := await(t, run); !strings.HasPrefix(got, "error: ") {
+		t.Fatalf("run = %q; want an error", got)
+	}
+	if got := s.Status(); strings.Contains(got, "ended:") {
+		t.Fatalf("status = %q; want no report", got)
+	}
+}
+
+// A run that returned a stop releases its claim: a later loss has a report.
+func TestLateReportAfterRun(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.breakAt(a.next("run"), "a.php", "4")
+	await(t, run)
+	_ = a.conn.Close()
+	statusWith(t, s, lostReportOf(1))
+}
+
+// A run that returned early releases its claim too.
+func TestLateReportAfterEarlyRun(t *testing.T) {
+	s, a := pausedA(t, 3)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	if got := await(t, run); !strings.HasPrefix(got, "session 1 still running") {
+		t.Fatalf("run = %q", got)
+	}
+	_ = a.conn.Close()
+	statusWith(t, s, lostReportOf(1))
+}
+
+// A session that a breakpoint stopped is awaited: its loss has a report also
+// without output. No call of its own waits for this one, which joins during a
+// run.
+func TestLateReportOfLostSessionWithoutOutput(t *testing.T) {
+	s, a := pausedA(t, 3)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	await(t, run)
+	_ = b.conn.Close()
+	statusWith(t, s, lostReportOf(2))
+}
+
+// The call reports another session, and its first one has ended already.
+func TestLateReportOfEndedFirstConnection(t *testing.T) {
+	s := newSession("/l", "/d")
+	_, conn := newPipe(t)
+	first := newEngineConn(s, conn)
+	first.id, first.claims = 1, 1
+	first.close()
+	s.outcome(&acceptAttempt{first: first, conn: s.cur}, false)
+	if got := s.Status(); !strings.HasSuffix(got, lostReportOf(1)) {
+		t.Fatalf("status = %q; want the report", got)
+	}
+}
+
+// listen does not take the reports: the next status shows them.
+func TestListenKeepsReports(t *testing.T) {
+	s, e, run := outlasted(t)
+	e.finishScript(run)
+	waitFor(t, "the report", func() bool { return s.hasReport(s.current()) })
+	addr, result := listen(t, s)
+	b := dialMulti(t, addr, "b.php")
+	b.finishScript(b.next("run"))
+	if got := await(t, result); strings.Contains(got, "ended:") {
+		t.Fatalf("listen = %q; want no report", got)
+	}
+	if got := s.Status(); !strings.Contains(got, completedReport) {
+		t.Fatalf("status = %q; want the report", got)
+	}
+}
+
+// The name and the error of a command cannot add a line, and are not long.
+func TestLateCommandReportText(t *testing.T) {
+	s := newSession("/l", "/d")
+	bad := "x\nstate=forged"
+	s.running = []*lateCommand{{name: "run " + bad, out: &commandOutput{}}}
+	s.addReport(lateReport{cmd: &lateCommand{name: "end " + bad, out: &commandOutput{}, err: errors.New(bad + strings.Repeat("e", 5000))}})
+	got := s.Status()
+	if strings.Contains(got, "\nstate=forged") || !strings.Contains(got, "command_running: run x") || !strings.Contains(got, "command_ended: end x") {
+		t.Fatalf("status = %q", got)
+	}
+	if len(got) > 1000 {
+		t.Fatalf("status has %d bytes", len(got))
+	}
+}
+
+// A character that is split at the end of the shown output comes whole in the
+// report.
+func TestCommandOutputSplitCharacter(t *testing.T) {
+	o := &commandOutput{}
+	_, _ = o.Write([]byte("za\xc5"))
+	if got := o.show(); got != "za" {
+		t.Fatalf("show = %q; want %q", got, "za")
+	}
+	_, _ = o.Write([]byte("\x82 ok\n"))
+	want := "--- command output (6 bytes) ---\n| \u0142 ok\n--- end of command output ---"
+	if got := o.takeUnseen(); got != want {
+		t.Fatalf("takeUnseen = %q; want %q", got, want)
+	}
+}
+
+// A full list loses a report that nobody awaits before any other one.
+func TestLateReportsDropTheUnawaitedFirst(t *testing.T) {
+	s := newSession("/l", "/d")
+	names := func() (got []int) {
+		for _, r := range s.reports {
+			if r.cmd != nil {
+				got = append(got, 0)
+			} else {
+				got = append(got, r.conn.id)
+			}
+		}
+		return got
+	}
+	add := func(id int, awaited bool) {
+		s.addReport(lateReport{conn: &engineConn{id: id}, awaited: awaited})
+	}
+	s.addReport(lateReport{cmd: &lateCommand{}}) // a command counts as awaited
+	add(1, true)
+	add(2, false)
+	add(3, true)
+	add(4, false)
+	for _, step := range []struct {
+		id      int
+		awaited bool
+		want    []int
+	}{
+		{5, true, []int{0, 1, 3, 4, 5}},
+		{6, true, []int{0, 1, 3, 5, 6}},
+		{7, false, []int{0, 1, 3, 5, 6}}, // the new one is the only one not awaited
+		{8, true, []int{1, 3, 5, 6, 8}},  // all awaited: the oldest goes
+	} {
+		add(step.id, step.awaited)
+		if got := names(); !slices.Equal(got, step.want) {
+			t.Fatalf("after %d: reports = %v; want %v", step.id, got, step.want)
+		}
+	}
+	if s.reportsDropped != 4 {
+		t.Fatalf("dropped = %d; want 4", s.reportsDropped)
+	}
 }
