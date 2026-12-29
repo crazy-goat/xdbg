@@ -285,13 +285,36 @@ func TestShutdownWaitsForCommands(t *testing.T) {
 	// Without a session, no detach hides a missing wait.
 	_ = e.conn.Close()
 	waitFor(t, "the end of the session", func() bool { n, _ := live(); return n == 0 })
-	// The kill comes signalGrace after this.
+	// The kill comes signalGrace after this, so a server that ends earlier did
+	// not wait for the command. The process itself can stay visible for a short
+	// time after the kill: it is not a child of xdbg when sh starts it.
+	start := time.Now()
 	s.stopWaits(signalCause{syscall.SIGTERM})
 	eof()
-	if err := syscall.Kill(pids[0], 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("sh after the end of the server: %v; want ESRCH", err)
+	if elapsed := time.Since(start); elapsed < signalGrace {
+		t.Fatalf("the server ended after %s, before the kill of the command", elapsed)
 	}
 	wantNoProcess(t, pids)
+}
+
+// The call that started the command can cancel it before the cause of the end
+// reaches the context of the command. The command still gets the signal.
+func TestSignalReachesCommandThatItsCallCancels(t *testing.T) {
+	s := shutdownSession(t, 1, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, _, _ := s.shellCommand(ctx, `trap "echo >got; exit" TERM; `+pidCommand)
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pids := readPIDs(t, filepath.Join(s.projectDir, "pids"))
+	s.stopWaits(signalCause{syscall.SIGTERM})
+	cancel()
+	_ = c.Wait()
+	wantNoProcess(t, pids)
+	if _, err := os.Stat(filepath.Join(s.projectDir, "got")); err != nil {
+		t.Fatalf("the command did not get the signal: %v", err)
+	}
 }
 
 // Something that does not end must not keep the server alive.
