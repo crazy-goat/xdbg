@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
 ### Added
 - Several debug sessions at once, so that you can debug sub-requests and parallel requests (#45). **This changes behaviour by default**; `--max-sessions 1` keeps one connection at a time.
   - xdbg holds up to `--max-sessions` Xdebug connections (new flag, default 3). A connection that joins while another session is running or paused gets the breakpoints and stops only at one. When the other sessions have all finished their scripts, it pauses at the script start.
