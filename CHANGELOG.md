@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 - The reply of `stop` and `detach` now ends with the `stdout` block when the session has unread script output. The first line stays `stopped` or `detached`. Before, this output was lost (#190)
 - **This can break a client that compares the reply of `stop` or `detach` with `stopped` or `detached`.** (#190)
+- After EOF on stdin, pending calls have 500 ms to finish. Then xdbg stops them, and a stopped call can get no response. Before, xdbg waited until each call ended (#173)
+- After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg exits with code 0. Before, the signal ended the process (#173)
+- A command that opens `/dev/tty` stops until its time limit when xdbg runs in a terminal (#173)
+- At the end, xdbg detaches every live session, so that its script runs to its end (#173)
+- `run_command` and `container_*` commands run in their own process group. A timeout or a cancel kills the whole group, so a compound command leaves no child process. A command that ends by itself keeps its background jobs, unless its time limit or a cancel comes while xdbg still reads its output. After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg sends the signal to the group first (#173)
+- A line, exception or function breakpoint that you set while a script runs is now set in that session at its next stop, if the script stops again. xdbg does not keep the session of a script that started without breakpoints at a stop. Before, you had to remove it and set it again. The result of the run or step says so, or says that the engine rejected it. The `note:` text of the set reply changed (#178)
+- With several sessions, `breakpoint_remove` and `breakpoint_clear` now remove the breakpoint from a running session at its next stop. Before, that session kept it (#178)
 - `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
 - **This can break a client that reads the `eval` result as the raw value.** (#165)
 - `return_value` shows the class name of an object, as `context` does, for example `return_value=(object Foo) object Foo {2 children}` (#165)
@@ -31,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
+- xdbg ends in a short time after EOF on stdin and after `SIGINT`, `SIGTERM` or `SIGHUP`, also with pending calls. It leaves no local command process (#173)
+- A command that exits by itself at the moment of its time limit is no longer reported as stopped by xdbg (#173)
+- When the engine stops after `run` or `step_*` and sends no location, the result and `status` now show `location=-`, not the location of the previous stop (#218)
 - The log and the errors of `request` and `request_from_files` no longer show the user info, the query values or the fragment of the URL. They show the scheme, host, path and query names, and a URL that does not parse is not shown at all (#216)
 - `stop`, `detach` and `pause` no longer wait without a limit for a blocked write of another command. `stop` and `detach` drop the connection after 500 ms (#168)
 - `pause` now returns an error when the engine does not take or answer `break` within 500 ms (#168)

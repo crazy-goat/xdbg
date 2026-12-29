@@ -340,8 +340,10 @@ func TestRawLockedSkipsStreamPackets(t *testing.T) {
 	if err != nil || r == nil || r.Status != "break" || s.cur.state != "break" {
 		t.Fatalf("got %+v, %v, state %q", r, err, s.cur.state)
 	}
-	if s.cur.file != "/l/a.php" || s.cur.line != 3 {
-		t.Fatalf("location = %s:%d; a skipped stream packet must not change it", s.cur.file, s.cur.line)
+	// The real reply is a step reply without a location, so it clears the old one
+	// (#218); the skipped stream must not set its own location instead.
+	if s.cur.file != "" || s.cur.line != 0 {
+		t.Fatalf("location = %s:%d; want the break reply to clear it and the skipped stream not to set it", s.cur.file, s.cur.line)
 	}
 }
 
@@ -420,8 +422,10 @@ func TestRawLockedSkipsWrongTransactionID(t *testing.T) {
 	if s.cur.state == "stopping" {
 		t.Fatalf("state = %q; a wrong transaction_id must not be adopted", s.cur.state)
 	}
-	if s.cur.file != "/l/a.php" || s.cur.line != 3 {
-		t.Fatalf("location = %s:%d; a wrong transaction_id must not change it", s.cur.file, s.cur.line)
+	// The real reply is a step reply without a location, so it clears the old one
+	// (#218); the wrong transaction_id must not set its own location instead.
+	if s.cur.file != "" || s.cur.line != 0 {
+		t.Fatalf("location = %s:%d; want the break reply to clear it and the wrong transaction_id not to set it", s.cur.file, s.cur.line)
 	}
 }
 
@@ -2167,7 +2171,7 @@ func TestRunToLineNeedsPausedSession(t *testing.T) {
 func TestRunToLineHit(t *testing.T) {
 	s, eng := newActivePipe(t)
 	s.cur.state = "break"
-	s.pending = []bp{{file: "/d/b.php", line: 2, qid: "q1"}}
+	s.pending = []bp{applied(s, "1", bp{file: "/d/b.php", line: 2, qid: "q1"})}
 	before := append([]bp(nil), s.pending...)
 	cmds := answerSequence(eng, func(cmd string) string {
 		switch {
@@ -4169,8 +4173,10 @@ func TestStepAtSkippedLimitReportsUnknownState(t *testing.T) {
 		t.Fatalf("status = %q; want the state of the late reply", got)
 	}
 
-	// run works again.
+	// run works again. It first sets the breakpoint that the engine does not
+	// have yet.
 	resumed := step("run")
+	eng.expect(`breakpoint_set -t line -f "file:///d/a.php" -n 9`, bpReply7)
 	cmd, tx = eng.readCmd()
 	if cmd != "run" {
 		t.Fatalf("engine got %q; want run", cmd)

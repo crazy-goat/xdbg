@@ -510,6 +510,15 @@ type session struct {
 	// them, before they use the session.
 	handshakeTimeout time.Duration // see defaultHandshakeTimeout
 	handshakeGrace   time.Duration // see defaultHandshakeGrace
+	// ctx ends when the server ends, see shutdown.go. cmds counts the shell
+	// commands that run; cmdMu orders its Add before the cancel.
+	ctx           context.Context
+	cancel        context.CancelCauseFunc
+	cmdMu         sync.Mutex
+	cmds          sync.WaitGroup
+	eofGrace      time.Duration // see defaultEOFGrace
+	shutdownLimit time.Duration // see defaultShutdownLimit
+
 	// commandDoneWait is how long RunCommand waits for the exit of a command
 	// whose script has ended.
 	commandDoneWait  time.Duration
@@ -554,6 +563,8 @@ func newSession(localRoot, dockerRoot string) *session {
 		setupStepTimeout: setupStepTimeout,
 		handshakeTimeout: defaultHandshakeTimeout,
 		handshakeGrace:   defaultHandshakeGrace,
+		eofGrace:         defaultEOFGrace,
+		shutdownLimit:    defaultShutdownLimit,
 		commandDoneWait:  5 * time.Second,
 		commandWaitDelay: defaultCommandWaitDelay,
 		containerTimeout: defaultContainerTimeout,
@@ -561,6 +572,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		lsofCommand:      lsofCommand,
 	}
 	s.cur = newEngineConn(s, nil)
+	s.ctx, s.cancel = context.WithCancelCause(context.Background())
 	return s
 }
 
@@ -686,6 +698,9 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 	_, port, portErr := net.SplitHostPort(s.dbgAddr)
 	probe := portErr != nil || port != "0"
 	for {
+		if s.ctx.Err() != nil {
+			return nil, errShutdown
+		}
 		// On macOS Go sets SO_REUSEADDR, so net.Listen succeeds even when
 		// another process is listening on an overlapping address (specific vs
 		// wildcard) — we'd open a "ghost" listener that never receives
@@ -872,7 +887,7 @@ func lsofCommand(ctx context.Context, args ...string) *exec.Cmd {
 // running more than s.lsofGrace past deadline.
 func (s *session) findHolder(addr string, deadline time.Time) (string, bool, error) {
 	limit := min(lsofTimeout, max(time.Until(deadline), s.lsofGrace))
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithTimeout(s.ctx, limit)
 	defer cancel()
 	return s.portHolder(ctx, addr)
 }
@@ -1210,7 +1225,7 @@ func (s *session) unlockList() {
 // with several. An id is recorded only while the connection that issued it is
 // still registered. A connection that joins meanwhile gets b here too, and one
 // that is replaced gets it again or leaves it queued. While a script runs, b is
-// only queued for it and note tells the caller why.
+// only queued for it, until applyQueued at its next stop, and note says so.
 func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ error) {
 	s.lockList()
 	defer s.unlockList()
@@ -1268,10 +1283,15 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		if state != "running" && state != "unknown" {
 			continue
 		}
-		if several {
-			note += fmt.Sprintf("\nnote: not set in session %d because its script is running (state=%s)", c.id, state)
-		} else {
-			note += fmt.Sprintf("\nnote: not set in the current session because the script is running (state=%s); to use it there, call breakpoint_remove %s and set it again when the script is paused", state, b.qid)
+		switch {
+		case c.noRestop && several:
+			note += fmt.Sprintf("\nnote: session %d does not get it: its script started without breakpoints, so xdbg does not keep that session at a stop", c.id)
+		case c.noRestop:
+			note += "\nnote: the script started without breakpoints, so xdbg does not keep its session at a stop; the breakpoint waits for the next session"
+		case several:
+			note += fmt.Sprintf("\nnote: session %d gets the breakpoint at its next stop, if its script stops again (state=%s)", c.id, state)
+		default:
+			note += fmt.Sprintf("\nnote: the script is running (state=%s); the current session gets the breakpoint at its next stop, if the script stops again", state)
 		}
 	}
 	s.pending = append(s.pending, b)
@@ -1282,6 +1302,81 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		return b.qid, true, note, nil
 	}
 	return engineID, true, note, nil
+}
+
+// applyQueued brings c up to date with the list. It removes the breakpoints of
+// removeIDs, then sets every one that c has no answer for, such as one that was
+// set while its script ran. It sends nothing unless c is paused. The
+// caller holds c.seqMu for writing and no other lock. It returns the note lines
+// for the result, each after a line break.
+func (s *session) applyQueued(c *engineConn) string {
+	if state := c.currentState(); !c.live() || state != "break" && state != "started" {
+		return ""
+	}
+	c.mu.Lock()
+	removed := c.removeIDs
+	c.removeIDs = nil
+	c.mu.Unlock()
+	var kept strings.Builder
+	for _, id := range removed {
+		if _, _, err := c.send("breakpoint_remove", "-d "+id, 0); err != nil {
+			fmt.Fprintf(&kept, "\nnote: removed breakpoint %s is still set in the engine: %s",
+				escapeLine(id), truncateBytes(escapeLine(err.Error()), 200))
+		}
+	}
+	s.mu.Lock()
+	var queued []bp
+	for _, p := range s.pending {
+		if c.engineBP(p.qid) == (engineBP{}) {
+			queued = append(queued, p)
+		}
+	}
+	s.mu.Unlock()
+	var active []string
+	var rejected strings.Builder
+	for _, p := range queued {
+		r, _, err := c.send("breakpoint_set", p.setArgs(), 0)
+		if r == nil {
+			log.Printf("session %d: breakpoint %s stays queued: %v", c.id, p.qid, err)
+			break
+		}
+		answer := engineBP{id: r.ID}
+		if err != nil {
+			answer = engineBP{err: err.Error()}
+		}
+		// breakpoint_remove and breakpoint_clear take a queued entry without
+		// the gate. They hold s.mu, so the check and the record are one step.
+		s.mu.Lock()
+		listed := slices.ContainsFunc(s.pending, func(q bp) bool { return q.qid == p.qid })
+		if listed {
+			c.setEngineBP(p.qid, answer)
+		}
+		s.mu.Unlock()
+		switch {
+		case !listed && err == nil:
+			if _, _, err := c.send("breakpoint_remove", "-d "+r.ID, 0); err != nil {
+				log.Printf("session %d: removed breakpoint %s is still set: %v", c.id, p.qid, err)
+			}
+		case listed && err != nil:
+			fmt.Fprintf(&rejected, "\nnote: the engine rejected breakpoint %s %s: %s",
+				p.qid, p.describe(s.toHost), truncateBytes(escapeLine(err.Error()), 200))
+		case listed:
+			active = append(active, p.qid)
+		}
+	}
+	if len(active) == 0 {
+		return kept.String() + rejected.String()
+	}
+	return kept.String() + "\nnote: queued breakpoints are active now: " + strings.Join(active, ", ") + rejected.String()
+}
+
+// whenApplied tells when a queued breakpoint takes effect. The note of a running
+// script says it itself.
+func whenApplied(runningNote string) string {
+	if runningNote != "" {
+		return ""
+	}
+	return " (applied on next session)"
 }
 
 func (s *session) SetBreakpoint(b bp) (string, error) {
@@ -1309,7 +1404,7 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s%s", b.qid, b.describe(s.toHost), note, queuedNote), nil
+		return fmt.Sprintf("breakpoint queued %s %s%s%s%s", b.qid, b.describe(s.toHost), whenApplied(queuedNote), note, queuedNote), nil
 	}
 	return fmt.Sprintf("breakpoint set id=%s %s%s%s", id, b.describe(s.toHost), note, queuedNote), nil
 }
@@ -1340,7 +1435,7 @@ func (s *session) SetExceptionBreakpoint(name string, hitValue int, hitCond stri
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("exception breakpoint queued %q (applied on next session)%s", name, queuedNote), nil
+		return fmt.Sprintf("exception breakpoint queued %q%s%s", name, whenApplied(queuedNote), queuedNote), nil
 	}
 	return fmt.Sprintf("exception breakpoint set id=%s %s (subclasses match; caught and uncaught both stop at the throw point)%s", id, name, queuedNote), nil
 }
@@ -1388,7 +1483,7 @@ func (s *session) SetFunctionBreakpoint(function, class, on string, hitValue int
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("function breakpoint queued %s (applied on next session)%s", b.describe(identity), queuedNote), nil
+		return fmt.Sprintf("function breakpoint queued %s%s%s", b.describe(identity), whenApplied(queuedNote), queuedNote), nil
 	}
 	return fmt.Sprintf("function breakpoint set id=%s %s%s", id, b.describe(identity), queuedNote), nil
 }
@@ -1612,15 +1707,25 @@ func (s *session) takeBPsLocked(qid string) []engineRemoval {
 }
 
 // removeFromEngines sends the removals and returns a note for every session that
-// keeps breakpoints.
+// has not removed them. A running one removes them at its next stop.
 func (s *session) removeFromEngines(removals []engineRemoval) string {
 	var notes strings.Builder
 	failed := map[*engineConn]bool{}
 	for _, r := range removals {
 		_, _, err := s.cmdOn(r.c, "breakpoint_remove", "-d "+r.id)
-		if err != nil && r.c.live() && !failed[r.c] {
+		if err == nil || !r.c.live() {
+			continue
+		}
+		note := fmt.Sprintf("\nnote: session %d keeps the breakpoint: %v", r.c.id, err)
+		if isRefusal(err) {
+			r.c.mu.Lock()
+			r.c.removeIDs = append(r.c.removeIDs, r.id)
+			r.c.mu.Unlock()
+			note = fmt.Sprintf("\nnote: session %d can still stop at a removed breakpoint one time; xdbg removes it at the next stop of the session", r.c.id)
+		}
+		if !failed[r.c] {
 			failed[r.c] = true
-			fmt.Fprintf(&notes, "\nnote: session %d keeps the breakpoint: %v", r.c.id, err)
+			notes.WriteString(note)
 		}
 	}
 	return notes.String()
@@ -1910,6 +2015,9 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		}
 	}()
 	out, early, err = s.continuation(c, unlock, since, func() (string, error) {
+		// A stop that no run or step reported, such as a late reply, can have
+		// left a breakpoint queued.
+		notes := s.applyQueued(c)
 		r, _, err := c.send(cmd, "", 0)
 		if err != nil {
 			return "", err
@@ -1918,6 +2026,11 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		c.mu.Lock()
 		out := c.stepOutputLocked(r, multi)
 		c.mu.Unlock()
+		if r.Status == "break" {
+			notes += s.applyQueued(c)
+		}
+		c.setNotes(notes)
+		out += notes
 		if withLocals && r.Status == "break" {
 			out += "\n" + c.stepLocalsLocked()
 		}
@@ -2080,6 +2193,7 @@ func (s *session) runToLineOf(sessionID int, file string, line int) (out string,
 // runToLineBody sends the commands of run_to_line. The caller holds c.seqMu for
 // writing.
 func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, error) {
+	notes := s.applyQueued(c)
 	b := bp{file: cpath, line: line, temporary: true}
 	r, _, err := c.send("breakpoint_set", b.setArgs(), 0)
 	if err != nil {
@@ -2116,7 +2230,12 @@ func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, 
 	if state == "break" && (curFile != s.toHost(b.file) || curLine != unknownPos && curLine != posInt(line)) {
 		out += fmt.Sprintf("\nnote: stopped at another breakpoint before line %d; the temporary breakpoint was removed", line)
 	}
-	return out, nil
+	// After the temporary breakpoint is gone.
+	if r.Status == "break" {
+		notes += s.applyQueued(c)
+	}
+	c.setNotes(notes)
+	return out + notes, nil
 }
 
 // fatalContextErr is returned by Context and PropertyGet, and reported for
@@ -2476,46 +2595,65 @@ func (s *session) runShell(cmd string) (string, error) {
 	if cmd == "" {
 		return "", fmt.Errorf("command not configured (pass the relevant --xdebug-*-cmd flag)")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.containerTimeout)
+	if err := s.startCommand(); err != nil {
+		return "", err
+	}
+	defer s.cmds.Done()
+	ctx, cancel := context.WithTimeout(s.ctx, s.containerTimeout)
 	defer cancel()
 	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+cmd)
-	err := c.Run()
+	err := runCommandProcess(ctx, c)
 	switch {
-	// The command succeeded; only a child still holds the output pipe.
-	case err == nil || errors.Is(err, exec.ErrWaitDelay):
+	case err == nil:
 		return out.String(), nil
-	case killed.Load():
+	case s.ctx.Err() != nil:
+		return "", errShutdown
+	case killed():
 		return "", fmt.Errorf("the command did not finish within %s, so xdbg stopped it: %s\noutput so far: %s", s.containerTimeout, killedCommandNote, out)
 	default:
 		return "", fmt.Errorf("%s: %w", out, err)
 	}
 }
 
-// killedCommandNote says what a kill of the local command process does not stop.
-const killedCommandNote = "xdbg killed the local command process, but its child processes and the process inside the container can still be running"
+// killedCommandNote says what a kill of the local command does not stop.
+const killedCommandNote = "xdbg killed the local command and its child processes, but the process inside the container can still be running"
 
 // shellCommand prepares "sh -c line" in the project directory, with capped
-// output and a limited wait for the output pipe. The returned value is true
-// after the end of ctx killed the process.
-//
-// The command stays in the process group of xdbg, so that a group signal such
-// as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
-// the program that sh replaced itself with.
-func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *commandOutput, *atomic.Bool) {
+// output and a limited wait for the output pipe. The end of ctx stops the whole
+// command tree, see killTree. The returned function reports, after the Wait of
+// the command, whether that stopped it.
+func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *commandOutput, func() bool) {
 	c := exec.CommandContext(ctx, "sh", "-c", line)
 	c.Dir = s.projectDir
 	out := &commandOutput{}
 	c.Stdout, c.Stderr = out, out
 	c.WaitDelay = s.commandWaitDelay
-	killed := new(atomic.Bool)
+	killTree(ctx, c)
+	kill := c.Cancel
+	var killed atomic.Bool
 	c.Cancel = func() error {
-		err := c.Process.Kill()
+		err := kill()
 		if err == nil {
 			killed.Store(true)
 		}
 		return err
 	}
-	return c, out, killed
+	// A command can exit by itself at the moment of the kill.
+	return c, out, func() bool { return killed.Load() && stoppedBySignal(c) }
+}
+
+// runCommandProcess runs c, which shellCommand made with ctx. A command that
+// succeeded is not an error, also when a child still holds the output pipe or
+// ctx ended at the same moment.
+func runCommandProcess(ctx context.Context, c *exec.Cmd) error {
+	err := c.Run()
+	if ctx.Err() != nil {
+		killRest(c)
+	}
+	if c.ProcessState != nil && c.ProcessState.Success() {
+		return nil
+	}
+	return err
 }
 
 // --- waiting for a connection ----------------------------------------------
@@ -2554,6 +2692,8 @@ func (s *session) awaitOutcome(attempt *acceptAttempt, ready <-chan struct{}, ac
 			return s.requestErrorUnlessReady(attempt, ready, acceptResult, res.err)
 		}
 		return s.awaitExit(attempt, ready, acceptResult, fmt.Errorf("no Xdebug connection: the request finished (%s) without one — is Xdebug enabled in the container? (check with container_status, enable with container_enable)", res.status))
+	case <-s.ctx.Done():
+		return errShutdown
 	}
 }
 
@@ -2578,6 +2718,8 @@ func (s *session) awaitCommand(attempt *acceptAttempt, ready <-chan struct{}, ac
 		return s.awaitHandshake(attempt, ready)
 	case res := <-resultCh:
 		return s.awaitCommandExit(attempt, ready, acceptResult, res)
+	case <-s.ctx.Done():
+		return errShutdown
 	}
 }
 
@@ -2688,13 +2830,20 @@ func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) 
 	case <-ready:
 		return s.attemptError(attempt)
 	case <-time.After(s.handshakeTimeout + s.handshakeGrace):
+	case <-s.ctx.Done():
+		return errShutdown
 	}
 	s.mu.Lock()
 	published := attempt.first != nil
 	s.mu.Unlock()
 	if published {
-		<-ready
-		return s.attemptError(attempt)
+		// The script has no breakpoints, or another session waits for it.
+		select {
+		case <-ready:
+			return s.attemptError(attempt)
+		case <-s.ctx.Done():
+			return errShutdown
+		}
 	}
 	s.dropOrphan(attempt, ready)
 	return fmt.Errorf("xdebug connected but the DBGp handshake did not finish within %s", s.handshakeTimeout)
@@ -2785,10 +2934,10 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // run/step — the command output is not available until the script finishes.
 //
 // When no session is established (no engine connected, or the handshake failed)
-// the local command process is killed and the error carries its output so far.
-// Otherwise the command stays alive until it finishes by itself. A kill of the
-// local docker client stops neither every child process nor the process inside
-// the container. See shellCommand for what the kill stops.
+// the local command tree is killed and the error carries its output so far.
+// Otherwise the command stays alive until it finishes by itself or the server
+// ends. A kill of the local docker client does not stop the process inside the
+// container. See shellCommand for what the kill stops.
 func (s *session) RunCommand(command string, timeout time.Duration) (string, error) {
 	if command == "" {
 		return "", fmt.Errorf("command required")
@@ -2805,24 +2954,25 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		return "", err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.startCommand(); err != nil {
+		s.release(attempt)
+		return "", err
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
 	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+command)
 
 	resultCh := make(chan commandResult, 1)
 	done := make(chan struct{})
 	var result commandResult // read it only after done is closed
 	go func() {
+		defer s.cmds.Done()
 		defer close(done)
 		defer cancel()
-		err := c.Run()
-		// The command succeeded; only a child still holds the output pipe.
-		if errors.Is(err, exec.ErrWaitDelay) {
-			err = nil
-		}
+		err := runCommandProcess(ctx, c)
 		result = commandResult{out.String(), err}
 		resultCh <- result
 		switch {
-		case killed.Load():
+		case killed():
 			// We gave up: that is not news.
 		case err != nil:
 			log.Printf("command error: %v", err)
@@ -2838,7 +2988,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		switch {
 		case errors.As(err, &exited):
 			return "", err
-		case killed.Load():
+		case killed():
 			return "", fmt.Errorf("%w\nthe command was cancelled: %s\noutput so far: %s", err, killedCommandNote, out)
 		default:
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)

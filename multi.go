@@ -222,6 +222,9 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) error {
 	deadline := time.Now().Add(portWait)
 	for {
+		if s.ctx.Err() != nil {
+			return errShutdown
+		}
 		if first {
 			s.openMu.Lock()
 		} else if !s.openMu.TryLock() {
@@ -695,10 +698,12 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 		previous.close()
 	}
 	noBreakpoints := len(s.pending) == 0
+	c.noRestop = noBreakpoints
 	if c.live() {
 		c.conn.SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed connection
-		// Without breakpoints the run only finishes the script.
-		c.quiet.Store(noBreakpoints)
+		// autoRun reports the stop itself, after it has set the queued
+		// breakpoints. Without breakpoints the run only finishes the script.
+		c.quiet.Store(noBreakpoints || othersActive)
 		if replace {
 			s.startReader(c, previous)
 		} else {
@@ -781,6 +786,10 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 		})
 		defer limit.Stop()
 	}
+	// The gate, as the caller of a run holds it: nobody else gets it between the
+	// stop and the queued breakpoints.
+	c.seqMu.acquire(true, false) //nolint:errcheck // never refused
+	defer c.seqMu.Unlock()
 	r, _, err := c.send("run", "", 0)
 	switch {
 	case r != nil && r.Status == "stopping":
@@ -791,6 +800,10 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 			log.Printf("session %d: %v", c.id, err)
 		}
 		s.dropConn(c)
+	default:
+		c.setNotes(s.applyQueued(c))
+		c.quiet.Store(false)
+		s.pausedNow(c)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -948,6 +961,7 @@ func (s *session) pausedNoteLocked(c *engineConn) string {
 	if exception := c.exceptionLocked(200); exception != "" {
 		note += "\n" + truncateBytes(exception, 300)
 	}
+	note += c.bpNotes
 	c.mu.Unlock()
 	if c == s.cur {
 		return note + fmt.Sprintf("\nsession %d is now the active session: call stack, context or run/step to drive it; sessions_list shows all sessions", c.id)
@@ -979,7 +993,7 @@ func (c *engineConn) summaryLocked(err error) string {
 	if state == "stopping" {
 		out += fmt.Sprintf(" (script finished; call stop with session=%d to let its request end)", c.id)
 	}
-	return out
+	return out + c.bpNotes
 }
 
 // sessionLinesLocked is one line per live session. s.mu must be held.
@@ -1030,7 +1044,7 @@ func (s *session) waitText(what string, c *engineConn, state string) string {
 	switch state {
 	case "break":
 		c.mu.Lock()
-		out = fmt.Sprintf("%s fired; %s paused at %s — call run/step to drive", what, name, c.location())
+		out = fmt.Sprintf("%s fired; %s paused at %s — call run/step to drive", what, name, c.location()) + c.bpNotes
 		c.mu.Unlock()
 	case "running":
 		return fmt.Sprintf("%s fired; %s still running — check status", what, name)

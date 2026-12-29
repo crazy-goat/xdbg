@@ -331,8 +331,10 @@ the call still works, but no process can join; only the log says so.
 - Breakpoints apply to all sessions. With more than one session, xdbg shows and
   accepts only the handle (`q1`) as the breakpoint id, because two engines can use
   the same engine id. When you set a breakpoint while the script of a session
-  runs, that session does not get it; the reply says so. When you remove one
-  then, that session keeps it; the reply says so too.
+  runs, that session gets it at its next stop, if the script stops again (see
+  [Breakpoints set during a run](#breakpoints-set-during-a-run)). When you remove
+  one then, that session can still stop at it one time. xdbg removes it from that
+  session at its next stop, and the reply says so.
 - Breakpoints are global, so `xdbg_breakpoint_remove` removes from every
   session. With more than one session, it returns an error when `session` is
   set.
@@ -433,8 +435,30 @@ script is not available. The session stays live until then: with
 `xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
 an engine that stays silent and does not close the connection.
 
-A breakpoint that you set during this run does not stop the running script. It
-is queued for the next session.
+xdbg does not keep the session of a script that started without breakpoints at
+a stop, for example at `xdebug_break()`. Thus a breakpoint that you set during
+this run waits for the next session.
+
+### Breakpoints set during a run
+
+A script that runs does not read commands. Thus xdbg queues a line, exception or
+function breakpoint that you set then. The reply says so. xdbg sets it in the
+session at the next stop of that session, before the result of the stop goes to
+the caller. After `state=unknown`, a late reply can stop the script without a
+result. Then xdbg sets the breakpoint before the next `run` or step. The result
+then has one or more of these lines:
+
+```
+note: queued breakpoints are active now: q2, q3
+note: the engine rejected breakpoint q4 /home/me/app/src/a.php:9: breakpoint_set error <code>: <message>
+```
+
+`breakpoint_list` shows the rejected breakpoint as `rejected`. With several sessions, each session gets the breakpoint
+at its own next stop. A paused session gets it at once. When the script ends
+and does not stop again, xdbg sends nothing, and the breakpoint waits for the
+next session. This is always so for a script that started without breakpoints.
+If the engine refuses a removal at the next stop, the result has a
+`note: removed breakpoint <id> is still set in the engine: …` line.
 
 ### Stop and detach of a running script
 
@@ -460,6 +484,31 @@ These results are from Xdebug 3.3.2:
 - After `detach`, the script runs to its end.
 - After `stop`, the script reads the command at its next breakpoint and ends
   there. A script that reaches no breakpoint runs to its end.
+
+### End of the server
+
+xdbg ends after EOF on stdin, and after `SIGINT`, `SIGTERM` or `SIGHUP`. A
+signal that the parent process ignores stays ignored.
+
+1. After EOF, pending calls have 500 ms to finish. A call that finishes in this
+   time gets its response. A signal gives no such time.
+2. xdbg stops all waits and closes the DBGp port. A call that ends because of
+   this can get no response.
+3. xdbg kills the process groups of the `run_command` and `container_*`
+   commands. After a signal, xdbg first sends that signal to each group and
+   waits 200 ms. This also applies to the command of a paused script.
+4. xdbg detaches **every** live session, not only the active one. The script
+   then runs to its end. xdbg does not use `stop`, because `stop` can end a
+   script at its next breakpoint. See
+   [Stop and detach of a running script](#stop-and-detach-of-a-running-script).
+
+The HTTP connection of `request` closes when xdbg ends. PHP can then abort the
+script when it writes output, unless `ignore_user_abort` is on.
+
+After a signal, xdbg exits with code 0.
+
+Steps 2 to 4 have a limit of 2 s. `SIGKILL` of xdbg skips all these steps: the
+commands then stay alive.
 
 ## Tools (`xdbg_*`)
 
@@ -584,7 +633,7 @@ early it shows that result once as `last_run: …` (see
 |---|---|---|---|
 | `no session` | No engine is connected. | `request`, `request_from_files`, `run_command`, `listen`. Breakpoints are queued, listed and removed locally. Watch tools. Other engine commands return `no active session`. | An engine connects. |
 | `started` | The script is paused at its start. | All engine commands (`stack` is empty), `run`, `step_*`, `run_to_line`, breakpoint and watch tools. | `run`, `step_*`, `run_to_line`, `detach`, `stop`. |
-| `running` | The script runs: `run`, `step_*` or `run_to_line` started it, or it has no breakpoints. A pending call is not certain. | `status`, `stop`, `detach`, `pause` (an error at once with Xdebug 3.3.2, see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The script stops or ends, or `stop`, `detach`. |
+| `running` | The script runs: `run`, `step_*` or `run_to_line` started it, or it has no breakpoints. A pending call is not certain. | `status`, `stop`, `detach`, `pause` (an error at once with Xdebug 3.3.2, see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` queues until the [next stop](#breakpoints-set-during-a-run). `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. With [several sessions](#multiple-sessions) they work, and the running session removes the breakpoint at its next stop. | The script stops or ends, or `stop`, `detach`. |
 | `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
 | `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
 | `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may be running or paused. | As `running`. | The late reply arrives, or `stop`, `detach`. If the damaged packet was the reply, no late reply comes: only `stop` or `detach`. |
@@ -613,9 +662,9 @@ id is returned. If no session is active, the breakpoint is queued and applied
 automatically on the next session (the next `xdbg_request`,
 `xdbg_request_from_files`, `xdbg_run_command` or `xdbg_listen`). Multiple
 breakpoints can be set before triggering the request; xdbg sends them to the engine when it connects.
-In a session in state `running` or `unknown`, the breakpoint is only queued and
-the current session does not get it. The reply says so and gives the handle: to
-use the breakpoint in this session, remove it and set it again at the next stop.
+In a session in state `running` or `unknown`, the breakpoint is queued. The
+current session gets it at its next stop, if the script stops again (see
+[Breakpoints set during a run](#breakpoints-set-during-a-run)). The reply says so.
 This also applies to `xdbg_set_exception_breakpoint` and
 `xdbg_set_function_breakpoint`.
 The queued reply includes a stable local handle, such as `q1`, `q2`, or `q3`.
@@ -863,13 +912,19 @@ looks like text from xdbg.
 
 If no engine connects within the timeout, or the DBGp handshake fails, the tool
 cancels the command and returns the error with the output so far. A command
-with an established session, such as one paused at a breakpoint, stays alive.
+with an established session, such as one paused at a breakpoint, stays alive
+until xdbg ends.
 
-**Limit of the cancel:** xdbg kills only its direct child process: `sh`, or the
-program that replaced `sh`. The child processes of that process can survive. The
-Docker client ends its compose plugin, but `docker exec` and `docker compose
-exec` do not stop the process inside the container. That process keeps running
-and can change data. Check it before you run the command again, for example with
+**Process group:** the command runs in its own process group. The cancel kills
+the whole group: `sh` and its child processes. It also kills a background job
+when `sh` has ended and xdbg still reads the output. A command that ends by
+itself keeps its background jobs, unless its time limit or a cancel comes while
+xdbg still reads its output. A child that makes its own process group or
+session survives. The command has no terminal of its own: if xdbg runs in a
+terminal, a command that opens `/dev/tty` (for example for a password) stops
+until its time limit. `docker exec` and `docker compose exec` do
+not stop the process inside the container. That process keeps running and can
+change data. Check it before you run the command again, for example with
 `docker compose top php`.
 
 With breakpoints set, the output of the script shows in the results of `xdbg_run`
@@ -888,7 +943,8 @@ of the script waits until then. With `--max-sessions 1`, `xdbg_request` and
 `xdbg_run_command` also fail until then with `debug session already active
 — the script has finished: call detach or stop first`. Call it repeatedly to step through breakpoints.
 Every step tool returns the location as `location=<host path>:<line>` (or `-`
-when there is no location). If the engine sends a line number or a stack level
+when there is no location, also when the engine stops and sends none).
+If the engine sends a line number or a stack level
 that is not a valid number, xdbg shows `?` in its place (also in `xdbg_stack`), for example
 `location=/home/me/app/t.php:?`. When one breakpoint caused the stop, the reply adds
 `breakpoint=id=<id> <describe>` after the location, for example
@@ -1279,10 +1335,10 @@ shell access. xdbg removes terminal control characters from the output, as for
 [`xdbg_run_command`](#xdbg_run_commandstring-command-int-timeoutms).
 
 Each of these commands has a limit of 30 seconds. You cannot change this limit.
-At the limit, xdbg kills the local command process and returns an error with the
-output so far. The child processes of the command and the process inside the
-container can still be running. Run `xdbg_container_status` to see the state before you try
-again. As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
+At the limit, xdbg kills the local command with its child processes and returns
+an error with the output so far. The process inside the container can still be
+running. Run `xdbg_container_status` to see the state before you try again.
+As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
 
 ## Typical flows
 

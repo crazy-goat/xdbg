@@ -173,7 +173,7 @@ func TestContainerCommandTimeout(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newSession("/l", "/d")
 			s.statusCmd = cmd
-			s.containerTimeout = 500 * time.Millisecond
+			s.containerTimeout = 2 * time.Second // sh must reach echo, also on a busy computer
 			s.commandWaitDelay = 100 * time.Millisecond
 
 			start := time.Now()
@@ -181,7 +181,7 @@ func TestContainerCommandTimeout(t *testing.T) {
 			if d := time.Since(start); d > 5*time.Second {
 				t.Errorf("returned after %s", d)
 			}
-			want := "the command did not finish within 500ms, so xdbg stopped it: xdbg killed the local command process, but its child processes and the process inside the container can still be running\noutput so far: started"
+			want := "the command did not finish within 2s, so xdbg stopped it: xdbg killed the local command and its child processes, but the process inside the container can still be running\noutput so far: started"
 			if out != "" || err == nil || err.Error() != want {
 				t.Errorf("XdebugContainerStatus() = %q, %v; want error %q", out, err, want)
 			}
