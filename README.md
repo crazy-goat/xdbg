@@ -421,11 +421,12 @@ does not wait.
 | The script at the end of the call | `request` and `run_command` result (`… fired;`) | `listen` result |
 |---|---|---|
 | Ended | `request fired; script ran to completion`, or the command output | `state=no session` |
+| Stopped, and xdbg keeps the session (see below) | `… fired; session paused at <file>:<line> — call run/step to drive` | `state=break` and the location |
 | Still runs | `… fired; session still running — check status` | `state=running` |
 | The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 | `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 
-In the last two cases, `run_command` also returns the command output.
+When the connection closed first, or `stop` or `detach` ended the session, `run_command` also returns the command output.
 
 xdbg does not close the connection of a script that still runs. The script, the
 HTTP request and the command continue. When the script ends, xdbg closes the
@@ -435,9 +436,13 @@ script is not available. The session stays live until then: with
 `xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
 an engine that stays silent and does not close the connection.
 
-xdbg does not keep the session of a script that started without breakpoints at
-a stop, for example at `xdebug_break()`. Thus a breakpoint that you set during
-this run waits for the next session.
+At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
+session when a breakpoint was set during the run, so that the breakpoint takes
+effect in this session, or when `xdbg_pause` caused the stop. Without a
+breakpoint and without pause, xdbg drops the session at the stop, so that the
+request is not left blocked. A kept session blocks its request or command until
+you continue or end the session. If no xdbg call waits at that time, `xdbg_status`
+shows the stop. Then use `xdbg_run`, `xdbg_stop` or `xdbg_detach`.
 
 ### Breakpoints set during a run
 
@@ -456,7 +461,8 @@ note: the engine rejected breakpoint q4 /home/me/app/src/a.php:9: breakpoint_set
 `breakpoint_list` shows the rejected breakpoint as `rejected`. With several sessions, each session gets the breakpoint
 at its own next stop. A paused session gets it at once. When the script ends
 and does not stop again, xdbg sends nothing, and the breakpoint waits for the
-next session. This is always so for a script that started without breakpoints.
+next session. A script that started without breakpoints keeps its session at
+the stop, so the breakpoint takes effect there.
 If the engine refuses a removal at the next stop, the result has a
 `note: removed breakpoint <id> is still set in the engine: …` line.
 
@@ -1182,14 +1188,15 @@ another command and the wait for the reply to `break`. Then it returns an error:
 - `break: not sent within 500ms: the engine did not read it`. xdbg sent nothing,
   and the connection stays.
 - `break: no response within 500ms`. The connection stays, and a pending `run`
-  continues.
+  continues. The engine can read the command later and stop the script then.
 
 If xdbg writes only a part of the `break` command, it drops the connection.
 
 MCP calls are handled
 concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
 an `xdbg_run` is pending. With an engine that accepts `break`, the reply is
-`pause sent; …` and the pending call reports where the script stops.
+`pause sent; …` and the pending call reports where the script stops. xdbg keeps
+the session at that stop, also when the script started without breakpoints.
 
 To check this with the [example stack](example/), start it with
 `docker compose up -d --build` in `example/` (Xdebug connects to port 9003, so

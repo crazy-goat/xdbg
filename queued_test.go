@@ -259,23 +259,32 @@ func TestQueuedBreakpointWithMaxSessionsOne(t *testing.T) {
 	a.wantSets("9")
 }
 
-// xdbg does not keep a session that started without breakpoints at a stop.
+// A breakpoint that is set during the run of a script that started without
+// breakpoints keeps the session at the next stop, for example at
+// xdebug_break(), and the breakpoint is set in that session.
 func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
 	s := newMultiSession(t, 1, false)
 	addr, result := listen(t, s)
 	a := dialMulti(t, addr, "a.php")
 	cmd := a.next("run")
 	got, err := s.SetBreakpoint(bp{file: "a.php", line: 9})
-	want := "breakpoint queued q1 /l/a.php:9\nnote: the script started without breakpoints, so xdbg does not keep its session at a stop; the breakpoint waits for the next session"
+	want := "breakpoint queued q1 /l/a.php:9\nnote: the script is running (state=running); the current session gets the breakpoint at its next stop, if the script stops again"
 	if err != nil || got != want {
 		t.Errorf("SetBreakpoint = %q, %v; want %q", got, err, want)
 	}
-	a.finishRun(cmd)
-	a.stoppedAndClosed()
-	await(t, result)
-	a.wantSets()
-	if len(s.pending) != 1 {
-		t.Errorf("pending = %d; want 1", len(s.pending))
+	a.breakAt(cmd, "a.php", "5")
+	if got, want := await(t, result), "state=break\nlocation=/l/a.php:5\nbreakpoints=1"; got != want {
+		t.Fatalf("listen = %q; want %q", got, want)
+	}
+	a.wantSets("9")
+	if got := engineIDAt(s, 0); got != "70001" {
+		t.Errorf("engine id of q1 = %q; want 70001", got)
+	}
+	// The kept session can be driven to the breakpoint that was queued.
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.breakAt(a.next("run"), "a.php", "9")
+	if got := await(t, run); !strings.HasPrefix(got, "state=break reason=ok\nlocation=/l/a.php:9") {
+		t.Errorf("run = %q; want a stop at the breakpoint", got)
 	}
 }
 

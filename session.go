@@ -1284,10 +1284,6 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 			continue
 		}
 		switch {
-		case c.noRestop && several:
-			note += fmt.Sprintf("\nnote: session %d does not get it: its script started without breakpoints, so xdbg does not keep that session at a stop", c.id)
-		case c.noRestop:
-			note += "\nnote: the script started without breakpoints, so xdbg does not keep its session at a stop; the breakpoint waits for the next session"
 		case several:
 			note += fmt.Sprintf("\nnote: session %d gets the breakpoint at its next stop, if its script stops again (state=%s)", c.id, state)
 		default:
@@ -1981,9 +1977,16 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		}
 		// Pause is a control command that bypasses seqMu, so it is sent also
 		// while a run is pending. It takes no output: it would steal it from
-		// that run.
+		// that run. The call counts before the command goes out, so that
+		// autoRun keeps the session at the stop that pause causes, also when
+		// the script started without breakpoints.
+		c.pauses.Add(1)
 		r, _, err := c.send("break", "", controlTimeout)
 		if err != nil {
+			// r is set when the engine answered with an error.
+			if r != nil || errors.Is(err, errNotSent) {
+				c.pauses.Add(-1)
+			}
 			return "", err
 		}
 		multi := s.multi()
@@ -1991,6 +1994,7 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		// call reports the stop.
 		if r.Status == "" {
 			if r.Success == "0" {
+				c.pauses.Add(-1)
 				return "", errors.New(`the engine did not accept break (success="0")`)
 			}
 			out = "pause sent; if a run or step is pending, that call reports where the script stops"

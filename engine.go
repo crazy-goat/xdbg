@@ -80,12 +80,16 @@ type engineConn struct {
 	// removeIDs are the engine ids of removed breakpoints that a running script
 	// could not take; applyQueued removes them. Guarded by mu.
 	removeIDs []string
-	// noRestop marks a script that started without breakpoints: autoRun does not
-	// keep it after a stop. Set before the connection is published.
-	noRestop bool
-	dropped  bool   // the connection ended; a replaced one is only closed
-	fileuri  string // script of <init>
-	appid    string // process id of <init>; not unique across containers
+	// pauses counts the pause calls that can still stop the script: autoRun
+	// keeps the session at the stop that follows, also when the script started
+	// without breakpoints. A call counts before its break command goes out, so
+	// the stop cannot pass it. It counts no more when the engine refuses or
+	// xdbg did not send the command. A call without a reply still counts: the
+	// engine can read the command later.
+	pauses  atomic.Int32
+	dropped bool   // the connection ended; a replaced one is only closed
+	fileuri string // script of <init>
+	appid   string // process id of <init>; not unique across containers
 	// stdout is the script output of this connection; nil without capture.
 	stdout     *stdoutBuffer
 	asyncBreak bool // engine supports `break` while running (supports_async); optimistic by default
@@ -385,6 +389,7 @@ func isContinuation(name string) bool {
 // command has no reply: it is pending (state=running) or it failed
 // (state=unknown).
 var (
+	errNotSent       = errors.New("not sent") // the engine got no byte of the command
 	errScriptRunning = errors.New("the script is still running: check status, or use stop or detach")
 	errStateUnknown  = errors.New("state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session")
 )
@@ -626,7 +631,7 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 	if timeout <= 0 {
 		c.wmu.Lock()
 	} else if !c.wmu.LockWithin(time.Until(deadline)) {
-		return nil, "", fmt.Errorf("%s: not sent within %s: the write of another command is blocked", name, timeout)
+		return nil, "", fmt.Errorf("%s: %w within %s: the write of another command is blocked", name, errNotSent, timeout)
 	}
 	c.rmu.Lock()
 	if !c.reading {
@@ -665,7 +670,7 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 		}
 		close(w.done)
 		if timeout > 0 && n == 0 && errors.Is(werr, os.ErrDeadlineExceeded) {
-			return nil, "", fmt.Errorf("%s: not sent within %s: the engine did not read it", name, timeout)
+			return nil, "", fmt.Errorf("%s: %w within %s: the engine did not read it", name, errNotSent, timeout)
 		}
 		c.s.dropConn(c)
 		return nil, "", werr

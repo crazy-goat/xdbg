@@ -215,7 +215,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    ```json
    {"timeoutMs": 60000}
    ```
-   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), or the error `no engine connected within <timeout>`.
+   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), `state=break` (no breakpoints were set at the start; the script stopped and xdbg keeps the session), or the error `no engine connected within <timeout>`.
 5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call if your client supports concurrent calls. An MCP client may serialize calls, so do not rely on another xdbg tool answering while `listen` waits:
    ```bash
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
@@ -258,6 +258,11 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
 - A second line `the engine did not answer … the script may still run` in the
   reply of `stop` or `detach` is not an error. The session has ended. Check the
   effects of the script before you run it again.
+- At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
+  session when a breakpoint was set during the run or when `pause` caused the
+  stop. The request or command stays blocked until you continue or end the
+  session. Drive it with `run` or a step, and end it with `stop` or `detach`.
+  Without a breakpoint and without pause, xdbg drops the session at the stop.
 
 ## Sub-requests and parallel processes (several sessions)
 
@@ -450,7 +455,7 @@ apart). Only expressions are allowed.
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |
 | Watch shows `(null) null` after `step_into` | Watches run in frame 0 only; a caller variable is not in the callee frame | Expected: frame 0 only. Watch callee variables, or step out to see caller variables. |
 | `context` fails after a `Fatal error` break | The script is in shutdown; Xdebug crashes on `context_get` here, so xdbg guards it and returns an error | Use `eval` instead; stack and context are not available in shutdown. |
-| Error `the script is still running: check status, or use stop or detach`; `status` shows `state=running` | The script runs: a `run` or step, or a script without breakpoints. The engine answers only at a stop | If a `run` or step is pending, wait for it. Otherwise check `status`. `stop` and `detach` end the session; `pause` does not work with Xdebug 3.3.2. A breakpoint that you set now is queued. xdbg sets it at the next stop of the session, if the script stops again, and the reply of `run` says so. Do not set it again. xdbg does not keep the session of a script that started without breakpoints at a stop. Then the breakpoint waits for the next session. |
+| Error `the script is still running: check status, or use stop or detach`; `status` shows `state=running` | The script runs: a `run` or step, or a script without breakpoints. The engine answers only at a stop | If a `run` or step is pending, wait for it. Otherwise check `status`. `stop` and `detach` end the session; `pause` does not work with Xdebug 3.3.2. A breakpoint that you set now is queued. xdbg sets it at the next stop of the session, if the script stops again, and the reply of `run` says so. Do not set it again. xdbg keeps the session at that stop, also when the script started without breakpoints. |
 | Error `state=unknown, the script may be running or paused` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Check `status`. If the damaged packet was the reply, the state stays `unknown` while the engine is connected, even if the script is paused. Then only `stop` or `detach` end it. |
 | Error `xdebug port … is busy` | Another debugger (IDE, other xdbg instance) holds the port | Do not kill the process. It can be the IDE debugger of the user. The error can show the holder after `held by:`. Ask the user to stop that debugger, or wait for it to finish. As an alternative, set another `--dbg-port` in the MCP config, set the same `xdebug.client_port` in the container, and restart both. |
 | `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. More connections than `--max-sessions` (default 3) arrived. Stop finished sessions, raise the flag, or run fewer requests. |

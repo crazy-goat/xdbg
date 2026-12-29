@@ -698,7 +698,6 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 		previous.close()
 	}
 	noBreakpoints := len(s.pending) == 0
-	c.noRestop = noBreakpoints
 	if c.live() {
 		c.conn.SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed connection
 		// autoRun reports the stop itself, after it has set the queued
@@ -771,7 +770,10 @@ func (s *session) settleAdoptLocked(c *engineConn, attempt *acceptAttempt) {
 // blocked, also for external requests (browser, curl) that no one drives
 // explicitly: after `run` the engine reaches "stopping" (script done) and waits
 // for one more command before it releases the connection — `stop` lets the
-// request return. With breakpoints the session stays when it stops at one.
+// request return. With breakpoints the session stays when it stops at one. A
+// script that started without breakpoints also stays at a stop when a
+// breakpoint was set during the run, so that the breakpoint takes effect in
+// this session, or when pause caused the stop.
 //
 // The run has no deadline: the script can take any time, and a connection that
 // xdbg closed would hide its end. The call that waits for the connection ends at
@@ -795,7 +797,7 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 	case r != nil && r.Status == "stopping":
 		c.send("stop", "", s.handshakeTimeout) //nolint:errcheck // best-effort stop
 		s.dropConn(c)
-	case noBreakpoints || err != nil || r.Status != "break":
+	case err != nil || r.Status != "break" || noBreakpoints && !s.keepStop(c):
 		if err != nil {
 			log.Printf("session %d: %v", c.id, err)
 		}
@@ -808,6 +810,19 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.settleAdoptLocked(c, attempt)
+}
+
+// keepStop reports whether autoRun keeps c at its stop although the script
+// started without breakpoints: a breakpoint waits for the session, or pause
+// caused the stop. A breakpoint that was set during the run is in the pending
+// list, and applyQueued sets it in c before the stop is reported.
+func (s *session) keepStop(c *engineConn) bool {
+	if c.pauses.Load() > 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pending) > 0
 }
 
 // --- pause events -----------------------------------------------------------
