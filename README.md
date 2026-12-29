@@ -288,7 +288,8 @@ the call still works, but no process can join; only the log says so.
   optional `session` with a number from that list: `status`, `run`, `step_*`,
   `run_to_line`, `pause`, `stack`, `context`, `eval`, `property_get`,
   `property_set`, `detach`, `stop`, `breakpoint_list`, `breakpoint_remove` and
-  `watch_list`. Missing or 0 means the active session. `session` does not change
+  `watch_list`. Missing or 0 means the active session. `session` defaults to `0`.
+  `session` is 0 or a session number (at least 0). `session` does not change
   which session is active. A string with a number, such as `"2"`, also works.
   Another value that is not a positive integer is an error. The other tools
   return an error when `session` is set. An unknown number returns `no session 5 (live: 1, 2)`, or
@@ -585,7 +586,7 @@ rejected entries, and a note that the engine entries are not listed. After
 
 ### `xdbg_set_breakpoint(string file, int line, string? condition, int? hit_value, string? hit_condition)`
 `file` is a host path (absolute or project-relative, auto-translated to the
-container path); `line` is 1-based. Sets a line breakpoint. If a session is
+container path); `line` is 1-based (at least 1). Sets a line breakpoint. If a session is
 already active, the breakpoint is applied immediately and its engine-assigned
 id is returned. If no session is active, the breakpoint is queued and applied
 automatically on the next session (the next `xdbg_request`,
@@ -609,8 +610,8 @@ Optional filters:
   undefined variables: an invalid condition is accepted and never stops. Test
   the expression with `xdbg_eval` during a break instead. xdbg adds a warning
   line to the reply when a condition is set.
-- `hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter. `hit_condition` is
-  `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when `hit_value` is set.
+- `hit_value` is a hit count to compare with (at least 0). 0 is the same as no hit filter. `hit_condition` is
+  `>=`, `==`, or `%`. When `hit_value` is set, xdbg uses `>=` if you give no `hit_condition`.
   With a condition, only the hits where the condition is true count. A
   `hit_condition` without `hit_value` is rejected.
 
@@ -626,9 +627,10 @@ backslash, `*` for all exceptions and PHP errors, or a PHP error type such as
 example `RuntimeException` also stops on `MyEx extends RuntimeException`. Use
 `Fatal error` to stop only on uncaught exceptions. Caught and uncaught
 exceptions look the same and both stop at the throw point. There is no
-condition filter. `hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter.
-`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
-`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
+condition filter. `hit_value` is a hit count to compare with (at least 0). 0 is the same as no hit filter.
+`hit_condition` is `>=`, `==`, or `%`. When `hit_value` is set, xdbg uses `>=`
+if you give no `hit_condition`. A `hit_condition` without `hit_value` is
+rejected. Both work like in `xdbg_set_breakpoint`.
 The tool works live and queued like `xdbg_set_breakpoint`. An empty
 `exception` returns `exception required`. A live breakpoint returns
 `exception breakpoint set id=<id> <name> (subclasses match; caught and uncaught both stop at the throw point)`.
@@ -650,9 +652,10 @@ callee, so its arguments and `$this` are in the context. A `return` stop is
 at the end of the function; Xdebug shows the return value on a
 `return_value=(<type>) <value>` line only when the caller uses the result.
 When the caller discards the result, there is no `return_value=` line.
-`hit_value` is a hit count to compare with (at least 1); 0 is the same as no hit filter.
-`hit_condition` is `>=`, `==`, or `%`. `hit_condition` defaults to `>=` when
-`hit_value` is set. Both work like in `xdbg_set_breakpoint`.
+`hit_value` is a hit count to compare with (at least 0). 0 is the same as no hit filter.
+`hit_condition` is `>=`, `==`, or `%`. When `hit_value` is set, xdbg uses `>=`
+if you give no `hit_condition`. A `hit_condition` without `hit_value` is
+rejected. Both work like in `xdbg_set_breakpoint`.
 There is no `condition` parameter: Xdebug ignores conditions on call and
 return breakpoints. Use `hit_value`, or a conditional line breakpoint inside
 the function. Function and method names are not validated: a typo gives a
@@ -947,7 +950,7 @@ Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
 
 ### `xdbg_run_to_line(string file, int line, int? session)`
 Continues a paused session (`state=started` or `state=break`) until `line`
-of `file`, using a temporary breakpoint and `run`. `file` is a host path
+of `file`, using a temporary breakpoint and `run`. `line` is 1-based (at least 1). `file` is a host path
 (absolute or project-relative), translated like `xdbg_set_breakpoint`. The
 temporary breakpoint is removed in every case, so it is never left behind and
 is not added to the queued breakpoints. Other breakpoints still stop first.
@@ -1022,7 +1025,7 @@ meaningful while paused.
 
 ### `xdbg_context(int? stackDepth, int? context, int? session)`
 `stackDepth` defaults to 0 (the top frame). `context` defaults to 0 and selects
-what to list: 0 = locals, 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`,
+what to list (at least 0, at most 2): 0 = locals, 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`,
 `$_COOKIE`, `$_FILES`, `$_ENV`, `$_REQUEST`, `$argv`, `$argc`), 2 = user-defined
 constants. `$GLOBALS` is not in any context. Context 2 lists only user
 constants, not built-in constants such as `PHP_VERSION`; use `xdbg_eval` for
@@ -1061,9 +1064,11 @@ names are not usable.
 `name` is a variable name or a full name as xdbg prints it (e.g. `$foo` or
 `$order->items[0]["sku"]`); `stackDepth` defaults to 0. `page` defaults to
 0 and shows one page of 100 children. `depth` defaults to 1 and sets the
-number of child levels to show (0 to 5). `maxData` defaults to 4096 and sets
-the maximum bytes of a string value; 0 means no limit. `context` defaults to 0
-and has the same values as `xdbg_context`. Use `context=1` for superglobals
+number of child levels to show (at least 0, at most 5). `maxData` defaults to 4096 and sets
+the maximum bytes of a string value; 0 means no limit. `maxData` is a byte count
+(at least 0). `page` is a page number (at least 0). xdbg reads a lower number for
+`page`, `depth` or `maxData` as 0, and a `depth` above 5 as 5. `context` defaults
+to 0 (at least 0, at most 2) and has the same values as `xdbg_context`. Use `context=1` for superglobals
 (for example `$_SERVER["argv"]`) and `context=2` for user constants. `$GLOBALS`
 is not in any context.
 
@@ -1119,6 +1124,7 @@ and `appid`. `*` marks the active session. With no live session it returns
 ```
 
 ### `xdbg_session_select(int session)`
+`session` is a session number (at least 1).
 Makes `session` the active one, and returns its status. The tools without
 `session` then act on it. A session that stops at a breakpoint later becomes
 active when the selected one is not paused.
