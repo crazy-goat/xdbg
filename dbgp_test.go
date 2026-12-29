@@ -616,3 +616,22 @@ func TestValueMarkersInTreeAndLocals(t *testing.T) {
 		t.Fatalf("formatLocals = %q", got)
 	}
 }
+
+// --- child count (issue #161) ------------------------------------------------
+
+func TestChildCount(t *testing.T) {
+	two := []xProp{{}, {}}
+	for _, tc := range []struct {
+		p    xProp
+		want int
+	}{
+		{xProp{NumChildren: 5, Children: two}, 5},
+		{xProp{Children: two}, 2}, // no numchildren from the engine
+		{xProp{NumChildren: 1, Children: two}, 2},
+		{xProp{}, 0},
+	} {
+		if got := childCount(tc.p); got != tc.want {
+			t.Errorf("childCount(numchildren=%d, %d children) = %d, want %d", tc.p.NumChildren, len(tc.p.Children), got, tc.want)
+		}
+	}
+}
