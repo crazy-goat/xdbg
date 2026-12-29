@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -247,8 +248,15 @@ func TestUnknownArgumentEveryTool(t *testing.T) {
 				t.Errorf("err = %v, want prefix %q", err, want)
 			}
 			all := map[string]any{}
-			for name := range tool.InputSchema["properties"].(map[string]any) {
-				all[name] = "x"
+			props := tool.InputSchema["properties"].(map[string]any)
+			required, _ := tool.InputSchema["required"].([]string)
+			for name := range props {
+				// A required argument needs a value of its own type; the rest can be null.
+				if slices.Contains(required, name) {
+					all[name] = argValue(props[name].(map[string]any))
+					continue
+				}
+				all[name] = nil
 			}
 			if err := m.checkArgs(tool.Name, all); err != nil {
 				t.Errorf("schema properties refused: %v", err)
@@ -325,5 +333,112 @@ func TestUnknownArgumentBeforeSessionPick(t *testing.T) {
 	_, err := m.call("stack", map[string]any{"session": 99.0, "no_such_arg": 1.0})
 	if want := `stack: unknown argument "no_such_arg"; valid arguments: session`; err == nil || err.Error() != want {
 		t.Errorf("err = %v, want %q", err, want)
+	}
+}
+
+// The type check knows the type of every property. A new type needs a new case
+// in checkType, or xdbg accepts every value for it.
+func TestEverySchemaPropertyHasKnownType(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.statusCmd, s.enableCmd, s.disableCmd = "true", "true", "true"
+	for _, tool := range newMCP(s).tools {
+		for name, p := range tool.InputSchema["properties"].(map[string]any) {
+			switch typ := p.(map[string]any)["type"]; typ {
+			case "string", "integer", "boolean", "object":
+			default:
+				t.Errorf("%s: property %s has the unknown type %v", tool.Name, name, typ)
+			}
+		}
+	}
+}
+
+func TestArgumentTypeRefused(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	const (
+		str     = `must be a string, got `
+		integer = `must be an integer, got `
+		boolean = `must be true or false, got `
+	)
+	bp := func(k string, v any) map[string]any {
+		a := map[string]any{"file": "a.php", "line": 3.0}
+		a[k] = v
+		return a
+	}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		want string // after "<tool>: argument "
+	}{
+		{"set_breakpoint", bp("condition", 5.0), `"condition" ` + str + "a number"},
+		{"set_breakpoint", bp("condition", true), `"condition" ` + str + "a boolean"},
+		{"set_breakpoint", bp("file", []any{"a.php"}), `"file" ` + str + "an array"},
+		{"set_breakpoint", bp("hit_condition", map[string]any{}), `"hit_condition" ` + str + "an object"},
+		{"set_breakpoint", bp("line", "abc"), `"line" ` + integer + "a string that is not an integer"},
+		{"set_breakpoint", bp("line", ""), `"line" ` + integer + "a string that is not an integer"},
+		{"set_breakpoint", bp("line", " 3"), `"line" ` + integer + "a string that is not an integer"},
+		{"set_breakpoint", bp("line", "3.0"), `"line" ` + integer + "a string that is not an integer"},
+		{"set_breakpoint", bp("line", "99999999999999999999"), `"line" ` + integer + "a number that is out of range"},
+		{"set_breakpoint", bp("line", 3.7), `"line" ` + integer + "a number with a fraction"},
+		{"set_breakpoint", bp("line", 1e300), `"line" ` + integer + "a number that is out of range"},
+		{"set_breakpoint", bp("line", -1e300), `"line" ` + integer + "a number that is out of range"},
+		{"set_breakpoint", bp("line", float64(1<<63)), `"line" ` + integer + "a number that is out of range"},
+		{"set_breakpoint", bp("line", true), `"line" ` + integer + "a boolean"},
+		{"set_breakpoint", bp("hit_value", map[string]any{}), `"hit_value" ` + integer + "an object"},
+		{"listen", map[string]any{"timeoutMs": "1m"}, `"timeoutMs" ` + integer + "a string that is not an integer"},
+		{"context", map[string]any{"stackDepth": "x"}, `"stackDepth" ` + integer + "a string that is not an integer"},
+		{"run", map[string]any{"locals": "yes"}, `"locals" ` + boolean + "a string"},
+		{"run", map[string]any{"locals": "TRUE"}, `"locals" ` + boolean + "a string"},
+		{"run", map[string]any{"locals": 1.0}, `"locals" ` + boolean + "a number"},
+		// The error does not show the value: it can hold a secret.
+		{"eval", map[string]any{"expression": []any{"s3cret"}}, `"expression" ` + str + "an array"},
+		{"property_set", map[string]any{"name": "$x", "value": 12345.0}, `"value" ` + str + "a number"},
+		{"request", map[string]any{"url": "http://127.0.0.1:1", "body": map[string]any{"token": "s3cret"}}, `"body" ` + str + "an object"},
+	} {
+		want := c.tool + ": argument " + c.want
+		if _, err := m.call(c.tool, c.args); err == nil || err.Error() != want {
+			t.Errorf("%s %v: err = %v, want %q", c.tool, c.args, err, want)
+		}
+	}
+	// No refused set_breakpoint call set a breakpoint.
+	if out, err := m.call("breakpoint_list", nil); err != nil || strings.Contains(out, "a.php") {
+		t.Errorf("a refused set_breakpoint changed the state: %q, %v", out, err)
+	}
+}
+
+func TestArgumentTypeAccepted(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"set_breakpoint", map[string]any{"file": "a.php", "line": 3.0, "condition": "$i", "hit_value": "2"}},
+		{"set_breakpoint", map[string]any{"file": "a.php", "line": "5", "condition": nil, "hit_value": nil}},
+		{"set_breakpoint", map[string]any{"file": "a.php", "line": 7, "hit_value": "-0"}},
+		{"context", map[string]any{"stackDepth": "-1", "context": nil}},
+		{"run", map[string]any{"locals": true}},
+		{"run", map[string]any{"locals": "false"}},
+		{"run", map[string]any{"locals": "true"}},
+		{"run", map[string]any{"locals": nil}},
+	} {
+		if err := m.checkArgs(c.tool, c.args); err != nil {
+			t.Errorf("%s %v: %v", c.tool, c.args, err)
+		}
+	}
+}
+
+// session and headers keep their own error texts.
+func TestArgumentTypeOwnTexts(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"stack", map[string]any{"session": true}, "session must be a positive integer (see sessions_list), got true"},
+		{"request", map[string]any{"url": "http://127.0.0.1:1", "headers": "x"}, "headers: must be an object with string values"},
+	} {
+		if _, err := m.call(c.tool, c.args); err == nil || err.Error() != c.want {
+			t.Errorf("%s: err = %v, want %q", c.tool, err, c.want)
+		}
 	}
 }

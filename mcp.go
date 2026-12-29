@@ -71,8 +71,8 @@ func stepLocalsSchema() map[string]any {
 func newMCP(s *session) *mcpServer {
 	strMap := map[string]any{"type": "object", "description": "HTTP headers with string values; names must use RFC 7230 token characters; names that differ only in case are an error", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
-		{"status", "Current debug session state and location.", obj(nil)},
-		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Queued while the script runs; that session gets it at its next stop, if the script stops again. xdbg does not keep the session of a script that started without breakpoints at a stop. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
+		{"status", "Current debug session state and location. Also shows, one time, each script or run_command command that ended after its call, with the output that no result showed, and each such command that still runs.", obj(nil)},
+		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Queued while the script runs; that session gets it at its next stop, if the script stops again, and xdbg keeps that session at the stop, also when the script started without breakpoints. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
 			"file":      prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line":      map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
 			"condition": prop("string", "PHP expression; the engine stops only when it is true, e.g. \"$i == 5\". Xdebug does not report syntax errors: an invalid condition never stops."),
@@ -82,12 +82,12 @@ func newMCP(s *session) *mcpServer {
 			// hit_condition alone, and xdbg refuses that call.
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value. With a condition, only hits where the condition is true count."},
 		}, "file", "line")},
-		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet. Queued while the script runs; that session gets it at its next stop, if the script stops again. xdbg does not keep the session of a script that started without breakpoints at a stop.", obj(map[string]any{
+		{"set_exception_breakpoint", "Set an exception breakpoint. Stops at the throw point when an exception is thrown, or when a PHP error occurs. `exception` is a class name without a leading backslash (subclasses match too, for example RuntimeException also stops on MyEx), or * for all exceptions and PHP errors. PHP error types are also allowed: Warning, Notice, Deprecated, Fatal error. Use Fatal error to stop only on uncaught exceptions; caught and uncaught exceptions both stop at the throw point. There is no condition filter; hit_value and hit_condition work like in set_breakpoint. Queued if no session is active yet. Queued while the script runs; that session gets it at its next stop, if the script stops again, and xdbg keeps that session at the stop, also when the script started without breakpoints.", obj(map[string]any{
 			"exception":     prop("string", "exception class name (subclasses match), * for all exceptions and PHP errors, or a PHP error type such as Warning, Notice, Deprecated or Fatal error"),
 			"hit_value":     map[string]any{"type": "integer", "minimum": 0, "description": "hit count to compare with; 0 = no hit filter"},
 			"hit_condition": map[string]any{"type": "string", "enum": []string{">=", "==", "%"}, "description": "how to compare the hit count; default >= when hit_value is set. Valid only together with hit_value."},
 		}, "exception")},
-		{"set_function_breakpoint", "Set a breakpoint on a function or method call or return. Stops when the function is called (on: call, default) or returns (on: return). `function` is a function or method name, for example f or bar; Foo::bar is also accepted and is split into class Foo and method bar. Use `class` for an instance or static method. On a return stop, the return value is shown on a return_value= line only when the caller uses the result. Quirks: conditions are ignored on call and return breakpoints, so there is no condition parameter (use hit_value, or a conditional line breakpoint inside the function); function and method names are not validated, so a typo gives a breakpoint that never stops; at a return stop, location is the caller line while stack frame 0 is the function. Works live and queued like set_breakpoint. Queued while the script runs; that session gets it at its next stop, if the script stops again. xdbg does not keep the session of a script that started without breakpoints at a stop. Reports DBGp errors.", obj(map[string]any{
+		{"set_function_breakpoint", "Set a breakpoint on a function or method call or return. Stops when the function is called (on: call, default) or returns (on: return). `function` is a function or method name, for example f or bar; Foo::bar is also accepted and is split into class Foo and method bar. Use `class` for an instance or static method. On a return stop, the return value is shown on a return_value= line only when the caller uses the result. Quirks: conditions are ignored on call and return breakpoints, so there is no condition parameter (use hit_value, or a conditional line breakpoint inside the function); function and method names are not validated, so a typo gives a breakpoint that never stops; at a return stop, location is the caller line while stack frame 0 is the function. Works live and queued like set_breakpoint. Queued while the script runs; that session gets it at its next stop, if the script stops again, and xdbg keeps that session at the stop, also when the script started without breakpoints. Reports DBGp errors.", obj(map[string]any{
 			"function":      prop("string", "function or method name, e.g. f or bar; Foo::bar is also accepted and is split into class Foo and method bar"),
 			"class":         prop("string", "class name for an instance or static method, e.g. Foo"),
 			"on":            map[string]any{"type": "string", "enum": []string{"call", "return"}, "default": "call", "description": "stop on call (default) or on return; on return the return value is shown when the caller uses it"},
@@ -115,8 +115,8 @@ func newMCP(s *session) *mcpServer {
 			"body_file":    prop("string", "path to body file (raw bytes); ~ and $HOME are not expanded"),
 			"timeoutMs":    map[string]any{"type": "integer", "default": 15000, "description": "max wait for the Xdebug connection (default 15000)"},
 		}, "url")},
-		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion, state=running if it still runs at timeoutMs, and adds a line if the connection is lost. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait (default 30000)"}})},
-		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake xdbg kills the local command with its child processes and the error carries its output; the process inside the container can still be running.", obj(map[string]any{
+		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion, state=running if it still runs at timeoutMs, state=break if it stopped and xdbg keeps the session (a breakpoint was set during the run, or pause stopped it), and adds a line if the connection is lost. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait (default 30000)"}})},
+		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned; if it still runs at timeoutMs, or the connection is lost, the result says so. A script that still runs comes with the command output so far. status shows the later end of the command. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake xdbg kills the local command with its child processes and the error carries its output; the process inside the container can still be running.", obj(map[string]any{
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait for the Xdebug connection (default 30000)"},
 		}, "command")},
@@ -128,7 +128,7 @@ func newMCP(s *session) *mcpServer {
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
-		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. If a run or step is pending, wait for it. Otherwise check status. Use stop or detach to end the session.", obj(nil)},
+		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. When pause stops the script, xdbg keeps the session, also when the script started without breakpoints. If a run or step is pending, wait for it. Otherwise check status. Use stop or detach to end the session.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
 			"stackDepth": map[string]any{"type": "integer", "default": 0, "description": "stack frame, default 0"},
@@ -369,9 +369,11 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 	return resp
 }
 
-// checkArgs refuses the arguments that the schema of the tool does not list, so
-// that a typing error never makes a tool act on another target. A null session
-// is the same as no session. An unknown tool passes; call reports it.
+// checkArgs refuses a call that leaves out an argument the schema requires, the
+// arguments that the schema of the tool does not list, and the values that do not
+// have the type of the schema, so that a typing error never makes a tool act on
+// another target or on an empty value. A null value is the same as a missing
+// argument. An unknown tool passes; call reports it.
 func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 	i := slices.IndexFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
 	if i < 0 {
@@ -385,6 +387,32 @@ func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 		}
 	}
 	if len(unknown) == 0 {
+		// A tool must not act on a call that leaves out an argument its schema requires:
+		// property_set without value would set an empty string. A null counts as missing, and the
+		// text is the one the tools use for it ("command required"); an empty string the client
+		// sends is a value and still reaches the tool.
+		if required, ok := m.tools[i].InputSchema["required"].([]string); ok {
+			for _, k := range required {
+				// sessionArg checks session and has its own text.
+				if k == "session" {
+					continue
+				}
+				if v, present := a[k]; !present || v == nil {
+					return fmt.Errorf("%s: %s required", name, k)
+				}
+			}
+		}
+		// Sorted, so that the error names the same argument on every run.
+		for _, k := range slices.Sorted(maps.Keys(a)) {
+			// sessionArg checks session and has its own text.
+			if k == "session" || a[k] == nil {
+				continue
+			}
+			p, _ := props[k].(map[string]any)
+			if err := checkType(p["type"], a[k]); err != nil {
+				return fmt.Errorf("%s: argument %q %w", name, k, err)
+			}
+		}
 		return nil
 	}
 	if len(unknown) == 1 && unknown[0] == "session" {
@@ -406,6 +434,67 @@ func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 		valid = "valid arguments: " + strings.Join(slices.Sorted(maps.Keys(props)), ", ")
 	}
 	return fmt.Errorf("%s: unknown %s %s; %s", name, word, quoteNames(unknown), valid)
+}
+
+// checkType reports whether v, a decoded JSON value that is not null, has the
+// schema type typ. Integers and booleans can also come as text, in the forms
+// that getInt and getBool read. getStrMap checks an object and has its own text.
+// The error never shows the value, which can be long or secret.
+func checkType(typ, v any) error {
+	got := ""
+	switch v.(type) {
+	case string:
+		got = "a string"
+	case float64, int:
+		got = "a number"
+	case bool:
+		got = "a boolean"
+	case []any:
+		got = "an array"
+	case map[string]any:
+		got = "an object"
+	}
+	want := ""
+	switch typ {
+	case "string":
+		if _, ok := v.(string); ok {
+			return nil
+		}
+		want = "a string"
+	case "integer":
+		switch n := v.(type) {
+		case int:
+			return nil
+		case float64:
+			switch {
+			case n != math.Trunc(n):
+				got = "a number with a fraction"
+			// float64(math.MaxInt) is MaxInt+1 on 64-bit, so it does not fit.
+			case n < math.MinInt || n >= math.MaxInt:
+				got = "a number that is out of range"
+			default:
+				return nil
+			}
+		case string:
+			_, err := strconv.Atoi(n)
+			if err == nil {
+				return nil
+			}
+			got = "a string that is not an integer"
+			if errors.Is(err, strconv.ErrRange) {
+				got = "a number that is out of range"
+			}
+		}
+		want = "an integer"
+	case "boolean":
+		if _, ok := v.(bool); ok || v == "true" || v == "false" {
+			return nil
+		}
+		want = "true or false"
+	default:
+		return nil
+	}
+	return fmt.Errorf("must be %s, got %s", want, got)
 }
 
 // quoteNames joins the names for an error text. The names come from the client:

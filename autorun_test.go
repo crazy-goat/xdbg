@@ -42,7 +42,7 @@ func startAutoRun(t *testing.T, sessions int, call string, limit time.Duration) 
 func TestAutoRunLongerThanTheCall(t *testing.T) {
 	want := map[string]string{
 		"request":     "request fired; session still running — check status",
-		"run_command": "command fired; session still running — check status",
+		"run_command": "command fired; session still running — check status\noutput so far: printed",
 		"listen":      "state=running\nlocation=-\nbreakpoints=0",
 	}
 	for call := range autoRunCalls {
@@ -53,7 +53,7 @@ func TestAutoRunLongerThanTheCall(t *testing.T) {
 				if got := await(t, result); got != want[call] {
 					t.Fatalf("%s = %q; want %q", call, got, want[call])
 				}
-				if got := await(t, callAsync(func() (string, error) { return s.Status(), nil })); got != want["listen"] {
+				if got := await(t, callAsync(func() (string, error) { return s.Status(), nil })); got != wantStatus(call, want["listen"]) {
 					t.Fatalf("status = %q; want running", got)
 				}
 				// The connection stays, and the script ends as usual.
@@ -64,6 +64,14 @@ func TestAutoRunLongerThanTheCall(t *testing.T) {
 			})
 		}
 	}
+}
+
+// wantStatus adds the line of a command that still runs to status.
+func wantStatus(call, status string) string {
+	if call == "run_command" {
+		status += "\ncommand_running: x"
+	}
+	return status
 }
 
 // The limit of the call applies to the run, not the handshake deadline.
@@ -176,6 +184,94 @@ func TestAutoRunLostConnectionOfAnotherSession(t *testing.T) {
 	want := "\nsession 2: the Xdebug connection closed before the script reported its end; the script may still run"
 	if got := await(t, result); !strings.HasPrefix(got, "state=started\n") || !strings.HasSuffix(got, want) {
 		t.Fatalf("listen = %q; want the status of session 1 and %q", got, want)
+	}
+}
+
+// Pause keeps the session of a script that started without breakpoints at
+// the stop that pause causes. A pause that the engine refuses does not.
+func TestAutoRunPauseKeepsSession(t *testing.T) {
+	for name, tc := range map[string]struct {
+		success string
+		kept    bool
+	}{
+		"accepted": {"1", true},
+		"refused":  {"0", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newMultiSession(t, 1, false)
+			addr, result := listen(t, s)
+			a := dialMulti(t, addr, "a.php")
+			cmd := a.next("run")
+			paused := callAsync(func() (string, error) { return s.step("break", false) })
+			a.reply(a.next("break"), `<response command="break" success="`+tc.success+`"/>`)
+			if tc.kept {
+				if got := await(t, paused); got != pauseSent {
+					t.Fatalf("pause = %q; want %q", got, pauseSent)
+				}
+			} else if got, want := await(t, paused), `error: the engine did not accept break (success="0")`; got != want {
+				t.Fatalf("pause = %q; want %q", got, want)
+			}
+			a.breakAt(cmd, "a.php", "5")
+			got := await(t, result)
+			if !tc.kept {
+				if !strings.HasPrefix(got, "state=no session\n") {
+					t.Errorf("listen = %q; want no session", got)
+				}
+				a.wantGone()
+				return
+			}
+			if want := "state=break\nlocation=/l/a.php:5\nbreakpoints=0"; got != want {
+				t.Fatalf("listen = %q; want %q", got, want)
+			}
+			// The kept session can be driven and ended as usual.
+			stopped := callAsync(s.Stop)
+			a.reply(a.next("stop"), `<response command="stop" status="stopped"/>`)
+			if got := await(t, stopped); got != "stopped" {
+				t.Errorf("stop = %q; want stopped", got)
+			}
+		})
+	}
+}
+
+// A pause that got no reply in time can still stop the script, and a refused
+// pause does not cancel an earlier one: xdbg keeps the session in both cases.
+func TestAutoRunPauseStillCounts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first, second string // success of the reply; "" = no reply
+	}{
+		"no reply":                  {"", "-"},
+		"refused after an accepted": {"1", "0"},
+		"refused after no reply":    {"", "0"},
+		"no reply after a refused":  {"0", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newMultiSession(t, 1, false)
+			addr, result := listen(t, s)
+			a := dialMulti(t, addr, "a.php")
+			cmd := a.next("run")
+			for _, success := range []string{tc.first, tc.second} {
+				if success == "-" {
+					continue
+				}
+				paused := callAsync(func() (string, error) { return s.step("break", false) })
+				tx := a.next("break")
+				want := "error: break: no response within 500ms"
+				if success != "" {
+					a.reply(tx, `<response command="break" success="`+success+`"/>`)
+					want = pauseSent
+				}
+				if success == "0" {
+					want = `error: the engine did not accept break (success="0")`
+				}
+				if got := await(t, paused); got != want {
+					t.Fatalf("pause = %q; want %q", got, want)
+				}
+			}
+			a.breakAt(cmd, "a.php", "5")
+			if got, want := await(t, result), "state=break\nlocation=/l/a.php:5\nbreakpoints=0"; got != want {
+				t.Fatalf("listen = %q; want %q", got, want)
+			}
+		})
 	}
 }
 

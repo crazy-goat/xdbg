@@ -174,9 +174,13 @@ func (s *session) dropConnLocked(c *engineConn) {
 	} else if c != s.cur {
 		return // replaced, or never published
 	}
+	live := c.live()
 	c.mu.Lock()
 	c.dropLocked()
 	c.mu.Unlock()
+	if live && c.claims == 0 {
+		s.keepReportLocked(c)
+	}
 	if !s.cur.live() && len(s.others) > 0 {
 		s.cur = s.others[0]
 		s.others = slices.Delete(s.others, 0, 1)
@@ -693,12 +697,12 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 	}
 	if attempt != nil {
 		attempt.first = c
+		c.claims++ // until outcome
 	}
 	if replace {
 		previous.close()
 	}
 	noBreakpoints := len(s.pending) == 0
-	c.noRestop = noBreakpoints
 	if c.live() {
 		c.conn.SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed connection
 		// autoRun reports the stop itself, after it has set the queued
@@ -771,7 +775,10 @@ func (s *session) settleAdoptLocked(c *engineConn, attempt *acceptAttempt) {
 // blocked, also for external requests (browser, curl) that no one drives
 // explicitly: after `run` the engine reaches "stopping" (script done) and waits
 // for one more command before it releases the connection — `stop` lets the
-// request return. With breakpoints the session stays when it stops at one.
+// request return. With breakpoints the session stays when it stops at one. A
+// script that started without breakpoints also stays at a stop when a
+// breakpoint was set during the run, so that the breakpoint takes effect in
+// this session, or when pause caused the stop.
 //
 // The run has no deadline: the script can take any time, and a connection that
 // xdbg closed would hide its end. The call that waits for the connection ends at
@@ -795,7 +802,7 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 	case r != nil && r.Status == "stopping":
 		c.send("stop", "", s.handshakeTimeout) //nolint:errcheck // best-effort stop
 		s.dropConn(c)
-	case noBreakpoints || err != nil || r.Status != "break":
+	case err != nil || r.Status != "break" || noBreakpoints && !s.keepStop(c):
 		if err != nil {
 			log.Printf("session %d: %v", c.id, err)
 		}
@@ -808,6 +815,19 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.settleAdoptLocked(c, attempt)
+}
+
+// keepStop reports whether autoRun keeps c at its stop although the script
+// started without breakpoints: a breakpoint waits for the session, or pause
+// caused the stop. A breakpoint that was set during the run is in the pending
+// list, and applyQueued sets it in c before the stop is reported.
+func (s *session) keepStop(c *engineConn) bool {
+	if c.pauses.Load() > 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pending) > 0
 }
 
 // --- pause events -----------------------------------------------------------
@@ -835,6 +855,7 @@ func (s *session) pausedNow(c *engineConn) {
 	}
 	s.pauseSeq++
 	c.pausedSeq = s.pauseSeq
+	c.awaited = true
 	if state := s.cur.currentState(); c != s.cur && (!s.cur.live() || state != "break" && state != "started") {
 		s.makeActiveLocked(c)
 	}
@@ -890,6 +911,9 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 	c.mu.Lock()
 	c.lastRun, c.settled = "", settled
 	c.mu.Unlock()
+	s.mu.Lock()
+	c.claims++
+	s.mu.Unlock()
 	w := s.watchPauses(c, since)
 	defer s.release(w)
 	answered := c.answered.Load()
@@ -902,6 +926,17 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if !abandoned {
+			c.claims--
+			c.mu.Lock()
+			if c.finished {
+				c.awaited = false // the result has the end of the script
+			}
+			c.mu.Unlock()
+			// The connection dropped under the claim, and this result does
+			// not say so.
+			if err == nil && c.awaited && !c.live() && c.claims == 0 {
+				s.keepReportLocked(c)
+			}
 			done <- result{out, err}
 			return
 		}
@@ -925,6 +960,8 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 			// The state of both sessions is read in one critical section.
 			if c.live() && c.answered.Load() == answered {
 				abandoned = true
+				c.claims--
+				c.awaited = true // the result says that it still runs
 				defer s.mu.Unlock()
 				return fmt.Sprintf("session %d still running; %s\nsession %d can wait for session %d: run session %d until its script finishes, then call stop with session=%d",
 					c.id, s.pausedNoteLocked(w.conn), c.id, w.conn.id, w.conn.id, w.conn.id), true, nil
@@ -1012,8 +1049,12 @@ func (s *session) sessionLinesLocked() []string {
 	return lines
 }
 
-// outcome returns the connection that ended the wait of a, and its state.
-func (s *session) outcome(a *acceptAttempt) (*engineConn, string) {
+// outcome returns the connection that ended the wait of a, its state, and the
+// unread script output unless the script still runs. It also decides who
+// reports the end of the first connection of the call: the result of this call,
+// or a later status. s.mu makes that decision atomic with the drop of the
+// connection. command says that the call is run_command.
+func (s *session) outcome(a *acceptAttempt, command bool) (*engineConn, string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := a.conn
@@ -1023,7 +1064,22 @@ func (s *session) outcome(a *acceptAttempt) (*engineConn, string) {
 	if c == nil {
 		c = s.cur
 	}
-	return c, c.currentState()
+	state := c.currentState()
+	if first := a.first; first != nil {
+		first.claims--
+		first.fromCommand = command
+		if first != c || state != "stopping" && state != "no session" {
+			first.awaited = true
+			if !first.live() {
+				s.keepReportLocked(first) // it ended, and this result does not say so
+			}
+		}
+	}
+	var output string
+	if state != "running" {
+		output = a.stdout.take()
+	}
+	return c, state, output
 }
 
 // waitText is the result of a request or command whose script has not ended.
@@ -1053,6 +1109,160 @@ func (s *session) waitText(what string, c *engineConn, state string) string {
 	}
 	if several && c != s.cur {
 		out += "\n" + s.notActiveNoteLocked(c)
+	}
+	return out
+}
+
+// --- late reports -----------------------------------------------------------
+//
+// A script or a command can end after the call that started it. The next status
+// shows such an end once. session.repMu guards the lists. It is a leaf lock.
+
+// maxReports is how many unread reports xdbg keeps, see addReportLocked.
+const maxReports = 5
+
+// lateReport is the end of a session or of a run_command command that no
+// result has shown. One of conn and cmd is set.
+type lateReport struct {
+	conn        *engineConn
+	awaited     bool // show the end also without output
+	fromCommand bool // the command report has the output
+	cmd         *lateCommand
+}
+
+// lateCommand is the command of a run_command call. repMu guards late, done and
+// err.
+type lateCommand struct {
+	name string
+	out  *commandOutput
+	late bool // the call returned while the command still ran
+	done bool
+	err  error
+}
+
+// keepReportLocked keeps a report of the dropped connection c, when there is
+// something to tell: a result said that the script goes on, or output is
+// unread. s.mu must be held.
+func (s *session) keepReportLocked(c *engineConn) {
+	c.mu.Lock()
+	ended, output := c.ended, c.stdout
+	c.mu.Unlock()
+	// The result of stop or detach tells the end.
+	if ended || !c.awaited && (c.fromCommand || output.size() == 0) {
+		return
+	}
+	s.addReport(lateReport{conn: c, awaited: c.awaited, fromCommand: c.fromCommand})
+}
+
+// addReport keeps r for status.
+func (s *session) addReport(r lateReport) {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	s.addReportLocked(r)
+}
+
+// addReportLocked adds r. A full list first loses its oldest report that
+// nobody awaits, and only then its oldest one. s.repMu must be held.
+func (s *session) addReportLocked(r lateReport) {
+	s.reports = append(s.reports, r)
+	if len(s.reports) <= maxReports {
+		return
+	}
+	i := max(0, slices.IndexFunc(s.reports, func(r lateReport) bool { return r.cmd == nil && !r.awaited }))
+	s.reports = slices.Delete(s.reports, i, i+1)
+	s.reportsDropped++
+}
+
+// hasReport reports whether a report of c waits for status.
+func (s *session) hasReport(c *engineConn) bool {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	return slices.ContainsFunc(s.reports, func(r lateReport) bool { return r.conn == c })
+}
+
+// keepCommand is called when a run_command call returns before the end of its
+// command: the end then gets a report. It reports false when the command has
+// ended in the meantime.
+func (s *session) keepCommand(cmd *lateCommand) bool {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	if cmd.done {
+		return false
+	}
+	cmd.late = true
+	s.running = append(s.running, cmd)
+	return true
+}
+
+// commandEnded records the end of cmd. killed says that xdbg stopped it, which
+// is not news.
+func (s *session) commandEnded(cmd *lateCommand, err error, killed bool) {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	cmd.done, cmd.err = true, err
+	if !cmd.late {
+		return
+	}
+	s.running = slices.DeleteFunc(s.running, func(c *lateCommand) bool { return c == cmd })
+	if !killed {
+		s.addReportLocked(lateReport{cmd: cmd})
+	}
+}
+
+// takeReports returns the status lines of the unread reports, which are gone
+// after it, and of the commands that still run.
+func (s *session) takeReports() string {
+	s.repMu.Lock()
+	reports, dropped, running := s.reports, s.reportsDropped, slices.Clone(s.running)
+	s.reports, s.reportsDropped = nil, 0
+	s.repMu.Unlock()
+	var out string
+	if dropped > 0 {
+		out += fmt.Sprintf("\nreports_dropped=%d", dropped)
+	}
+	for _, r := range reports {
+		out += r.text()
+	}
+	for _, cmd := range running {
+		out += "\ncommand_running: " + cleanClientText(cmd.name, 200)
+	}
+	return out
+}
+
+// text is the status lines of r, or "" when another result has shown all of it.
+func (r lateReport) text() string {
+	if cmd := r.cmd; cmd != nil {
+		how := "completed"
+		if cmd.err != nil {
+			how = truncateBytes(escapeLine(cmd.err.Error()), 500)
+		}
+		out := fmt.Sprintf("\ncommand_ended: %s: %s", cleanClientText(cmd.name, 200), how)
+		if block := cmd.out.takeUnseen(); block != "" {
+			out += "\n" + block
+		}
+		return out
+	}
+	c := r.conn
+	c.mu.Lock()
+	ended, finished, output := c.ended, c.finished, c.stdout
+	c.mu.Unlock()
+	if ended {
+		return "" // stop or detach came after the drop
+	}
+	block := output.take()
+	if r.fromCommand {
+		block = "" // taken all the same, so that it does not count as unread
+	}
+	if block == "" && !r.awaited {
+		return ""
+	}
+	how := "the connection closed before the script reported its end"
+	if finished {
+		how = "script completed"
+	}
+	out := fmt.Sprintf("\nended: session %d: %s", c.id, how)
+	if block != "" {
+		out += "\n" + block
 	}
 	return out
 }

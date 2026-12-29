@@ -54,7 +54,23 @@ func TestSessionArgumentErrors(t *testing.T) {
 		}
 	}
 	for tool := range sessionTools {
-		if _, err := m.call(tool, map[string]any{"session": float64(5)}); err == nil || err.Error() != "no session 5 (live: 1, 2)" {
+		// The other required arguments are filled, so the call reaches the session check.
+		args := map[string]any{"session": float64(5)}
+		for _, t2 := range m.tools {
+			if t2.Name != tool {
+				continue
+			}
+			required, _ := t2.InputSchema["required"].([]string)
+			props, _ := t2.InputSchema["properties"].(map[string]any)
+			for _, k := range required {
+				if k == "session" {
+					continue
+				}
+				p, _ := props[k].(map[string]any)
+				args[k] = argValue(p)
+			}
+		}
+		if _, err := m.call(tool, args); err == nil || err.Error() != "no session 5 (live: 1, 2)" {
 			t.Errorf("%s: %v", tool, err)
 		}
 	}
