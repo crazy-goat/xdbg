@@ -50,11 +50,11 @@ func TestGetStrMap(t *testing.T) {
 	if want := map[string]string{"A": "1", "B": "2"}; err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("getStrMap(h) = %v, %v; want %v", got, err, want)
 	}
-	for _, k := range []string{"notmp", "missing"} {
-		got, err := getStrMap(args, k)
-		if err != nil || got == nil || len(got) != 0 {
-			t.Errorf("getStrMap(%q) = %#v, %v; want an empty non-nil map", k, got, err)
-		}
+	if got, err := getStrMap(args, "notmp"); err == nil || got != nil {
+		t.Errorf("getStrMap(notmp) = %#v, %v; want an error", got, err)
+	}
+	if got, err := getStrMap(args, "missing"); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("getStrMap(missing) = %#v, %v; want an empty non-nil map", got, err)
 	}
 }
 
