@@ -250,7 +250,9 @@ Set `timeoutMs` generously for `listen` (e.g. 60000 or 120000). The user may nee
 until `timeoutMs` ends. Read the result before you report that a script ended.
 
 - `session still running — check status` (`state=running` from `listen`): the
-  script continues. Call `status` until it shows `state=no session`. To wait for
+  script continues. Call `status` until it shows `state=no session`. That reply
+  has the end of the script (`ended: session N: …`) and its unread output, one
+  time only. From `run_command`, the reply also has `output so far: …`. To wait for
   the result in one call, set a larger `timeoutMs` next time.
 - `the Xdebug connection closed before the script reported its end`: the result
   is unknown, and the script may still run. Check its effects before you run it
@@ -326,6 +328,10 @@ the text that the script printed since the last such result:
   (`name=<hidden>`). It also hides the indented lines that follow such a line.
   Other secrets, and the command output of `run_command`, have no mask;
   do not repeat them.
+- `status` shows one time each end that no result showed: `ended: session N: …`
+  with its unread output, and `command_ended: …` with the new command output of
+  `run_command`. `command_running: …` means that the command still runs. xdbg
+  keeps 5 unread reports.
 - `status` shows `stdout_buffered=N bytes` for unread output and keeps it.
 - `stop` and `detach` show the unread output of the session that they end. The
   first line of the reply stays `stopped` or `detached`.

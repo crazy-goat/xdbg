@@ -427,11 +427,13 @@ does not wait.
 | `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 
 When the connection closed first, or `stop` or `detach` ended the session, `run_command` also returns the command output.
+When the session still runs, `run_command` adds `output so far: …` with the
+command output until then.
 
 xdbg does not close the connection of a script that still runs. The script, the
 HTTP request and the command continue. When the script ends, xdbg closes the
-connection, and `xdbg_status` shows `state=no session`. The later result of the
-script is not available. The session stays live until then: with
+connection, and `xdbg_status` shows `state=no session` and, one time, the
+[report of the end](#late-results). The session stays live until then: with
 `--max-sessions 1`, a new call returns `debug session already active`.
 `xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
 an engine that stays silent and does not close the connection.
@@ -443,6 +445,42 @@ breakpoint and without pause, xdbg drops the session at the stop, so that the
 request is not left blocked. A kept session blocks its request or command until
 you continue or end the session. If no xdbg call waits at that time, `xdbg_status`
 shows the stop. Then use `xdbg_run`, `xdbg_stop` or `xdbg_detach`.
+
+### Late results
+
+A script or a command can end after the call that started it. `xdbg_status`
+(and `xdbg_session_select`, which returns the status) shows such an end one time,
+after its other lines:
+
+```
+state=no session
+location=-
+breakpoints=0
+ended: session 1: script completed
+--- stdout (11 bytes) ---
+| late words
+--- end of stdout ---
+command_ended: bin/console app:import: exit status 1
+--- command output (6 bytes) ---
+| after
+--- end of command output ---
+```
+
+- `ended: session N: script completed` or `ended: session N: the connection
+  closed before the script reported its end`. The `stdout` block has the
+  [script output](#script-output) that no result showed.
+- xdbg makes this report when a result said that the script runs or is paused,
+  or when output is unread. A session that `stop` or `detach` ended has no
+  report. A call that returns the end of the script leaves no report.
+- `command_running: <command>`: a `run_command` command still runs after its
+  call. Each `status` shows this line.
+- `command_ended: <command>: completed` (or the exit error): that command ended.
+  The block has the command output that no result showed. xdbg keeps the last
+  64 KiB of command output. A command that xdbg stops has no report.
+- The report of a `run_command` session has no `stdout` block, because the
+  command output has the same text.
+- xdbg keeps 5 unread reports. It drops the oldest one and then shows
+  `reports_dropped=N`.
 
 ### Breakpoints set during a run
 
@@ -596,8 +634,10 @@ The size in the header counts the bytes that the script printed.
   `[<N> bytes of binary output]`. An incomplete UTF-8 character at the very end
   of the script is not shown and not counted.
 - When a command fails, its error has the block.
-- `xdbg_status` shows `stdout_buffered=N bytes` for unread output and keeps it.
-  `xdbg_pause` and the other tools keep it too. The next session drops it.
+- `xdbg_status` shows `stdout_buffered=N bytes` for unread output of a session
+  and keeps it. `xdbg_pause` and the other tools keep it too. When the session
+  ends without a result that shows the output, `xdbg_status` shows it in a
+  [report](#late-results).
 - `xdbg_stop` and `xdbg_detach` show the unread output of the session that they
   end. The block comes after the text lines, so the first line stays `stopped`
   or `detached`. The block includes output that arrives while xdbg waits for the
@@ -659,7 +699,8 @@ state. It reports the active session, or `session`. With more than one session i
 `sessions=N` and one line per session (with `session` set, the first line is
 `session=N`), and after a `run` or step that returned
 early it shows that result once as `last_run: …` (see
-[Multiple sessions](#multiple-sessions)).
+[Multiple sessions](#multiple-sessions)). At the end, it shows the
+[late results](#late-results) one time.
 
 | State | Meaning | Allowed | How to leave it |
 |---|---|---|---|
@@ -933,10 +974,12 @@ failing with "debug session already active".
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
 is returned (see [Scripts without breakpoints](#scripts-without-breakpoints)
-for a script that did not report its end). When breakpoints are set, the tool returns `command fired; session
+for a script that did not report its end). When the command still runs after the
+call, `xdbg_status` shows its [late result](#late-results). When breakpoints are set, the tool returns `command fired; session
 paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
-first breakpoint. The command output is not available until the script
-finishes, except for the [script output](#script-output) in later results. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
+first breakpoint. The command output is not available until the command ends.
+Then `xdbg_status` shows it ([late results](#late-results)). The
+[script output](#script-output) shows in later results. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 

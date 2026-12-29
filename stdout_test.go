@@ -413,7 +413,8 @@ func TestAdoptSendsStdoutCopy(t *testing.T) {
 	if !slices.Equal(cmds, want) {
 		t.Fatalf("commands = %q; want %q", cmds, want)
 	}
-	if got := s.Status(); !strings.Contains(got, "stdout_buffered=3 bytes") {
+	// No call waited for this script, so the status reports its end.
+	if got := s.Status(); !strings.HasSuffix(got, "ended: session 1: script completed\n--- stdout (3 bytes) ---\n| all\n--- end of stdout ---") {
 		t.Fatalf("status = %q; want the output of the run without breakpoints", got)
 	}
 

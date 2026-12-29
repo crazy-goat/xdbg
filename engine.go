@@ -65,6 +65,11 @@ type engineConn struct {
 	// answered counts the replies to continuation commands.
 	answered  atomic.Int64
 	pausedSeq int // session.pauseSeq of the last breakpoint stop; guarded by session.mu
+	// The next three fields decide whether the end of the connection needs a
+	// report for status, see keepReportLocked. Guarded by session.mu.
+	claims      int  // pending calls that report the end themselves
+	awaited     bool // a result said that the script runs or is paused
+	fromCommand bool // the output of a run_command command holds the script output
 
 	mu       sync.Mutex
 	state    string // "no session" | "started" | "break" | "stopping"; read it with stateLocked

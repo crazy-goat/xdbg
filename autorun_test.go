@@ -42,7 +42,7 @@ func startAutoRun(t *testing.T, sessions int, call string, limit time.Duration) 
 func TestAutoRunLongerThanTheCall(t *testing.T) {
 	want := map[string]string{
 		"request":     "request fired; session still running — check status",
-		"run_command": "command fired; session still running — check status",
+		"run_command": "command fired; session still running — check status\noutput so far: printed",
 		"listen":      "state=running\nlocation=-\nbreakpoints=0",
 	}
 	for call := range autoRunCalls {
@@ -53,7 +53,7 @@ func TestAutoRunLongerThanTheCall(t *testing.T) {
 				if got := await(t, result); got != want[call] {
 					t.Fatalf("%s = %q; want %q", call, got, want[call])
 				}
-				if got := await(t, callAsync(func() (string, error) { return s.Status(), nil })); got != want["listen"] {
+				if got := await(t, callAsync(func() (string, error) { return s.Status(), nil })); got != wantStatus(call, want["listen"]) {
 					t.Fatalf("status = %q; want running", got)
 				}
 				// The connection stays, and the script ends as usual.
@@ -64,6 +64,14 @@ func TestAutoRunLongerThanTheCall(t *testing.T) {
 			})
 		}
 	}
+}
+
+// wantStatus adds the line of a command that still runs to status.
+func wantStatus(call, status string) string {
+	if call == "run_command" {
+		status += "\ncommand_running: x"
+	}
+	return status
 }
 
 // The limit of the call applies to the run, not the handshake deadline.
