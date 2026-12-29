@@ -80,20 +80,17 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 	// is done. Otherwise the engine is paused at the start of the script
 	// (state="started") with breakpoints applied — return without detaching
 	// so the caller can drive: run / step_* / eval / …
-	c, state := s.outcome(attempt)
-	s.mu.Lock()
-	output := attempt.stdout
-	s.mu.Unlock()
+	c, state, output := s.outcome(attempt, false)
 	if state == "running" {
 		return s.waitText("request", c, state), nil
 	}
 	if state == "stopping" || state == "no session" {
 		if note := c.unfinished(); note != "" {
-			return withStdout("request fired; "+note, nil, output.take())
+			return withStdout("request fired; "+note, nil, output)
 		}
-		return withStdout("request fired; script ran to completion", nil, output.take())
+		return withStdout("request fired; script ran to completion", nil, output)
 	}
-	return withStdout(s.waitText("request", c, state), nil, output.take())
+	return withStdout(s.waitText("request", c, state), nil, output)
 }
 
 // shownURL formats a URL for logs and errors. It keeps the scheme, host and

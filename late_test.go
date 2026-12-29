@@ -1,0 +1,558 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	completedReport = "ended: session 1: script completed"
+	lostReport      = "ended: session 1: the connection closed before the script reported its end"
+	idleStatus      = "state=no session\nlocation=-\nbreakpoints=0"
+)
+
+func (e *multiEngine) output(text string) {
+	_, _ = e.conn.Write([]byte(dbgpPacket(stdoutPacket(text))))
+}
+
+// finishScript ends the script of run and waits until xdbg closed the connection.
+func (e *multiEngine) finishScript(run string) {
+	e.t.Helper()
+	e.finishRun(run)
+	e.stopped()
+	e.wantGone()
+}
+
+// statusWith waits until the status contains part, and returns that status.
+// Reports show only once, so the caller gets the only status that has it.
+func statusWith(t *testing.T, s *session, part string) string {
+	t.Helper()
+	var got string
+	waitFor(t, "the status with "+part, func() bool {
+		got = s.Status()
+		return strings.Contains(got, part)
+	})
+	return got
+}
+
+// outlasted starts a listen call without breakpoints and returns when the call
+// has given up on the script, which still runs.
+func outlasted(t *testing.T) (s *session, e *multiEngine, run string) {
+	t.Helper()
+	s = newMultiSession(t, 1, false)
+	s.captureStdout = true
+	addr, result := listen(t, s)
+	e = dialMulti(t, addr, "a.php")
+	run = e.next("run")
+	giveUp(s)
+	if got := await(t, result); got != idleRunning {
+		t.Fatalf("listen = %q; want %q", got, idleRunning)
+	}
+	return s, e, run
+}
+
+const idleRunning = "state=running\nlocation=-\nbreakpoints=0"
+
+// giveUp is the end of the time limit of the call that waits for its engine.
+func giveUp(s *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.acceptAttempt
+	s.settleLocked(a, a.first, nil)
+}
+
+func TestLateScriptReport(t *testing.T) {
+	for name, tc := range map[string]struct {
+		end  func(e *multiEngine, run string)
+		want string
+	}{
+		"completed":       {func(e *multiEngine, run string) { e.finishScript(run) }, completedReport},
+		"connection lost": {func(e *multiEngine, _ string) { _ = e.conn.Close() }, lostReport},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, e, run := outlasted(t)
+			e.output("late words\n")
+			tc.end(e, run)
+			want := idleStatus + "\n" + tc.want + "\n--- stdout (11 bytes) ---\n| late words\n--- end of stdout ---"
+			if got := statusWith(t, s, "ended:"); got != want {
+				t.Fatalf("status = %q; want %q", got, want)
+			}
+			if got := s.Status(); got != idleStatus {
+				t.Fatalf("second status = %q; want %q", got, idleStatus)
+			}
+		})
+	}
+}
+
+// The end of the script and the limit of the call happen at the same time: the
+// call or the status reports the output, never none and never both.
+func TestLateScriptReportRace(t *testing.T) {
+	for i := range 50 {
+		s := newMultiSession(t, 1, false)
+		s.captureStdout = true
+		addr, result := listen(t, s)
+		e := dialMulti(t, addr, "a.php")
+		run := e.next("run")
+		e.output("once\n")
+		gaveUp := make(chan struct{})
+		limit := func() {
+			go func() {
+				defer close(gaveUp)
+				giveUp(s)
+			}()
+		}
+		// The limit races with the reply to run, or with the end that follows.
+		if i%2 == 0 {
+			limit()
+		}
+		e.finishRun(run)
+		if i%2 != 0 {
+			limit()
+		}
+		e.stopped()
+		e.wantGone()
+		await(t, gaveUp)
+		got := await(t, result)
+		later := s.Status()
+		if n := strings.Count(got+later, "| once"); n != 1 {
+			t.Fatalf("round %d: output shown %d times; listen = %q, status = %q", i, n, got, later)
+		}
+		// A report comes only after a call that did not see the end.
+		if strings.Contains(later, "ended:") != !strings.Contains(got, "| once") {
+			t.Fatalf("round %d: listen = %q, status = %q", i, got, later)
+		}
+		s.closeLn()
+	}
+}
+
+// A call that sees the end of its script leaves no report.
+func TestNoReportForSeenEnd(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	s.captureStdout = true
+	addr, result := listen(t, s)
+	e := dialMulti(t, addr, "a.php")
+	run := e.next("run")
+	e.output("seen\n")
+	e.finishScript(run)
+	if got := await(t, result); !strings.Contains(got, "| seen") {
+		t.Fatalf("listen = %q; want the output", got)
+	}
+	if got := s.Status(); got != idleStatus {
+		t.Fatalf("status = %q; want %q", got, idleStatus)
+	}
+}
+
+// stop returns the unread output, so the status has no report.
+func TestNoReportAfterStop(t *testing.T) {
+	s, e, _ := outlasted(t)
+	e.output("stopped words\n")
+	waitFor(t, "the output", func() bool { return strings.Contains(s.Status(), "stdout_buffered=") })
+	stopped := callAsync(s.Stop)
+	e.reply(e.next("stop"), `<response command="stop" status="stopped"/>`)
+	if got := await(t, stopped); !strings.Contains(got, "| stopped words") {
+		t.Fatalf("stop = %q; want the output", got)
+	}
+	if got := s.Status(); got != idleStatus {
+		t.Fatalf("status = %q; want %q", got, idleStatus)
+	}
+}
+
+// A paused session whose engine closes the connection by itself leaves the
+// registry. Its unread output reaches the next status.
+func TestLateReportOfLostSession(t *testing.T) {
+	s, _, b := twoSessions(t)
+	for _, c := range s.liveConnsForTest() {
+		c.mu.Lock()
+		c.stdout = &stdoutBuffer{}
+		c.stdout.write([]byte("from " + c.fileuri + "\n"))
+		c.mu.Unlock()
+	}
+	_ = b.conn.Close()
+	got := statusWith(t, s, "ended:")
+	want := "\nended: session 2: the connection closed before the script reported its end\n--- stdout (21 bytes) ---\n| from file:///d/b.php\n--- end of stdout ---"
+	if !strings.HasPrefix(got, "state=started\n") || !strings.HasSuffix(got, want) {
+		t.Fatalf("status = %q; want session 1 and %q", got, want)
+	}
+}
+
+// A run that returns the end of the script leaves no report when the engine
+// closes the connection later.
+func TestNoReportAfterRunSawTheEnd(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.finishRun(a.next("run"))
+	if got := await(t, run); !strings.Contains(got, "(script finished)") {
+		t.Fatalf("run = %q", got)
+	}
+	_ = a.conn.Close()
+	waitFor(t, "the end of the session", func() bool { return len(s.liveConnsForTest()) == 0 })
+	if got, want := s.Status(), "state=no session\nlocation=-\nbreakpoints=1"; got != want {
+		t.Fatalf("status = %q; want %q", got, want)
+	}
+}
+
+func TestLateReportsDropTheOldest(t *testing.T) {
+	s := newSession("/l", "/d")
+	for i := range maxReports + 2 {
+		s.addReport(lateReport{cmd: &lateCommand{name: fmt.Sprintf("job%d", i), out: &commandOutput{}, done: true}})
+	}
+	got := s.Status()
+	if !strings.Contains(got, "\nreports_dropped=2\ncommand_ended: job2: completed\n") || strings.Contains(got, "job1:") {
+		t.Fatalf("status = %q", got)
+	}
+	if got := s.Status(); got != idleStatus {
+		t.Fatalf("second status = %q; want %q", got, idleStatus)
+	}
+}
+
+// gatedCommand is a container command that prints before, waits for the returned
+// release, prints after and ends with code. started reports that it runs.
+func gatedCommand(t *testing.T, s *session, code int) (release func(), started func() bool) {
+	t.Helper()
+	dir := t.TempDir()
+	mark, gate := filepath.Join(dir, "started"), filepath.Join(dir, "gate")
+	s.containerExec = fmt.Sprintf("echo before; : > '%s'; while [ ! -e '%s' ]; do sleep 0.01; done; echo after; exit %d #", mark, gate, code)
+	t.Cleanup(func() {
+		s.stopWaits(errShutdown)
+		s.cmds.Wait()
+	})
+	release = func() {
+		if err := os.WriteFile(gate, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return release, func() bool {
+		_, err := os.Stat(mark)
+		return err == nil
+	}
+}
+
+// waitCommand waits for the end of the commands that have started.
+func waitCommand(s *session) {
+	s.cmdMu.Lock()   // orders the Add of startCommand before the Wait
+	s.cmdMu.Unlock() //nolint:staticcheck // empty critical section on purpose
+	s.cmds.Wait()
+}
+
+// runGated starts run_command and returns when its engine has got run.
+func runGated(t *testing.T, code int) (s *session, e *multiEngine, run string, result <-chan string, release func()) {
+	t.Helper()
+	s = newMultiSession(t, 1, false)
+	s.captureStdout = true
+	release, started := gatedCommand(t, s, code)
+	result = callAsync(func() (string, error) { return s.RunCommand("job", time.Second) })
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	waitFor(t, "the command", started)
+	e = dialMulti(t, listenerAddr(s), "a.php")
+	return s, e, e.next("run"), result, release
+}
+
+func TestLateCommandReport(t *testing.T) {
+	for code, end := range map[int]string{0: "completed", 3: "exit status 3"} {
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			s, e, run, result, release := runGated(t, code)
+			if got, want := await(t, result), "command fired; session still running — check status\noutput so far: before"; got != want {
+				t.Fatalf("run_command = %q; want %q", got, want)
+			}
+			if got, want := s.Status(), idleRunning+"\ncommand_running: job"; got != want {
+				t.Fatalf("status = %q; want %q", got, want)
+			}
+			// The command output has the script output already.
+			e.output("script words\n")
+			e.finishScript(run)
+			want := idleStatus + "\n" + completedReport + "\ncommand_running: job"
+			if got := statusWith(t, s, "ended:"); got != want {
+				t.Fatalf("status = %q; want %q", got, want)
+			}
+			release()
+			want = idleStatus + "\ncommand_ended: job: " + end +
+				"\n--- command output (6 bytes) ---\n| after\n--- end of command output ---"
+			if got := statusWith(t, s, "command_ended"); got != want {
+				t.Fatalf("status = %q; want %q", got, want)
+			}
+			if got := s.Status(); got != idleStatus {
+				t.Fatalf("last status = %q; want %q", got, idleStatus)
+			}
+		})
+	}
+}
+
+// The command of a paused session outlasts the call too. The call showed no
+// command output, so the report has all of it.
+func TestLateCommandReportOfPausedSession(t *testing.T) {
+	s := newMultiSession(t, 1, true)
+	release, started := gatedCommand(t, s, 0)
+	result := callAsync(func() (string, error) { return s.RunCommand("job", 5*time.Second) })
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	waitFor(t, "the command", started)
+	dialMulti(t, listenerAddr(s), "a.php")
+	if got := await(t, result); !strings.HasPrefix(got, "command fired; session paused at script start") {
+		t.Fatalf("run_command = %q", got)
+	}
+	release()
+	want := "\ncommand_ended: job: completed\n--- command output (13 bytes) ---\n| before\n| after\n--- end of command output ---"
+	if got := statusWith(t, s, "command_ended"); !strings.HasSuffix(got, want) {
+		t.Fatalf("status = %q; want the suffix %q", got, want)
+	}
+}
+
+// A command that ends within the call, or that xdbg kills, leaves no report.
+func TestNoLateCommandReport(t *testing.T) {
+	t.Run("ended within the call", func(t *testing.T) {
+		s, e, run, result, release := runGated(t, 0)
+		release()
+		waitCommand(s)
+		e.finishScript(run)
+		if got, want := await(t, result), "before\nafter"; got != want {
+			t.Fatalf("run_command = %q; want %q", got, want)
+		}
+		if got := s.Status(); got != idleStatus {
+			t.Fatalf("status = %q; want %q", got, idleStatus)
+		}
+	})
+	t.Run("killed at shutdown", func(t *testing.T) {
+		s, _, _, result, _ := runGated(t, 0)
+		await(t, result)
+		s.stopWaits(errShutdown)
+		waitCommand(s)
+		if got := s.Status(); strings.Contains(got, "command_") {
+			t.Fatalf("status = %q; want no command report", got)
+		}
+	})
+	t.Run("killed without a connection", func(t *testing.T) {
+		s := newMultiSession(t, 1, false)
+		gatedCommand(t, s, 0)
+		if _, err := s.RunCommand("job", 200*time.Millisecond); err == nil {
+			t.Fatal("RunCommand = nil error")
+		}
+		if got := s.Status(); got != idleStatus {
+			t.Fatalf("status = %q; want %q", got, idleStatus)
+		}
+	})
+}
+
+func (s *session) liveConnsForTest() []*engineConn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.liveConnsLocked()
+}
+
+// lostReportOf is the report of session id whose connection closed.
+func lostReportOf(id int) string {
+	return fmt.Sprintf("\nended: session %d: the connection closed before the script reported its end", id)
+}
+
+// The connection closes after the reply to run, while the call still reads the
+// locals. The result says break, so the status reports the end.
+func TestLateReportOfLossDuringRun(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", true) })
+	a.breakAt(a.next("run"), "a.php", "4")
+	await(t, a.cmds) // the first command for the locals
+	_ = a.conn.Close()
+	if got := await(t, run); !strings.HasPrefix(got, "state=break") {
+		t.Fatalf("run = %q", got)
+	}
+	if got := s.Status(); !strings.HasSuffix(got, lostReportOf(1)) {
+		t.Fatalf("status = %q; want the report", got)
+	}
+}
+
+// A run that returned the end as its error leaves no report.
+func TestNoReportAfterRunSawTheLoss(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.next("run")
+	_ = a.conn.Close()
+	if got := await(t, run); !strings.HasPrefix(got, "error: ") {
+		t.Fatalf("run = %q; want an error", got)
+	}
+	if got := s.Status(); strings.Contains(got, "ended:") {
+		t.Fatalf("status = %q; want no report", got)
+	}
+}
+
+// A run that returned a stop releases its claim: a later loss has a report.
+func TestLateReportAfterRun(t *testing.T) {
+	s, a := pausedA(t, 1)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.breakAt(a.next("run"), "a.php", "4")
+	await(t, run)
+	_ = a.conn.Close()
+	statusWith(t, s, lostReportOf(1))
+}
+
+// A run that returned early releases its claim too.
+func TestLateReportAfterEarlyRun(t *testing.T) {
+	s, a := pausedA(t, 3)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	if got := await(t, run); !strings.HasPrefix(got, "session 1 still running") {
+		t.Fatalf("run = %q", got)
+	}
+	_ = a.conn.Close()
+	statusWith(t, s, lostReportOf(1))
+}
+
+// A session that a breakpoint stopped is awaited: its loss has a report also
+// without output. No call of its own waits for this one, which joins during a
+// run.
+func TestLateReportOfLostSessionWithoutOutput(t *testing.T) {
+	s, a := pausedA(t, 3)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	await(t, run)
+	_ = b.conn.Close()
+	statusWith(t, s, lostReportOf(2))
+}
+
+// The call reports another session, and its first one has ended already.
+func TestLateReportOfEndedFirstConnection(t *testing.T) {
+	s := newSession("/l", "/d")
+	_, conn := newPipe(t)
+	first := newEngineConn(s, conn)
+	first.id, first.claims = 1, 1
+	first.close()
+	s.outcome(&acceptAttempt{first: first, conn: s.cur}, false)
+	if got := s.Status(); !strings.HasSuffix(got, lostReportOf(1)) {
+		t.Fatalf("status = %q; want the report", got)
+	}
+}
+
+// listen does not take the reports: the next status shows them.
+func TestListenKeepsReports(t *testing.T) {
+	s, e, run := outlasted(t)
+	e.finishScript(run)
+	waitFor(t, "the report", func() bool { return s.hasReport(s.current()) })
+	addr, result := listen(t, s)
+	b := dialMulti(t, addr, "b.php")
+	b.finishScript(b.next("run"))
+	if got := await(t, result); strings.Contains(got, "ended:") {
+		t.Fatalf("listen = %q; want no report", got)
+	}
+	if got := s.Status(); !strings.Contains(got, completedReport) {
+		t.Fatalf("status = %q; want the report", got)
+	}
+}
+
+// The name and the error of a command cannot add a line, and are not long.
+func TestLateCommandReportText(t *testing.T) {
+	s := newSession("/l", "/d")
+	bad := "x\nstate=forged"
+	s.running = []*lateCommand{{name: "run " + bad, out: &commandOutput{}}}
+	s.addReport(lateReport{cmd: &lateCommand{name: "end " + bad, out: &commandOutput{}, err: errors.New(bad + strings.Repeat("e", 5000))}})
+	got := s.Status()
+	if strings.Contains(got, "\nstate=forged") || !strings.Contains(got, "command_running: run x") || !strings.Contains(got, "command_ended: end x") {
+		t.Fatalf("status = %q", got)
+	}
+	if len(got) > 1000 {
+		t.Fatalf("status has %d bytes", len(got))
+	}
+}
+
+// A character that is split at the end of the shown output comes whole in the
+// report.
+func TestCommandOutputSplitCharacter(t *testing.T) {
+	o := &commandOutput{}
+	_, _ = o.Write([]byte("za\xc5"))
+	if got := o.show(); got != "za" {
+		t.Fatalf("show = %q; want %q", got, "za")
+	}
+	_, _ = o.Write([]byte("\x82 ok\n"))
+	want := "--- command output (6 bytes) ---\n| \u0142 ok\n--- end of command output ---"
+	if got := o.takeUnseen(); got != want {
+		t.Fatalf("takeUnseen = %q; want %q", got, want)
+	}
+}
+
+// A full list loses a report that nobody awaits before any other one.
+func TestLateReportsDropTheUnawaitedFirst(t *testing.T) {
+	s := newSession("/l", "/d")
+	names := func() (got []int) {
+		for _, r := range s.reports {
+			if r.cmd != nil {
+				got = append(got, 0)
+			} else {
+				got = append(got, r.conn.id)
+			}
+		}
+		return got
+	}
+	add := func(id int, awaited bool) {
+		s.addReport(lateReport{conn: &engineConn{id: id}, awaited: awaited})
+	}
+	s.addReport(lateReport{cmd: &lateCommand{}}) // a command counts as awaited
+	add(1, true)
+	add(2, false)
+	add(3, true)
+	add(4, false)
+	for _, step := range []struct {
+		id      int
+		awaited bool
+		want    []int
+	}{
+		{5, true, []int{0, 1, 3, 4, 5}},
+		{6, true, []int{0, 1, 3, 5, 6}},
+		{7, false, []int{0, 1, 3, 5, 6}}, // the new one is the only one not awaited
+		{8, true, []int{1, 3, 5, 6, 8}},  // all awaited: the oldest goes
+	} {
+		add(step.id, step.awaited)
+		if got := names(); !slices.Equal(got, step.want) {
+			t.Fatalf("after %d: reports = %v; want %v", step.id, got, step.want)
+		}
+	}
+	if s.reportsDropped != 4 {
+		t.Fatalf("dropped = %d; want 4", s.reportsDropped)
+	}
+}
+
+// An engine that joins while the other sessions have finished pauses at its
+// start, and no call waits for it. A run of it that returns early says that it
+// still runs, so its loss has a report.
+func TestLateReportOfEarlyRunOfUnownedSession(t *testing.T) {
+	s, a := pausedA(t, 3)
+	runA := callAsync(func() (string, error) { return s.step("run", false) })
+	cmd := a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	// The setup of b waits until the script of a has finished.
+	s.setupMu.Lock()
+	unlock := sync.OnceFunc(s.setupMu.Unlock)
+	defer unlock()
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	waitFor(t, "the accept of b", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.joining) == 1
+	})
+	a.finishRun(cmd)
+	await(t, runA)
+	unlock()
+	waitFor(t, "session 2 at its start", func() bool {
+		c, err := s.pick(2)
+		return err == nil && c.currentState() == "started"
+	})
+	runB := callAsync(func() (string, error) { return s.stepOf(2, "run", false) })
+	b.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	c := dialMulti(t, listenerAddr(s), "c.php")
+	c.breakAt(c.next("run"), "c.php", "4")
+	if got := await(t, runB); !strings.HasPrefix(got, "session 2 still running") {
+		t.Fatalf("run = %q", got)
+	}
+	_ = b.conn.Close()
+	statusWith(t, s, lostReportOf(2))
+}
