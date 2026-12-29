@@ -772,8 +772,9 @@ Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
 Header names must use RFC 7230 token characters. For an invalid name, xdbg
 returns an error and does not send the request. A header value with a control
-character other than a tab is an error too. The error names the header and does
-not show the value.
+character other than a tab is an error too. So is a `Host` value that Go cannot
+send, for example one with a space. The error names the header and does not show
+the value.
 In an error, xdbg cuts a header name at the first character that is not valid in
 a header name, and after 64 characters. `...` shows the cut.
 Header names that differ only in case (`X-A` and `x-a`, `Host` and `host`) are an error, and no request is sent. The error shows the names, not the values.
@@ -790,7 +791,7 @@ script printed it and Xdebug sent it.
 `url` is required. `headers_file` is a path to a JSON object with string values
 (one line or multiple lines), or a file with `Name: Value` lines.
 The line format ignores blank lines and lines that start with `#`.
-Header names must use RFC 7230 token characters. In the line format, an empty or invalid name, or a line without a colon, returns an error with the line number. The error does not show the text of the line. In a JSON file, an invalid name returns an error with the name.
+Header names must use RFC 7230 token characters. In the line format, an empty or invalid name, or a line without a colon, returns an error with the line number. The error does not show the text of the line. In a JSON file, an invalid name returns an error that shows the start of the name, cut as for `xdbg_request`. xdbg ignores a UTF-8 BOM at the start of the file.
 An error in a JSON file shows the byte offset or the header name, not the values.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
 `method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.

@@ -965,6 +965,9 @@ func TestRequest_BadHeadersSendNothing(t *testing.T) {
 		{name: "inline value NUL", headers: map[string]any{"X-A": "secret\x00"}, want: `headers: invalid header value for "X-A"`},
 		{name: "inline value DEL", headers: map[string]any{"X-A": "secret\x7f"}, want: `headers: invalid header value for "X-A"`},
 		{name: "inline Host value", headers: map[string]any{"Host": "secret\n"}, want: `headers: invalid header value for "Host"`},
+		{name: "Host with a space", headers: map[string]any{"Host": "a secret"}, want: `headers: invalid header value for "Host"`},
+		{name: "Host with a slash", headers: map[string]any{"host": "a/secret"}, want: `headers: invalid header value for "host"`},
+		{name: "Host that fails punycode", headers: map[string]any{"Host": "xn--secret-ż.com"}, want: `headers: invalid header value for "Host"`},
 		{name: "JSON value", fileData: `{"X-A":"secret\u0001"}`, want: `headers_file: invalid header value for "X-A"`},
 		{name: "line value", fileData: "X-A: secret\rsecret\n", want: `headers_file: invalid header value for "X-A"`},
 		{name: "JSON", fileData: `{" x-a":"secret"}`, want: `headers_file: invalid header name ""...`},
@@ -1012,5 +1015,18 @@ func TestApplyHeaders_ValidValues(t *testing.T) {
 	}
 	if err := applyHeaders(req, map[string]string{"X-A": "a\tb ż", "X-B": ""}); err != nil {
 		t.Fatal(err)
+	}
+	for _, host := range []string{"ż.example", "example.com:8080", "[::1]:80", "bad_host", ""} {
+		if err := applyHeaders(req, map[string]string{"Host": host}); err != nil {
+			t.Errorf("Host %q: %v", host, err)
+		}
+	}
+}
+
+func TestParseHeadersFile_BOM(t *testing.T) {
+	for _, data := range []string{"\ufeffX-A: v", "\ufeff{\"X-A\":\"v\"}"} {
+		if got, err := parseHeadersFile([]byte(data)); err != nil || got["X-A"] != "v" {
+			t.Errorf("parseHeadersFile(%q) = %v, %v", data, got, err)
+		}
 	}
 }

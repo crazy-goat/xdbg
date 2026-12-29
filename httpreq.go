@@ -10,6 +10,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -168,7 +169,7 @@ func applyHeaders(req *http.Request, h map[string]string) error {
 			return fmt.Errorf("duplicate header names %s and %s differ only in case", shownHeaderName(other), shownHeaderName(k))
 		}
 		seen[key] = k
-		if !validHeaderValue(h[k]) {
+		if !validHeaderValue(h[k]) || key == "host" && !validHost(h[k]) {
 			return fmt.Errorf("invalid header value for %s", shownHeaderName(k))
 		}
 		if key == "host" {
@@ -236,6 +237,7 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 // Its errors never quote the file text, which can hold a secret.
 func parseHeadersFile(data []byte) (map[string]string, error) {
 	m := map[string]string{}
+	data = bytes.TrimPrefix(data, []byte("\ufeff")) // some editors write a BOM
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
 		var values map[string]json.RawMessage
 		if err := json.Unmarshal(data, &values); err != nil {
@@ -302,6 +304,14 @@ func validHeaderValue(v string) bool {
 		}
 	}
 	return true
+}
+
+// validHost reports whether net/http sends v as the Host. It sends an empty Host
+// for some invalid values and fails for others, so ask it: Write uses no network.
+func validHost(v string) bool {
+	var b bytes.Buffer
+	r := &http.Request{URL: &url.URL{Scheme: "http", Host: "h"}, Host: v}
+	return r.Write(&b) == nil && !strings.Contains(b.String(), "\r\nHost: \r\n")
 }
 
 // shownHeaderName quotes a header name for an error text. The name can hold a
