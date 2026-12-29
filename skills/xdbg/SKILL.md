@@ -16,6 +16,9 @@ Tool names in this guide are the short MCP names. Your client can show them
 with a prefix, for example `xdbg_status` (opencode) or `mcp__xdbg__status`
 (Claude Code).
 
+Pass only the arguments that a tool lists. A tool returns an error for an
+unknown argument and does nothing. The error lists the valid arguments.
+
 ## Which flow to use? — Decision Tree
 
 | User wants to debug... | Pick flow |

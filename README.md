@@ -412,6 +412,19 @@ client adds a prefix: opencode shows `xdbg_status`, Claude Code shows
 `mcp__xdbg__status`. This README uses the opencode names; the skill in
 `skills/xdbg/SKILL.md` uses the short names.
 
+### Unknown arguments
+
+A tool returns an error when a call has an argument that the tool does not
+list. The tool then does nothing. The error names all unknown arguments and
+lists the valid ones:
+
+```
+set_breakpoint: unknown argument "conditon"; valid arguments: condition, file, hit_condition, hit_value, line
+```
+
+The names of the `headers` map are not checked. Fields of the MCP request
+`params`, such as `_meta`, are not arguments.
+
 ### Script output
 
 With `--capture-stdout` (the default), xdbg asks Xdebug for a copy of what the

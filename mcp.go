@@ -164,10 +164,6 @@ func newMCP(s *session) *mcpServer {
 	return &mcpServer{sess: s, tools: t}
 }
 
-func (m *mcpServer) hasTool(name string) bool {
-	return slices.ContainsFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
-}
-
 // sessionTools are the tools that act on one session and take `session`.
 var sessionTools = map[string]bool{
 	"status": true, "run": true, "run_to_line": true, "step_into": true, "step_over": true,
@@ -300,12 +296,25 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 	return resp
 }
 
-func (m *mcpServer) call(name string, a map[string]any) (string, error) {
-	s := m.sess
-	id := 0
-	// A tool that does not take `session` must not act on every session when the
-	// caller means one.
-	if a["session"] != nil && !sessionTools[name] && name != "session_select" && m.hasTool(name) {
+// checkArgs refuses the arguments that the schema of the tool does not list, so
+// that a typing error never makes a tool act on another target. A null session
+// is the same as no session. An unknown tool passes; call reports it.
+func (m *mcpServer) checkArgs(name string, a map[string]any) error {
+	i := slices.IndexFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
+	if i < 0 {
+		return nil
+	}
+	props, _ := m.tools[i].InputSchema["properties"].(map[string]any)
+	var unknown []string
+	for _, k := range slices.Sorted(maps.Keys(a)) {
+		if _, ok := props[k]; !ok && (k != "session" || a[k] != nil) {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	if len(unknown) == 1 && unknown[0] == "session" {
 		why := ""
 		switch {
 		case strings.Contains(name, "breakpoint"):
@@ -313,7 +322,28 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		case strings.HasPrefix(name, "watch_"):
 			why = ": watches are global"
 		}
-		return "", fmt.Errorf("%s takes no session%s; call it again without session", name, why)
+		return fmt.Errorf("%s takes no session%s; call it again without session", name, why)
+	}
+	word := "argument"
+	if len(unknown) > 1 {
+		word = "arguments"
+	}
+	// The names come from the client: quoting keeps them on one line.
+	for i, k := range unknown {
+		unknown[i] = strconv.Quote(k)
+	}
+	valid := "it takes no arguments"
+	if len(props) > 0 {
+		valid = "valid arguments: " + strings.Join(slices.Sorted(maps.Keys(props)), ", ")
+	}
+	return fmt.Errorf("%s: unknown %s %s; %s", name, word, strings.Join(unknown, ", "), valid)
+}
+
+func (m *mcpServer) call(name string, a map[string]any) (string, error) {
+	s := m.sess
+	id := 0
+	if err := m.checkArgs(name, a); err != nil {
+		return "", err
 	}
 	if sessionTools[name] || name == "session_select" {
 		var err error

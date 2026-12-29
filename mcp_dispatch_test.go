@@ -122,9 +122,14 @@ func TestCallUnknownTool(t *testing.T) {
 
 func TestCallWithoutSession(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	for _, tool := range []string{"run", "step_into", "step_over", "step_out", "pause", "stack", "context", "eval", "property_get", "property_set"} {
+	for tool, args := range map[string]map[string]any{
+		"run": nil, "step_into": nil, "step_over": nil, "step_out": nil, "pause": nil, "stack": nil, "context": nil,
+		"eval":         {"expression": "1"},
+		"property_get": {"name": "$x"},
+		"property_set": {"name": "$x", "value": "1"},
+	} {
 		t.Run(tool, func(t *testing.T) {
-			_, err := m.call(tool, map[string]any{"expression": "1", "name": "$x", "value": "1"})
+			_, err := m.call(tool, args)
 			if err == nil || !strings.Contains(err.Error(), "no active session") {
 				t.Fatalf("err = %v, want no active session", err)
 			}
@@ -224,5 +229,68 @@ func TestToolsCallRequestRejectsNonStringHeader(t *testing.T) {
 				t.Fatal("the DBGp listener must not be opened")
 			}
 		})
+	}
+}
+
+// An unknown argument is refused by every tool, and every argument of the schema
+// passes the check.
+func TestUnknownArgumentEveryTool(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	s.statusCmd, s.enableCmd, s.disableCmd = "true", "true", "true"
+	m := newMCP(s)
+	for _, tool := range m.tools {
+		t.Run(tool.Name, func(t *testing.T) {
+			_, err := m.call(tool.Name, map[string]any{"no_such_arg": "x"})
+			want := tool.Name + `: unknown argument "no_such_arg"; `
+			if err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("err = %v, want prefix %q", err, want)
+			}
+			all := map[string]any{}
+			for name := range tool.InputSchema["properties"].(map[string]any) {
+				all[name] = "x"
+			}
+			if err := m.checkArgs(tool.Name, all); err != nil {
+				t.Errorf("schema properties refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnknownArgumentText(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"set_breakpoint", map[string]any{"file": "a.php", "line": 3.0, "conditon": "$i"},
+			`set_breakpoint: unknown argument "conditon"; valid arguments: condition, file, hit_condition, hit_value, line`},
+		{"run_to_line", map[string]any{"z": 1.0, "a\nstate=break": nil},
+			`run_to_line: unknown arguments "a\nstate=break", "z"; valid arguments: file, line, session`},
+		{"sessions_list", map[string]any{"session": 1.0, "x": 1.0},
+			`sessions_list: unknown arguments "session", "x"; it takes no arguments`},
+		{"watch_clear", map[string]any{"session": 1.0},
+			"watch_clear takes no session: watches are global; call it again without session"},
+	} {
+		if _, err := m.call(c.tool, c.args); err == nil || err.Error() != c.want {
+			t.Errorf("%s: err = %v, want %q", c.tool, err, c.want)
+		}
+	}
+	// A null session is no session, also for a tool that does not take it.
+	if _, err := m.call("breakpoint_clear", map[string]any{"session": nil}); err != nil {
+		t.Errorf("null session: %v", err)
+	}
+	if out, err := m.call("breakpoint_list", nil); err != nil || strings.Contains(out, "a.php") {
+		t.Errorf("a refused set_breakpoint changed the state: %q, %v", out, err)
+	}
+}
+
+// Extra fields of params, such as _meta of the MCP protocol, are not arguments.
+func TestUnknownArgumentIgnoresParamsFields(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"status","arguments":{},"_meta":{"progressToken":1}}`)})
+	if res, ok := resp.Result.(map[string]any); !ok || res["isError"] != nil {
+		t.Fatalf("result = %+v", resp)
 	}
 }
