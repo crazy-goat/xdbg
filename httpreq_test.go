@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -266,6 +268,7 @@ func TestShownURL(t *testing.T) {
 		{"http://user:secret@127.0.0.1/api?token=secret&next=%2Fhome#part", "http://127.0.0.1/api?token&next"},
 		{"http://127.0.0.1/api?token=one&token=two&flag", "http://127.0.0.1/api?token&flag"},
 		{"http://127.0.0.1/api?=secret&x=1", "http://127.0.0.1/api?x"},
+		{"mailto:secret?token=secret", "mailto:"},
 		{"http://[::1?token=secret", ""},
 	} {
 		if got := shownRawURL(tc.raw); got != tc.want {
@@ -292,6 +295,32 @@ func TestDoRequestErrorsHideURLSecrets(t *testing.T) {
 	}
 	if got := logs.String(); !strings.Contains(got, "request error:") || strings.Contains(got, "secret") || strings.Contains(got, "user") {
 		t.Fatalf("log = %q, want the request error without the user info or query value", got)
+	}
+}
+
+// The HTTP client quotes a redirect target that does not parse.
+func TestDoRequestRedirectErrorHidesLocation(t *testing.T) {
+	logs := captureLog(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://[::1/next?token=REDIRECTSECRET")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	s := newRequestTestSession(t)
+	_, err := s.DoRequest(server.URL+"/api?token=QUERYSECRET", "GET", nil, "", 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "the response has an invalid Location header") {
+		t.Fatalf("DoRequest error = %v, want the invalid Location header", err)
+	}
+	if all := err.Error() + logs.String(); !strings.Contains(all, "request error:") || strings.Contains(all, "SECRET") {
+		t.Fatalf("error and log = %q, want the request error without a secret", all)
+	}
+}
+
+func TestShownRequestErrorKeepsCause(t *testing.T) {
+	err := shownRequestError(&url.Error{Op: "Get", URL: "http://h/?t=SECRET", Err: context.DeadlineExceeded})
+	var urlErr *url.Error
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &urlErr) || !urlErr.Timeout() || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("shownRequestError() = %v, want the same cause without the query value", err)
 	}
 }
 

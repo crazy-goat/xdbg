@@ -47,7 +47,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		fail := func(err error) {
 			// A cancelled context means that we gave up: that is not news.
 			if ctx.Err() == nil {
-				log.Printf("request error: %v", shownRequestError(err))
+				log.Printf("request error: %v", err)
 			}
 			reqDone <- requestResult{err: err}
 		}
@@ -59,7 +59,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		}
 		defer resp.Body.Close()
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-			fail(fmt.Errorf("read response body: %w", shownRequestError(err)))
+			fail(fmt.Errorf("read response body: %w", err))
 			return
 		}
 		reqDone <- requestResult{status: resp.Status}
@@ -137,25 +137,22 @@ func shownRawURL(raw string) string {
 	return shownURL(u)
 }
 
-// shownRequestError returns err with any URL in it replaced by its shown
-// form. The HTTP client puts the full URL in its errors, query values and
-// all, and those errors reach both the log and the caller. Other errors are
-// returned as they are, so wrapping and errors.Is keep working.
+// shownRequestError returns an error of http.Client.Do with the URL in it
+// replaced by its shown form. The client puts the full URL in its errors, query
+// values and all, and those errors reach both the log and the caller. The cause
+// stays, so errors.Is keeps working.
 func shownRequestError(err error) error {
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) {
 		return err
 	}
-	if _, ok := err.(*url.Error); !ok {
-		// A wrapped URL error was cleaned where it was made, before the
-		// wrapping. Rebuilding it here would drop the wrapping text.
-		return err
+	cause := urlErr.Err
+	// The client quotes a Location header that does not parse. It has no error
+	// type for this case, only the text.
+	if strings.HasPrefix(cause.Error(), "failed to parse Location header") {
+		cause = errors.New("the response has an invalid Location header")
 	}
-	shown := shownRawURL(urlErr.URL)
-	if shown == "" {
-		return errors.New("invalid URL")
-	}
-	return &url.Error{Op: urlErr.Op, URL: shown, Err: urlErr.Err}
+	return &url.Error{Op: urlErr.Op, URL: shownRawURL(urlErr.URL), Err: cause}
 }
 
 // requestBuildError returns the error for a request that could not be built.
@@ -192,7 +189,7 @@ func (s *session) requestErrorUnlessReady(attempt *acceptAttempt, ready <-chan s
 		}
 		return s.awaitHandshake(attempt, ready)
 	}
-	return fmt.Errorf("request failed: %w", shownRequestError(err))
+	return fmt.Errorf("request failed: %w", err)
 }
 
 // DoRequest fires an arbitrary HTTP request (method/headers/body) at the app,
