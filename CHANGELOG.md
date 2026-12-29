@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **This can break a client that sends extra fields in `arguments`.** (#189)
 - Fields of `params`, such as `_meta`, still work (#189)
 
+### Fixed
+- `container_enable`, `container_disable` and `container_status` now stop a command after 30 seconds and return an error with the output so far. The process inside the container can still be running (#172)
+- A child process that keeps the output open no longer blocks these tools (#172)
+- These tools now keep only the last 64 KiB of the command output (#172)
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
