@@ -43,7 +43,7 @@ func (r *xResp) err(cmd string) error {
 	if r == nil || r.Error == nil {
 		return nil
 	}
-	return fmt.Errorf("%s error %s: %s", cmd, r.Error.Code, escapeLine(strings.TrimSpace(r.Error.Message)))
+	return fmt.Errorf("%s error %s: %s", cmd, escapeLine(r.Error.Code), escapeLine(strings.TrimSpace(r.Error.Message)))
 }
 
 // xStream is a <stream> packet with a piece of the script output.
@@ -146,9 +146,9 @@ func isContainer(p xProp) bool {
 // typeLabel renders the type with the class name for objects.
 func typeLabel(p xProp) string {
 	if p.Type == "object" && p.Classname != "" {
-		return p.Type + " " + escapeLine(p.Classname)
+		return escapeLine(p.Type + " " + p.Classname)
 	}
-	return p.Type
+	return escapeLine(p.Type)
 }
 
 // propName returns the full name when the engine sent one, otherwise the name.
@@ -281,7 +281,7 @@ func facetSuffix(p xProp) string {
 	if p.Facet == "" {
 		return ""
 	}
-	return ", " + p.Facet
+	return ", " + escapeLine(p.Facet)
 }
 
 // formatTree renders a property and its children up to levels levels deep.

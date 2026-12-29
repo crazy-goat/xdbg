@@ -915,9 +915,9 @@ other watches or fail the step. A null or undefined result shows `null` (see
 [value markers](#value-markers)); a result without a property shows
 `(no result)`; a long value is cut at 200 bytes plus `…`. CR and LF in
 expressions and errors show as [escapes](#control-characters), and values follow
-the [quoting rule](#value-markers), so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
-status other than `break`. With no watches, the output is identical to the
-output without this feature.
+the [quoting rule](#value-markers), so each watch stays on one line. Watches are
+not evaluated after `xdbg_pause` or for any status other than `break`. With no
+watches, the output is identical to the output without this feature.
 ```
 state=break reason=ok
 location=/home/me/app/src/Loop.php:14
@@ -958,6 +958,14 @@ $c (string) = "x\nstate=break"
 
 A value of another type that has no text shows as nothing after `=`.
 
+Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
+- A local that has no value yet shows `<uninitialized>` in `xdbg_context` and
+  step locals. `xdbg_eval` and watches show `null` for it. `xdbg_property_get`
+  returns `property_get error 300: can not get property`.
+- An uninitialized typed property is not in the child list of its object.
+  `xdbg_property_get` with its full name shows `<uninitialized>`. `xdbg_eval`
+  returns error 206.
+
 ### Multi-line strings
 
 `xdbg_eval` shows a string result with a line break as a block.
@@ -985,8 +993,13 @@ lines is data of the debugged application.
 - When the engine cut the value, a line such as `(20 bytes, showing 15)` follows
   the block.
 - The block shows all bytes that Xdebug sends: 4096 by default for `xdbg_eval`,
-  and `maxData` for `xdbg_property_get`. A one-line result is cut at 300
-  characters.
+  and `maxData` for `xdbg_property_get`.
+- `xdbg_eval` never cuts a string, also not on one line. When the engine sent
+  less than the full value, `(N bytes, showing M)` follows it.
+- `xdbg_eval` cuts a one-line value of another type at 300 characters.
+- `xdbg_property_get` cuts its reply at 64 KB. A cut block still ends with
+  `--- end of string ---`, and the line `… (string and output cut at 64 KB)`
+  follows it.
 
 Children, `xdbg_context`, step locals, watches and `return_value` always use one
 line.
@@ -994,16 +1007,13 @@ line.
 ### Control characters
 
 xdbg shows names, class names, function names, file names, breakpoint
-conditions, exception messages and engine error messages on one line. It writes each control character there as an escape, for example `\n`
-or `\x1b`. Tabs stay.
+conditions, exception messages and engine error messages on one line. It writes
+each control character there as an escape, for example `\n` or `\x1b`. Tabs stay.
 
-Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
-- A local that has no value yet shows `<uninitialized>` in `xdbg_context` and
-  step locals. `xdbg_eval` and watches show `null` for it. `xdbg_property_get`
-  returns `property_get error 300: can not get property`.
-- An uninitialized typed property is not in the child list of its object.
-  `xdbg_property_get` with its full name shows `<uninitialized>`. `xdbg_eval`
-  returns error 206.
+A backslash shows as it is in this text. So `\n` there can be a line break or a
+backslash and `n`, for example in a PHP class name. Strings in quotes do not have
+this limit. A name with an escape is not the exact name: pass the real character
+to `xdbg_property_get`.
 
 ### `xdbg_run_to_line(string file, int line, int? session)`
 Continues a paused session (`state=started` or `state=break`) until `line`
@@ -1130,9 +1140,9 @@ is not in any context.
 Returns one variable or property in the given stack frame. The header shows
 the name, type, class name for objects, child count, and page information.
 Each child line shows its full name, type, facet, and value.
-A multi-line string that you ask for shows as a [block](#multi-line-strings). Pass a child's
-full name back to `xdbg_property_get` to drill in; this works for array keys
-with spaces, quotes, backslashes, and brackets. Large arrays show
+A multi-line string that you ask for shows as a [block](#multi-line-strings).
+Pass the full name of a child back to `xdbg_property_get` to drill in. This works
+for array keys with spaces, quotes, backslashes, and brackets. Large arrays show
 `(more: page=N+1)` when more pages exist and `(no children on this page)`
 for an empty page.
 

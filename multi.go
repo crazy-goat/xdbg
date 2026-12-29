@@ -971,7 +971,7 @@ func (c *engineConn) summaryLocked(err error) string {
 	state := c.stateLocked()
 	out := fmt.Sprintf("state=%s location=%s", state, c.location())
 	if c.excClass != "" {
-		out += " exception=" + c.excClass
+		out += " exception=" + escapeLine(c.excClass)
 		if c.excMsg != "" {
 			out += ": " + truncateBytes(escapeLine(c.excMsg), 200)
 		}

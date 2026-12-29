@@ -161,3 +161,69 @@ func TestBreakpointTextStaysOnOneLine(t *testing.T) {
 		t.Errorf("describeEngineBkpt = %q, want %q", got, want)
 	}
 }
+
+func TestEngineNamesAndClassesStayOnOneLine(t *testing.T) {
+	for _, tc := range []struct{ name, got, want string }{
+		{"object class", typeLabel(xProp{Type: "object", Classname: "A\nB"}), `object A\nB`},
+		{"type", typeLabel(xProp{Type: "a\nb"}), `a\nb`},
+		{"facet", facetSuffix(xProp{Facet: "a\nb"}), `, a\nb`},
+		{"non-string value", summarize(xProp{Type: "resource", Value: "a\x1bb\nc"}), `a\x1bb\nc`},
+		{"invalid byte and tab in a name", propName(xProp{Name: "$a\t\xff"}), "$a\t" + `\xff`},
+		{"error code", (&xResp{Error: &xErr{Code: "5\n6", Message: "m"}}).err("eval").Error(), `eval error 5\n6: m`},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	c := &engineConn{state: "break", excClass: "Foo\nstate=break", excCode: "1\n2"}
+	if got, want := c.exceptionLocked(500), `exception=Foo\nstate=break (code 1\n2)`; got != want {
+		t.Errorf("exceptionLocked = %q, want %q", got, want)
+	}
+	c.excMsg = "a\nb"
+	if got, want := c.summaryLocked(nil), `state=break location=- exception=Foo\nstate=break: a\nb`; got != want {
+		t.Errorf("summaryLocked = %q, want %q", got, want)
+	}
+	out := c.stepOutputLocked(&xResp{ReturnValue: &struct {
+		Props []xProp `xml:"property"`
+	}{[]xProp{{Type: "a\nb", Value: "1"}}}})
+	if !strings.Contains(out, `return_value=(a\nb) 1`) {
+		t.Errorf("stepOutputLocked = %q", out)
+	}
+}
+
+func TestStringBlockRefusesInvalidUTF8(t *testing.T) {
+	if got, ok := stringBlock("a\nb\xff"); ok {
+		t.Fatalf("stringBlock = %q, want false", got)
+	}
+}
+
+func TestEvalOneLineStringIsComplete(t *testing.T) {
+	long := strings.Repeat("x", 400)
+	for _, tc := range []struct{ name, in, attr, want string }{
+		{"plain", long, "", long},
+		{"quoted", long + "\x1b", "", `"` + long + `\x1b"`},
+		{"cut by the engine", long + "\x1b", ` size="1005"`, `"` + long + `\x1b" (1005 bytes, showing 401)`},
+		{"cut block", "a\nb", ` size="9"`, "--- string (3 bytes) ---\n| a\n| b\n--- end of string ---\n(9 bytes, showing 3)"},
+	} {
+		s, eng := newActiveSession(t, "break")
+		prop := strings.Replace(b64Prop("", tc.in), "<property", "<property"+tc.attr, 1)
+		response := eng.answer(xmlProlog + `<response command="eval" transaction_id="1">` + prop + `</response>`)
+		out, err := s.Eval("$s")
+		<-response
+		if err != nil || out != tc.want {
+			t.Errorf("%s: Eval() = %q, %v; want %q", tc.name, out, err, tc.want)
+		}
+	}
+}
+
+func TestPropertyGetCutBlockKeepsItsEndLine(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	response := eng.answer(xmlProlog + `<response command="property_get" transaction_id="1">` +
+		b64Prop("$s", strings.Repeat("line\n", 20000)) + `</response>`)
+	out, err := s.PropertyGet("$s", 0, 0, defaultMaxDepth, 0, 0)
+	<-response
+	want := "\n--- end of string ---\n… (string and output cut at 64 KB)"
+	if err != nil || !strings.HasSuffix(out, want) || strings.Contains(out, "\n\n") {
+		t.Fatalf("PropertyGet() ends with %q, %v; want %q", out[max(0, len(out)-80):], err, want)
+	}
+}

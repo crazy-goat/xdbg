@@ -1815,6 +1815,8 @@ func (c *engineConn) watchesLocked(ws []watch) string {
 		p, err := c.evalPropLocked(w.expr)
 		switch {
 		case err != nil:
+			// An engine error is escaped already; other errors of send are not.
+			// A second call changes nothing.
 			b.WriteString(escapeLine(err.Error()))
 		case p == nil:
 			b.WriteString("(no result)")
@@ -1978,9 +1980,9 @@ func (c *engineConn) exceptionLocked(maxMsg int) string {
 	if c.excClass == "" {
 		return ""
 	}
-	out := "exception=" + c.excClass
+	out := "exception=" + escapeLine(c.excClass)
 	if c.excCode != "" {
-		out += " (code " + c.excCode + ")"
+		out += " (code " + escapeLine(c.excCode) + ")"
 	}
 	if c.excMsg != "" {
 		out += ": " + truncateBytes(escapeLine(c.excMsg), maxMsg)
@@ -2019,7 +2021,7 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
-		out += "\nreturn_value=(" + p.Type + ") " + summarize(p)
+		out += "\nreturn_value=(" + escapeLine(p.Type) + ") " + summarize(p)
 	}
 	if c.shutdown {
 		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
@@ -2301,13 +2303,16 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 		return "(no result)", nil
 	}
 	if p.Type == "string" && !isContainer(*p) {
+		// The whole value that the engine sent: a block, or one line.
 		v := decodeVal(*p)
+		text, sep := renderString(v), " "
 		if block, ok := stringBlock(v); ok {
-			if int(p.Size) > len(v) {
-				block += fmt.Sprintf("\n(%d bytes, showing %d)", p.Size, len(v))
-			}
-			return block, nil
+			text, sep = block, "\n"
 		}
+		if int(p.Size) > len(v) {
+			text += fmt.Sprintf("%s(%d bytes, showing %d)", sep, p.Size, len(v))
+		}
+		return text, nil
 	}
 	return summarize(*p), nil
 }
@@ -2357,8 +2362,16 @@ func (s *session) propertyGetOf(id int, name string, stackDepth, page, depth, ma
 	}
 	out := formatTree(r.Props[0], depth)
 	if len(out) > maxPropertyOutput {
+		// A cut string block keeps its end line.
+		_, rest, _ := strings.Cut(out, "\n")
+		isBlock := strings.HasPrefix(rest, "--- string (")
 		out = strings.ToValidUTF8(out[:maxPropertyOutput], "")
-		out += "\n… (output cut at 64 KB)"
+		note := "output cut at 64 KB"
+		if isBlock && !strings.Contains(out, "\n--- end of string ---") {
+			out = strings.TrimSuffix(out, "\n") + "\n--- end of string ---"
+			note = "string and output cut at 64 KB"
+		}
+		out += "\n… (" + note + ")"
 	}
 	return out, nil
 }
