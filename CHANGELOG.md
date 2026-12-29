@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- The tool schemas now have `default`, `minimum` and `maximum` keys for the parameters that have a default or a limit (#194)
+- The schema of `hit_value` now has `minimum: 0`, because the server accepts 0 as no hit filter. Before, it had `minimum: 1` (#194)
+- The descriptions of `headers_file` and `body_file` now say that xdbg does not expand `~` or `$HOME` (#194)
 - Without breakpoints, the run of the script has no 10 s limit now. `request`, `request_from_files`, `listen` and `run_command` wait for it until their `timeoutMs` ends. Then they report `session still running — check status` (`listen`: `state=running`), and xdbg keeps the connection until the script ends. With `--max-sessions 1`, a new call returns `debug session already active` until then, or until `stop` or `detach` (#182)
 - The running error now says `the script is still running: check status, or use stop or detach`. The end of the `already active` errors now depends on the state: a script that may still run, a paused session, a finished script, or another call that waits for an engine (#182)
 - The `stop` tool description and the docs now say that `stop` and `detach` do not end a running script at once (checked with Xdebug 3.3.2) (#182)
