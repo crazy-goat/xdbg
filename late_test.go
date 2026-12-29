@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -517,4 +518,41 @@ func TestLateReportsDropTheUnawaitedFirst(t *testing.T) {
 	if s.reportsDropped != 4 {
 		t.Fatalf("dropped = %d; want 4", s.reportsDropped)
 	}
+}
+
+// An engine that joins while the other sessions have finished pauses at its
+// start, and no call waits for it. A run of it that returns early says that it
+// still runs, so its loss has a report.
+func TestLateReportOfEarlyRunOfUnownedSession(t *testing.T) {
+	s, a := pausedA(t, 3)
+	runA := callAsync(func() (string, error) { return s.step("run", false) })
+	cmd := a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	// The setup of b waits until the script of a has finished.
+	s.setupMu.Lock()
+	unlock := sync.OnceFunc(s.setupMu.Unlock)
+	defer unlock()
+	b := dialMulti(t, listenerAddr(s), "b.php")
+	waitFor(t, "the accept of b", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.joining) == 1
+	})
+	a.finishRun(cmd)
+	await(t, runA)
+	unlock()
+	waitFor(t, "session 2 at its start", func() bool {
+		c, err := s.pick(2)
+		return err == nil && c.currentState() == "started"
+	})
+	runB := callAsync(func() (string, error) { return s.stepOf(2, "run", false) })
+	b.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	c := dialMulti(t, listenerAddr(s), "c.php")
+	c.breakAt(c.next("run"), "c.php", "4")
+	if got := await(t, runB); !strings.HasPrefix(got, "session 2 still running") {
+		t.Fatalf("run = %q", got)
+	}
+	_ = b.conn.Close()
+	statusWith(t, s, lostReportOf(2))
 }

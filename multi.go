@@ -961,6 +961,7 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 			if c.live() && c.answered.Load() == answered {
 				abandoned = true
 				c.claims--
+				c.awaited = true // the result says that it still runs
 				defer s.mu.Unlock()
 				return fmt.Sprintf("session %d still running; %s\nsession %d can wait for session %d: run session %d until its script finishes, then call stop with session=%d",
 					c.id, s.pausedNoteLocked(w.conn), c.id, w.conn.id, w.conn.id, w.conn.id), true, nil
