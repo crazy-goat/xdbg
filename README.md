@@ -792,9 +792,9 @@ Engine ids are sent only to the session that issued them. If a new session
 replaces it during the clear, the reply adds a note, and the breakpoints of
 the new session stay.
 
-If the engine refuses to remove a breakpoint, the reply has a note line with its
-id and the error: `note: the engine did not remove breakpoint <id> …`. The script
-can still stop there.
+With one session, if the engine refuses to remove a breakpoint, the reply has a
+note line with its id and the error: `note: the engine did not remove breakpoint
+<id> …`. The script can still stop there.
 
 ### `xdbg_watch_add(string expression)`
 Adds a watch expression and returns `watch <id> added: <expr>`. xdbg evaluates
