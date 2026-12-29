@@ -556,6 +556,13 @@ set_breakpoint: argument "line" must be an integer, got a number with a fraction
 `null` is the same as a missing argument. `session` and `headers` have their own
 error texts.
 
+A tool also returns an error when a required argument is missing or `null`, and
+does nothing. An empty string is a value, and the tool gets it:
+
+```
+property_set: value required
+```
+
 ### Script output
 
 With `--capture-stdout` (the default), xdbg asks Xdebug for a copy of what the
