@@ -54,7 +54,7 @@ type xStream struct {
 
 type xMsg struct {
 	Filename  string `xml:"filename,attr"`
-	Lineno    int    `xml:"lineno,attr"`
+	Lineno    posInt `xml:"lineno,attr"`
 	Exception string `xml:"exception,attr"`
 	Code      string `xml:"code,attr"`
 	Text      string `xml:",chardata"`
@@ -62,9 +62,9 @@ type xMsg struct {
 
 type xStk struct {
 	Where    string `xml:"where,attr"`
-	Level    int    `xml:"level,attr"`
+	Level    posInt `xml:"level,attr"`
 	Filename string `xml:"filename,attr"`
-	Lineno   int    `xml:"lineno,attr"`
+	Lineno   posInt `xml:"lineno,attr"`
 }
 
 type xProp struct {
@@ -85,9 +85,10 @@ type xProp struct {
 
 // lenientInt is an integer XML attribute that never fails decoding: surrounding
 // spaces are trimmed, and a malformed, negative or out-of-range value becomes 0.
-// Real Xdebug always emits valid integers for size, page, pagesize and
-// numchildren, but other engines occasionally do not (issues #100 and #134), and
-// a bad value must not fail the whole property_get response.
+// Real Xdebug always emits valid integers for size, page, pagesize,
+// numchildren, hit_count and hit_value, but other engines occasionally do not
+// (issues #100, #134 and #160), and a bad value must not fail the whole
+// response.
 type lenientInt int
 
 // UnmarshalXMLAttr implements xml.UnmarshalerAttr.
@@ -100,19 +101,45 @@ func (n *lenientInt) UnmarshalXMLAttr(attr xml.Attr) error {
 	return nil
 }
 
+// posInt is a line number or a stack level. A value that is malformed, negative
+// or out of range does not fail decoding (issue #160): it becomes unknownPos,
+// which prints as "?" with %s. It is not 0, because 0 looks like real data. An
+// absent attribute stays 0.
+type posInt int
+
+const unknownPos posInt = -1
+
+// UnmarshalXMLAttr implements xml.UnmarshalerAttr.
+func (n *posInt) UnmarshalXMLAttr(attr xml.Attr) error {
+	v, err := strconv.Atoi(strings.TrimSpace(attr.Value))
+	if err != nil || v < 0 {
+		*n = unknownPos
+		return nil
+	}
+	*n = posInt(v)
+	return nil
+}
+
+func (n posInt) String() string {
+	if n == unknownPos {
+		return "?"
+	}
+	return strconv.Itoa(int(n))
+}
+
 type xBkpt struct {
-	ID         string `xml:"id,attr"`
-	Type       string `xml:"type,attr"`
-	Filename   string `xml:"filename,attr"`
-	Lineno     int    `xml:"lineno,attr"`
-	State      string `xml:"state,attr"`
-	HitCount   int    `xml:"hit_count,attr"`
-	HitValue   int    `xml:"hit_value,attr"`
-	HitCond    string `xml:"hit_condition,attr"`
-	Expression string `xml:"expression"`
-	Exception  string `xml:"exception,attr"`
-	Function   string `xml:"function,attr"`
-	Class      string `xml:"class,attr"`
+	ID         string     `xml:"id,attr"`
+	Type       string     `xml:"type,attr"`
+	Filename   string     `xml:"filename,attr"`
+	Lineno     posInt     `xml:"lineno,attr"`
+	State      string     `xml:"state,attr"`
+	HitCount   lenientInt `xml:"hit_count,attr"`
+	HitValue   lenientInt `xml:"hit_value,attr"`
+	HitCond    string     `xml:"hit_condition,attr"`
+	Expression string     `xml:"expression"`
+	Exception  string     `xml:"exception,attr"`
+	Function   string     `xml:"function,attr"`
+	Class      string     `xml:"class,attr"`
 }
 
 type xErr struct {
@@ -136,6 +163,12 @@ func decodeVal(p xProp) string {
 		}
 	}
 	return strings.TrimSpace(p.Value)
+}
+
+// childCount is the number of children of p. numchildren is missing in some
+// engines, so the children in the response are the minimum.
+func childCount(p xProp) int {
+	return max(int(p.NumChildren), len(p.Children))
 }
 
 // isContainer reports whether p has child properties.
@@ -247,7 +280,7 @@ func renderString(v string) string {
 // summarize renders a property as one readable line.
 func summarize(p xProp) string {
 	if isContainer(p) {
-		n := max(int(p.NumChildren), len(p.Children)) // numchildren is missing in some engines
+		n := childCount(p)
 		return typeLabel(p) + " {" + strconv.Itoa(n) + " children}"
 	}
 	v := decodeVal(p)
@@ -287,7 +320,7 @@ func facetSuffix(p xProp) string {
 // formatTree renders a property and its children up to levels levels deep.
 func formatTree(p xProp, levels int) string {
 	var b strings.Builder
-	n := max(int(p.NumChildren), len(p.Children))
+	n := childCount(p)
 	if isContainer(p) {
 		fmt.Fprintf(&b, "%s (%s) %d children", propName(p), typeLabel(p), n)
 		pages := 0
@@ -332,7 +365,7 @@ func formatTree(p xProp, levels int) string {
 func writeChild(b *strings.Builder, p xProp, indent, levels int) {
 	prefix := strings.Repeat("  ", indent)
 	if isContainer(p) {
-		n := max(int(p.NumChildren), len(p.Children))
+		n := childCount(p)
 		fmt.Fprintf(b, "%s%s (%s%s) {%d children}\n", prefix, propName(p), typeLabel(p), facetSuffix(p), n)
 		if levels > 0 {
 			for _, c := range p.Children {

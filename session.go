@@ -1247,7 +1247,7 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		case err == nil && registered:
 			c.setEngineBP(b.qid, engineBP{id: r.ID})
 			if engineID == "" {
-				engineID, applied = r.ID, true
+				engineID, applied = escapeLine(r.ID), true
 			}
 		}
 	}
@@ -1433,7 +1433,7 @@ func (s *session) breakpointListOf(id int) (string, error) {
 				id = c.handleOfLocked(id)
 				c.mu.Unlock()
 			}
-			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", id, e.State, describeEngineBkpt(e, s.toHost), e.HitCount)
+			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", escapeLine(id), escapeLine(e.State), describeEngineBkpt(e, s.toHost), e.HitCount)
 		}
 		s.mu.Unlock()
 	}
@@ -1821,7 +1821,7 @@ func (c *engineConn) watchesLocked(ws []watch) string {
 		case p == nil:
 			b.WriteString("(no result)")
 		default:
-			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
+			fmt.Fprintf(&b, "(%s) %s", typeLabel(*p), truncateBytes(summarize(*p), maxWatchValueBytes))
 		}
 	}
 	return b.String()
@@ -1957,7 +1957,7 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 			s = e.Type + " " + e.Class + "::" + e.Function
 		}
 	default:
-		s = fmt.Sprintf("%s:%d", toHost(e.Filename), e.Lineno)
+		s = fmt.Sprintf("%s:%s", toHost(e.Filename), e.Lineno)
 		if e.Expression != "" {
 			expr := strings.TrimSpace(e.Expression)
 			if dec, err := base64.StdEncoding.DecodeString(expr); err == nil {
@@ -2004,7 +2004,7 @@ func (s *session) finishedHint(c *engineConn, err error) error {
 // response. With several sessions the fired breakpoint shows its handle. The
 // caller holds c.mu.
 func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
-	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, c.location())
+	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", escapeLine(r.Status), escapeLine(r.Reason), c.location())
 	multi := slices.Contains(several, true)
 	if multi {
 		out += fmt.Sprintf("\nsession=%d", c.id)
@@ -2017,11 +2017,11 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 		if multi {
 			id = c.handleOfLocked(id)
 		}
-		out += "\nbreakpoint=id=" + id + " " + describeEngineBkpt(r.Breakpoints[0], c.s.toHost)
+		out += "\nbreakpoint=id=" + escapeLine(id) + " " + describeEngineBkpt(r.Breakpoints[0], c.s.toHost)
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
-		out += "\nreturn_value=(" + escapeLine(p.Type) + ") " + summarize(p)
+		out += "\nreturn_value=(" + typeLabel(p) + ") " + summarize(p)
 	}
 	if c.shutdown {
 		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
@@ -2100,7 +2100,7 @@ func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, 
 		}
 	}
 	if err != nil && unknown {
-		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, id)
+		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, escapeLine(id))
 	}
 	if err != nil {
 		return "", err
@@ -2113,7 +2113,7 @@ func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, 
 	if r.Status == "stopping" {
 		out += fmt.Sprintf("\nnote: the script finished before line %d", line)
 	}
-	if state == "break" && (curFile != s.toHost(b.file) || curLine != line) {
+	if state == "break" && (curFile != s.toHost(b.file) || curLine != unknownPos && curLine != posInt(line)) {
 		out += fmt.Sprintf("\nnote: stopped at another breakpoint before line %d; the temporary breakpoint was removed", line)
 	}
 	return out, nil
@@ -2154,6 +2154,9 @@ func (c *engineConn) stepLocalsLocked() string {
 func formatLocals(props []xProp) string {
 	var b strings.Builder
 	b.WriteString("locals:")
+	if len(props) == 0 {
+		b.WriteString(" (no variables)")
+	}
 	for i, p := range props {
 		if i == maxLocalsLines {
 			break
@@ -2206,7 +2209,7 @@ func (s *session) stackOf(id int) (string, error) {
 	}
 	header := b.Len()
 	for _, st := range r.Stacks {
-		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, escapeLine(st.Where), escapeLine(s.toHost(st.Filename)), st.Lineno)
+		fmt.Fprintf(&b, "#%s %s  %s:%s\n", st.Level, escapeLine(st.Where), escapeLine(s.toHost(st.Filename)), st.Lineno)
 	}
 	if b.Len() == header {
 		if c.shutdown {
@@ -2305,7 +2308,8 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 	if p.Type == "string" && !isContainer(*p) {
 		// The whole value that the engine sent: a block, or one line.
 		v := decodeVal(*p)
-		text, sep := renderString(v), " "
+		// The header of a block names the type; a line needs the label.
+		text, sep := "("+typeLabel(*p)+") "+renderString(v), " "
 		if block, ok := stringBlock(v); ok {
 			text, sep = block, "\n"
 		}
@@ -2314,7 +2318,7 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 		}
 		return text, nil
 	}
-	return summarize(*p), nil
+	return "(" + typeLabel(*p) + ") " + summarize(*p), nil
 }
 
 func (s *session) PropertyGet(name string, stackDepth, page, depth, maxData, context int) (string, error) {
@@ -2392,7 +2396,7 @@ func (s *session) propertySetOf(id int, name, value string) (string, error) {
 	if r.Success == "0" {
 		return "", fmt.Errorf("property_set failed: success=\"0\"")
 	}
-	return fmt.Sprintf("%s = %s", name, value), nil
+	return escapeLine(name) + " = " + escapeLine(value), nil
 }
 
 // controlTimeout bounds the control commands (stop, detach and break), so they
