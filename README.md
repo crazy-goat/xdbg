@@ -1137,6 +1137,12 @@ enable/disable commands to toggle Xdebug in the container at runtime, so the
 agent can turn it on for a debug session and off again afterwards without
 shell access.
 
+Each of these commands has a limit of 30 seconds. You cannot change this limit.
+At the limit, xdbg kills the local command process and returns an error with the
+output so far. The child processes of the command and the process inside the
+container can still be running. Run `xdbg_container_status` to see the state before you try
+again. As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
+
 ## Typical flows
 
 **Web (POST/GET/…)** — the tool fires the request itself:
