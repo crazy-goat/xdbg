@@ -81,7 +81,7 @@ func TestAcquireListenerSessionActive(t *testing.T) {
 		"stopping": "the script has finished: call detach or stop first",
 	} {
 		s.cur.state = state
-		_, err := s.acquireListener(0)
+		_, err := s.acquireListener(s.ctx, 0)
 		if want := "debug session already active — " + advice; err == nil || err.Error() != want {
 			t.Errorf("state %s: err = %v; want %q", state, err, want)
 		}
@@ -91,13 +91,13 @@ func TestAcquireListenerSessionActive(t *testing.T) {
 func TestAcquireListenerListenerActive(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
-	ln, err := s.acquireListener(0)
+	ln, err := s.acquireListener(s.ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
 	s.ln = ln
-	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active — another call is waiting for an engine") {
+	if _, err := s.acquireListener(s.ctx, 0); err == nil || !strings.Contains(err.Error(), "debug session already active — another call is waiting for an engine") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -112,7 +112,7 @@ func TestAcquireListenerBusyPort(t *testing.T) {
 	s.dbgAddr = holder.Addr().String()
 	s.lsofGrace = loadedLsofGrace
 	start := time.Now()
-	ln, err := s.acquireListener(500 * time.Millisecond)
+	ln, err := s.acquireListener(s.ctx, 500*time.Millisecond)
 	if err == nil {
 		ln.Close()
 		t.Fatal("want a busy-port error")
@@ -136,7 +136,7 @@ func TestAcquireListenerWaitsForFreePort(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = holder.Addr().String()
 	time.AfterFunc(400*time.Millisecond, func() { holder.Close() })
-	ln, err := s.acquireListener(5 * time.Second)
+	ln, err := s.acquireListener(s.ctx, 5*time.Second)
 	if err != nil {
 		t.Fatalf("acquireListener: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestAcquireListenerBadAddress(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:notaport"
 	start := time.Now()
-	if _, err := s.acquireListener(5 * time.Second); err == nil || !strings.HasPrefix(err.Error(), "listen 127.0.0.1:notaport") {
+	if _, err := s.acquireListener(s.ctx, 5*time.Second); err == nil || !strings.HasPrefix(err.Error(), "listen 127.0.0.1:notaport") {
 		t.Fatalf("err = %v", err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
@@ -158,7 +158,7 @@ func TestAcquireListenerBadAddress(t *testing.T) {
 func TestOpenOnceAcceptTimeoutClosesListener(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
-	if _, _, err := s.openOnce(200*time.Millisecond, 0); err != nil {
+	if _, _, err := s.openOnce(s.ctx, 200*time.Millisecond, 0); err != nil {
 		t.Fatal(err)
 	}
 	addr := listenerAddr(s)
@@ -182,7 +182,7 @@ func TestCloseLn(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.closeLn() // no listener: must not panic
 	s.dbgAddr = "127.0.0.1:0"
-	if _, _, err := s.openOnce(time.Minute, 0); err != nil {
+	if _, _, err := s.openOnce(s.ctx, time.Minute, 0); err != nil {
 		t.Fatal(err)
 	}
 	addr := listenerAddr(s)

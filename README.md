@@ -574,6 +574,31 @@ After a signal, xdbg exits with code 0.
 Steps 2 to 4 have a limit of 2 s. `SIGKILL` of xdbg skips all these steps: the
 commands then stay alive.
 
+### Cancelled calls
+
+An MCP client can cancel a tool call with `notifications/cancelled`. The
+`requestId` has the same JSON value as the `id` of the call: `1` and `"1"` are
+different. xdbg ignores a cancel of an unknown or finished call, and a malformed
+one. xdbg writes the `reason` to its log, cut at 200 bytes. xdbg does not cancel
+`initialize`. A client must not use the `id` of a pending call again. If it does,
+a cancel of that `id` stops the first call only.
+
+xdbg sends no response for a cancelled call. If a call finishes before the
+cancel takes effect, xdbg can send its response.
+
+| Cancelled call | What it leaves behind |
+|---|---|
+| `listen` that waits for a connection | Nothing. xdbg releases the DBGp port, as at the time limit |
+| `request`, `request_from_files`, `run_command` that wait for a connection | Nothing. xdbg cancels the HTTP request, or kills the local command with its child processes. The process inside the container can still run |
+| The same calls, and `listen`, after the session exists | The session, as at the time limit. The script, the HTTP request and the command go on. `status` shows their end later (see [Late results](#late-results)) |
+| `run`, `run_to_line`, `step_into`, `step_over`, `step_out` | The script continues, because Xdebug cannot take the command back. `status` shows `state=running`, and later the result one time as `last_run:`. The script output stays for the next result. `run_to_line` removes its temporary breakpoint at that stop |
+| `container_status`, `container_enable`, `container_disable` | Nothing. xdbg kills the local command with its child processes |
+| All other tools | The tool runs to its end. xdbg drops only the response, with all that it shows. For example, the script output in the response of `eval`, `stop` or `detach` is then lost, and so are the reports of `status` |
+
+If the client cancels a `run` or a step before xdbg sends it to the engine, the
+script stays paused. With several sessions, a cancelled `run` or step no longer
+keeps the DBGp port open for sub-requests.
+
 ## Tools (`xdbg_*`)
 
 The server registers short tool names (`status`, `set_breakpoint`, …). The MCP

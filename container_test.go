@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -107,7 +108,7 @@ func TestNewMCPContainerTools(t *testing.T) {
 func TestCallContainerStatusTool(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.statusCmd = "echo xdebug is on"
-	resp := newMCP(s).handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"container_status"}`)})
+	resp := newMCP(s).handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"container_status"}`)})
 	b, _ := json.Marshal(resp.Result)
 	if resp.Error != nil || !strings.Contains(string(b), `"text":"xdebug is on"`) || strings.Contains(string(b), "isError") {
 		t.Fatalf("got %s / %+v", b, resp.Error)

@@ -48,6 +48,10 @@ type mcpTool struct {
 type mcpServer struct {
 	sess  *session
 	tools []mcpTool
+
+	// calls cancels a live tool call, by the key of its request id.
+	callMu sync.Mutex
+	calls  map[string]context.CancelFunc
 }
 
 func obj(props map[string]any, required ...string) map[string]any {
@@ -315,13 +319,17 @@ func (m *mcpServer) readRequests(rd *bufio.Reader, write func(*rpcResp), spawn f
 				log.Printf("invalid request: missing method")
 				write(&rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcErr{Code: -32600, Message: "invalid request: missing method"}})
 			} else if req.Method == "tools/call" && len(req.ID) != 0 {
+				// Before the next line is read, which can cancel this call.
+				ctx, end := m.register(req.ID)
 				spawn(func() {
-					if resp := m.handle(req); resp != nil {
+					resp := m.handle(ctx, req)
+					end() // before the write: the client can then use the id again
+					if resp != nil {
 						write(resp)
 					}
 				})
 			} else {
-				if resp := m.handle(req); resp != nil {
+				if resp := m.handle(m.sess.ctx, req); resp != nil {
 					write(resp)
 				}
 			}
@@ -332,8 +340,13 @@ func (m *mcpServer) readRequests(rd *bufio.Reader, write func(*rpcResp), spawn f
 	}
 }
 
-func (m *mcpServer) handle(req rpcReq) *rpcResp {
+// handle returns the response to req, or nil when it gets none. ctx is the
+// context of the call, see register.
+func (m *mcpServer) handle(ctx context.Context, req rpcReq) *rpcResp {
 	if len(req.ID) == 0 {
+		if req.Method == "notifications/cancelled" {
+			m.cancelCall(req.Params)
+		}
 		return nil // notification (e.g. notifications/initialized) — no reply
 	}
 	resp := &rpcResp{JSONRPC: "2.0", ID: req.ID}
@@ -355,7 +368,11 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 			resp.Error = &rpcErr{Code: -32602, Message: "invalid params: " + err.Error()}
 			return resp
 		}
-		text, err := m.call(p.Name, p.Arguments)
+		text, err := m.call(ctx, p.Name, p.Arguments)
+		// A cancelled call gets no response, see waitingTools.
+		if errors.Is(err, errCancelled) || !waitingTools[p.Name] && m.sess.callCancelled(ctx) {
+			return nil
+		}
 		if err != nil {
 			resp.Result = map[string]any{"content": []any{textContent(err.Error())}, "isError": true}
 		} else {
@@ -532,7 +549,7 @@ func timeoutArg(a map[string]any, def int) (time.Duration, error) {
 	return time.Duration(t) * time.Millisecond, nil
 }
 
-func (m *mcpServer) call(name string, a map[string]any) (string, error) {
+func (m *mcpServer) call(ctx context.Context, name string, a map[string]any) (string, error) {
 	s := m.sess
 	id := 0
 	if err := m.checkArgs(name, a); err != nil {
@@ -587,37 +604,37 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), headers, getStr(a, "body"), timeout)
+		return s.doRequest(ctx, getStr(a, "url"), getStr(a, "method"), headers, getStr(a, "body"), timeout)
 	case "request_from_files":
 		timeout, err := timeoutArg(a, 15000)
 		if err != nil {
 			return "", err
 		}
-		return s.DoRequestFromFiles(getStr(a, "url"), getStr(a, "method"), getStr(a, "headers_file"), getStr(a, "body_file"), timeout)
+		return s.doRequestFromFiles(ctx, getStr(a, "url"), getStr(a, "method"), getStr(a, "headers_file"), getStr(a, "body_file"), timeout)
 	case "listen":
 		timeout, err := timeoutArg(a, 30000)
 		if err != nil {
 			return "", err
 		}
-		return s.ListenWait(timeout)
+		return s.listenWait(ctx, timeout)
 	case "run_command":
 		timeout, err := timeoutArg(a, 30000)
 		if err != nil {
 			return "", err
 		}
-		return s.RunCommand(getStr(a, "command"), timeout)
+		return s.runCommand(ctx, getStr(a, "command"), timeout)
 	case "run":
-		return s.stepOf(id, "run", getBool(a, "locals"))
+		return s.stepOf(ctx, id, "run", getBool(a, "locals"))
 	case "run_to_line":
-		return s.runToLineOf(id, getStr(a, "file"), getInt(a, "line"))
+		return s.runToLineOf(ctx, id, getStr(a, "file"), getInt(a, "line"))
 	case "step_into":
-		return s.stepOf(id, "step_into", getBool(a, "locals"))
+		return s.stepOf(ctx, id, "step_into", getBool(a, "locals"))
 	case "step_over":
-		return s.stepOf(id, "step_over", getBool(a, "locals"))
+		return s.stepOf(ctx, id, "step_over", getBool(a, "locals"))
 	case "step_out":
-		return s.stepOf(id, "step_out", getBool(a, "locals"))
+		return s.stepOf(ctx, id, "step_out", getBool(a, "locals"))
 	case "pause":
-		return s.stepOf(id, "break", false)
+		return s.stepOf(ctx, id, "break", false)
 	case "stack":
 		return s.stackOf(id)
 	case "context":
@@ -654,11 +671,11 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	case "stop":
 		return s.stopOf(id)
 	case "container_status":
-		return s.XdebugContainerStatus()
+		return s.runShell(ctx, s.statusCmd)
 	case "container_enable":
-		return s.XdebugEnable()
+		return s.runShell(ctx, s.enableCmd)
 	case "container_disable":
-		return s.XdebugDisable()
+		return s.runShell(ctx, s.disableCmd)
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}

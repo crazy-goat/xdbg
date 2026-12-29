@@ -357,7 +357,7 @@ func assertNewerAttemptKept(t *testing.T, giveUp func(s *session, first *acceptA
 	s := newHTTPSession()
 	first := &acceptAttempt{}
 	ready := s.ready
-	second, acceptResult, err := s.openOnce(5*time.Second, 0)
+	second, acceptResult, err := s.openOnce(s.ctx, 5*time.Second, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +405,7 @@ func TestDropOrphanKeepsNewerAttempt(t *testing.T) {
 // TestRequestErrorKeepsNewerAttempt is the same case for a late HTTP client error.
 func TestRequestErrorKeepsNewerAttempt(t *testing.T) {
 	assertNewerAttemptKept(t, func(s *session, first *acceptAttempt, ready <-chan struct{}) {
-		err := s.requestErrorUnlessReady(first, ready, nil, io.EOF)
+		err := s.requestErrorUnlessReady(s.ctx, first, ready, nil, io.EOF)
 		if !errors.Is(err, io.EOF) {
 			t.Errorf("requestErrorUnlessReady = %v; want the client error", err)
 		}

@@ -545,7 +545,7 @@ func TestLateReportOfEarlyRunOfUnownedSession(t *testing.T) {
 		c, err := s.pick(2)
 		return err == nil && c.currentState() == "started"
 	})
-	runB := callAsync(func() (string, error) { return s.stepOf(2, "run", false) })
+	runB := callAsync(func() (string, error) { return s.stepOf(s.ctx, 2, "run", false) })
 	b.next("run")
 	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
 	c := dialMulti(t, listenerAddr(s), "c.php")

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 - `status` now shows once how a script ended after the call that waited for it, with its unread script output (`ended: session N: …`). This includes a session whose engine closed the connection by itself. xdbg keeps 5 unread reports (#206)
+- A client can now cancel a tool call with `notifications/cancelled`. The cancelled call ends and gets no response. `listen`, `request`, `run_command` and `container_*` stop their wait and their work when no session exists. `run` and the step tools leave the script running, and `status` shows the result later. Other tools run to their end. See "Cancelled calls" in the README (#230)
 - `status` now shows a `run_command` command that still runs after its call (`command_running: …`). When the command ends, `status` shows once its result and the output that no result showed (`command_ended: …`) (#206)
 
 ### Changed

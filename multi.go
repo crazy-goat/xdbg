@@ -5,6 +5,7 @@ package main
 // the pause events that end a waiting call early.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -207,9 +208,9 @@ func (s *session) dropConnLocked(c *engineConn) {
 // If the port is already in use, openOnce waits up to portWait for it to become
 // free. This lets multiple MCP instances coexist — one debugs while the other
 // waits for its turn.
-func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-chan error, error) {
+func (s *session) openOnce(ctx context.Context, timeout, portWait time.Duration) (*acceptAttempt, <-chan error, error) {
 	attempt := &acceptAttempt{result: make(chan error, 1), ready: make(chan struct{}), deadline: time.Now().Add(timeout)}
-	if err := s.attach(attempt, portWait, true); err != nil {
+	if err := s.attach(ctx, attempt, portWait, true); err != nil {
 		return nil, nil, err
 	}
 	s.mu.Lock()
@@ -223,16 +224,20 @@ func (s *session) openOnce(timeout, portWait time.Duration) (*acceptAttempt, <-c
 // attach gives attempt a the listener, opening it when nobody holds it. With
 // first, the attempt waits for an engine of its own: only one attempt does so
 // at a time, and it is refused when the session limit is reached.
-func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) error {
+func (s *session) attach(ctx context.Context, a *acceptAttempt, portWait time.Duration, first bool) error {
 	deadline := time.Now().Add(portWait)
 	for {
-		if s.ctx.Err() != nil {
-			return errShutdown
+		if ctx.Err() != nil {
+			return s.waitError()
 		}
-		if first {
-			s.openMu.Lock()
-		} else if !s.openMu.TryLock() {
-			return errors.New("another call is opening it")
+		// Not Lock: the holder can wait long for the port, and a cancel must
+		// end this call meanwhile.
+		if !s.openMu.TryLock() {
+			if !first {
+				return errors.New("another call is opening it")
+			}
+			time.Sleep(20 * time.Millisecond)
+			continue
 		}
 		s.mu.Lock()
 		if first && s.maxSessions > 1 {
@@ -258,7 +263,7 @@ func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) e
 			var err error
 			if first {
 				// With one session, acquireListener also refuses a second one.
-				if ln, err = s.acquireListener(max(0, time.Until(deadline))); err == nil {
+				if ln, err = s.acquireListener(ctx, max(0, time.Until(deadline))); err == nil {
 					s.setPortBusy(false)
 				}
 			} else {
@@ -891,7 +896,7 @@ func (s *session) watchPauses(c *engineConn, since int) *acceptAttempt {
 	s.mu.Unlock()
 	if open {
 		// The call works without the port, for example while an IDE holds it.
-		s.attach(w, 0, false) //nolint:errcheck // tryListen logs a busy port
+		s.attach(s.ctx, w, 0, false) //nolint:errcheck // tryListen logs a busy port
 	}
 	return w
 }
@@ -901,8 +906,9 @@ func (s *session) watchPauses(c *engineConn, since int) *acceptAttempt {
 // another session pauses at a breakpoint: c may wait for that one. The
 // goroutine that runs body owns the gate; after an early return it keeps the
 // result in c.lastRun for status. early reports that case: the output of the
-// script then stays buffered for the next result of c.
-func (s *session) continuation(c *engineConn, unlock func(), since int, body func() (string, error)) (out string, early bool, err error) {
+// script then stays buffered for the next result of c. The cancel of the call
+// of ctx returns early too, with errCancelled.
+func (s *session) continuation(ctx context.Context, c *engineConn, unlock func(), since int, body func() (string, error)) (out string, early bool, err error) {
 	type result struct {
 		out string
 		err error
@@ -942,8 +948,9 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		// After stop or detach there is nothing left to report.
-		if !c.ended {
+		// After stop or detach there is nothing left to report, and neither is
+		// there after a cancel that came before the command was sent.
+		if !c.ended && !errors.Is(err, errCancelled) {
 			c.lastRun = c.summaryLocked(err)
 		}
 	}()
@@ -951,6 +958,20 @@ func (s *session) continuation(c *engineConn, unlock func(), since int, body fun
 	var r result
 	select {
 	case r = <-done:
+	case <-ctx.Done():
+		s.mu.Lock()
+		// The end of the server detaches the session, which ends body. After
+		// the reply of the engine, body is about to end, and its result is the
+		// only copy of the stop.
+		if len(done) == 0 && s.callCancelled(ctx) && c.live() && c.answered.Load() == answered {
+			abandoned = true
+			c.claims--
+			c.awaited = true // no result says that the script ends
+			s.mu.Unlock()
+			return "", true, errCancelled
+		}
+		s.mu.Unlock()
+		r = <-done
 	case <-w.ready:
 		s.mu.Lock()
 		select {
@@ -1069,10 +1090,7 @@ func (s *session) outcome(a *acceptAttempt, command bool) (*engineConn, string, 
 		first.claims--
 		first.fromCommand = command
 		if first != c || state != "stopping" && state != "no session" {
-			first.awaited = true
-			if !first.live() {
-				s.keepReportLocked(first) // it ended, and this result does not say so
-			}
+			s.expectLocked(first)
 		}
 	}
 	var output string

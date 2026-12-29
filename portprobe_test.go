@@ -51,7 +51,7 @@ func TestAcquireListenerFreePortSkipsLsof(t *testing.T) {
 			s := newSession("/l", "/d")
 			s.dbgAddr = addr
 			calls := stubLsof(s, lsofCommand)
-			ln, err := s.acquireListener(0)
+			ln, err := s.acquireListener(s.ctx, 0)
 			if err != nil {
 				t.Fatalf("acquireListener(%q) = %v", addr, err)
 			}
@@ -94,7 +94,7 @@ func TestAcquireListenerAfterTimeWaitSkipsLsof(t *testing.T) {
 			s := newSession("/l", "/d")
 			s.dbgAddr = addr
 			calls := stubLsof(s, lsofCommand)
-			ln, err := s.acquireListener(0)
+			ln, err := s.acquireListener(s.ctx, 0)
 			if err != nil {
 				t.Fatalf("acquireListener = %v", err)
 			}
@@ -121,7 +121,7 @@ func TestAcquireListenerPermissionErrorIsNotBusy(t *testing.T) {
 		return exec.CommandContext(ctx, "false")
 	})
 	s.dbgAddr = addr
-	ln, err := s.acquireListener(0)
+	ln, err := s.acquireListener(s.ctx, 0)
 	if err == nil {
 		ln.Close()
 		t.Fatal("want a permission error")
@@ -176,7 +176,7 @@ func TestAcquireListenerBusyMessageNamesHolder(t *testing.T) {
 	calls := stubLsof(s, func(ctx context.Context, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "printf", "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nphpstorm 42 dev 3u IPv4 1 0t0 TCP %s (LISTEN)\n", addr)
 	})
-	_, err := s.acquireListener(0)
+	_, err := s.acquireListener(s.ctx, 0)
 	want := "xdebug port " + addr + " is busy (held by: phpstorm (pid=42 user=dev)) — another debugger is using it; wait for it to finish or stop that session"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
@@ -215,7 +215,7 @@ func TestAcquireListenerStalledLsof(t *testing.T) {
 	})
 	portWait := 100 * time.Millisecond
 	start := time.Now()
-	ln, err := s.acquireListener(portWait)
+	ln, err := s.acquireListener(s.ctx, portWait)
 	elapsed := time.Since(start)
 	if err == nil {
 		ln.Close()
@@ -272,7 +272,7 @@ func TestAcquireListenerDifferingAddresses(t *testing.T) {
 			if tt.busy && !mayBeHeld(addr) {
 				t.Fatalf("mayBeHeld(%q) = false with a conflicting holder", addr)
 			}
-			ln, err := s.acquireListener(0)
+			ln, err := s.acquireListener(s.ctx, 0)
 			if err == nil {
 				ln.Close()
 			}
@@ -312,7 +312,7 @@ func TestAcquireListenerNamesOnlyAPortHolder(t *testing.T) {
 				return exec.CommandContext(ctx, "sh", "-c", `printf %s "$2" >&2; printf %s "$1"`, "lsof",
 					strings.ReplaceAll(tt.stdout, "PORT", port), tt.stderr)
 			})
-			ln, err := s.acquireListener(0)
+			ln, err := s.acquireListener(s.ctx, 0)
 			if err == nil {
 				ln.Close()
 				t.Fatal("want a busy-port error")

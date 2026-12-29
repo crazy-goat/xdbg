@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,7 +43,7 @@ func TestToolsCallMalformedParams(t *testing.T) {
 		"bad arguments": `{"name":"status","arguments":"x"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(params)})
+			resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(params)})
 			if resp.Error == nil || resp.Error.Code != -32602 {
 				t.Fatalf("want JSON-RPC error -32602, got %+v", resp)
 			}
@@ -55,7 +56,7 @@ func TestToolsCallMalformedParams(t *testing.T) {
 
 func TestToolsCallValidParams(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"status","arguments":{}}`)})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"status","arguments":{}}`)})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("valid call failed: %+v", resp)
 	}
@@ -63,7 +64,7 @@ func TestToolsCallValidParams(t *testing.T) {
 
 func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -110,7 +111,7 @@ func TestSetBreakpointSchemaHasConditionParams(t *testing.T) {
 
 func TestBreakpointSchemasAcceptZeroHitValue(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -208,7 +209,7 @@ func TestPathArgumentsSayThatTheyAreNotExpanded(t *testing.T) {
 
 func TestRunToLineSchemaRequiresFileAndLine(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -293,7 +294,7 @@ func TestToolDescriptions_ListenBlocks(t *testing.T) {
 
 func TestPropertyGetToolSchema(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -325,7 +326,7 @@ func TestPropertyGetToolSchema(t *testing.T) {
 
 func TestContextToolSchema(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -365,7 +366,7 @@ func TestToolsCallBadContextIsError(t *testing.T) {
 		`{"name":"context","arguments":{"context":5}}`,
 		`{"name":"property_get","arguments":{"name":"$x","context":5}}`,
 	} {
-		resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(body)})
+		resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(body)})
 		if resp == nil || resp.Error != nil {
 			t.Fatalf("tools/call failed: %+v", resp)
 		}
@@ -381,7 +382,7 @@ func TestToolsCallSetBreakpointEngineError(t *testing.T) {
 	go eng.respond(`<response command="breakpoint_set"><error code="200"><message>breakpoint could not be set</message></error></response>`)
 	m := newMCP(s)
 
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"set_breakpoint","arguments":{"file":"a.php","line":3}}`)})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"set_breakpoint","arguments":{"file":"a.php","line":3}}`)})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("set_breakpoint must return a tool result, got %+v", resp)
 	}
@@ -403,7 +404,7 @@ func TestToolsCallBreakpointRemoveEngineError(t *testing.T) {
 	go eng.respond(`<response command="breakpoint_remove"><error code="205"><message>no such breakpoint</message></error></response>`)
 	m := newMCP(s)
 
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"breakpoint_remove","arguments":{"id":"q1"}}`)})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"breakpoint_remove","arguments":{"id":"q1"}}`)})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("breakpoint_remove must return a tool result, got %+v", resp)
 	}
@@ -429,7 +430,7 @@ func TestToolsCallBreakpointRemoveEmptyID(t *testing.T) {
 	m := newMCP(s)
 
 	for _, arguments := range []string{`{}`, `{"id":""}`} {
-		resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"breakpoint_remove","arguments":` + arguments + `}`)})
+		resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"breakpoint_remove","arguments":` + arguments + `}`)})
 		if resp == nil || resp.Error != nil {
 			t.Fatalf("breakpoint_remove must return a tool result, got %+v", resp)
 		}
@@ -457,7 +458,7 @@ func TestToolsCallListenBadInit(t *testing.T) {
 
 			m := newMCP(s)
 			start := time.Now()
-			resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"listen","arguments":{"timeoutMs":10000}}`)})
+			resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"listen","arguments":{"timeoutMs":10000}}`)})
 			requireConnected()
 			if resp == nil || resp.Error != nil {
 				t.Fatalf("listen must return a tool result, got %+v", resp)
@@ -481,7 +482,7 @@ func TestInitializeServerInfo(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
 	serverInfo := func() map[string]any {
 		t.Helper()
-		resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "initialize"})
+		resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "initialize"})
 		if resp.Error != nil || resp.Result == nil {
 			t.Fatalf("initialize failed: %+v", resp)
 		}
@@ -702,7 +703,7 @@ func TestServeIOConcurrentCalls(t *testing.T) {
 
 func TestWatchToolsListed(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -753,7 +754,7 @@ func TestWatchToolDescriptionsWarnSideEffectsAndFrame0(t *testing.T) {
 
 func TestToolsCallWatchAddAndList(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_add","arguments":{"expression":"$i"}}`)})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_add","arguments":{"expression":"$i"}}`)})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("watch_add call failed: %+v", resp)
 	}
@@ -770,7 +771,7 @@ func TestToolsCallWatchAddAndList(t *testing.T) {
 		t.Fatalf("watch_add text = %q; want watch 1 added: $i", text)
 	}
 
-	resp = m.handle(rpcReq{ID: json.RawMessage(`2`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_list","arguments":{}}`)})
+	resp = m.handle(context.Background(), rpcReq{ID: json.RawMessage(`2`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_list","arguments":{}}`)})
 	res, _ = resp.Result.(map[string]any)
 	content, _ = res["content"].([]any)
 	text, _ = content[0].(map[string]any)["text"].(string)
@@ -778,7 +779,7 @@ func TestToolsCallWatchAddAndList(t *testing.T) {
 		t.Fatalf("watch_list text = %q; want the watch and not paused note", text)
 	}
 
-	resp = m.handle(rpcReq{ID: json.RawMessage(`3`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_remove","arguments":{"id":1}}`)})
+	resp = m.handle(context.Background(), rpcReq{ID: json.RawMessage(`3`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_remove","arguments":{"id":1}}`)})
 	res, _ = resp.Result.(map[string]any)
 	content, _ = res["content"].([]any)
 	text, _ = content[0].(map[string]any)["text"].(string)
@@ -786,7 +787,7 @@ func TestToolsCallWatchAddAndList(t *testing.T) {
 		t.Fatalf("watch_remove text = %q; want watch 1 removed", text)
 	}
 
-	resp = m.handle(rpcReq{ID: json.RawMessage(`4`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_clear","arguments":{}}`)})
+	resp = m.handle(context.Background(), rpcReq{ID: json.RawMessage(`4`), Method: "tools/call", Params: json.RawMessage(`{"name":"watch_clear","arguments":{}}`)})
 	res, _ = resp.Result.(map[string]any)
 	content, _ = res["content"].([]any)
 	text, _ = content[0].(map[string]any)["text"].(string)
@@ -797,7 +798,7 @@ func TestToolsCallWatchAddAndList(t *testing.T) {
 
 func TestStepToolsHaveLocals(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -835,7 +836,7 @@ func TestStepToolsHaveLocals(t *testing.T) {
 }
 func TestSetExceptionBreakpointSchemaRequiresException(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -876,7 +877,7 @@ func TestSetExceptionBreakpointSchemaRequiresException(t *testing.T) {
 
 func TestSetExceptionBreakpointToolCall(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call",
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call",
 		Params: json.RawMessage(`{"name":"set_exception_breakpoint","arguments":{"exception":"RuntimeException"}}`)})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("set_exception_breakpoint call failed: %+v", resp)
@@ -893,7 +894,7 @@ func TestSetExceptionBreakpointToolCall(t *testing.T) {
 
 func TestSetFunctionBreakpointSchemaRequiresFunction(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("tools/list failed: %+v", resp)
 	}
@@ -940,7 +941,7 @@ func TestSetFunctionBreakpointSchemaRequiresFunction(t *testing.T) {
 
 func TestSetFunctionBreakpointToolCall(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call",
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call",
 		Params: json.RawMessage(`{"name":"set_function_breakpoint","arguments":{"function":"Foo::bar","on":"return"}}`)})
 	if resp.Error != nil || resp.Result == nil {
 		t.Fatalf("set_function_breakpoint call failed: %+v", resp)
@@ -968,7 +969,7 @@ func TestSchemaDefaultsDoNotChangeACall(t *testing.T) {
 		s.dbgAddr = "256.0.0.1:0" // the listener fails, so no call waits for an engine
 		s.containerExec = "true"
 		s.statusCmd, s.enableCmd, s.disableCmd = "status", "enable", "disable"
-		text, err := newMCP(s).call(name, args)
+		text, err := newMCP(s).call(context.Background(), name, args)
 		return fmt.Sprintf("text=%q err=%v", text, err)
 	}
 	for _, tool := range allTools() {

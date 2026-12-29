@@ -29,12 +29,12 @@ import (
 // When no session is established (no engine connected, or the handshake failed)
 // the request and its body read are cancelled. Otherwise the request stays alive
 // with no deadline until it finishes by itself.
-func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, error) {
+func (s *session) doAndWait(callCtx context.Context, req *http.Request, timeout time.Duration) (string, error) {
 	// Open the ephemeral listener before firing the request so the Xdebug
 	// connection arrives at an open port. The port is closed when this call
 	// returns, preventing stray browser requests from connecting.
 	// If the port is busy (another debugger), acquireListener waits up to 10s.
-	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
+	attempt, acceptResult, err := s.openOnce(callCtx, timeout, 10*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -66,13 +66,16 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		log.Printf("request completed: %s %s -> %s", req.Method, shownURL(req.URL), resp.Status)
 	}()
 
-	err = s.waitForSession(attempt, attempt.ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
+	err = s.waitForSession(callCtx, attempt, attempt.ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
 	if err == nil {
 		// A client error may have raced a handshake failure on the interrupt path.
 		err = s.attemptError(attempt)
 	}
 	if err != nil {
-		cancel()
+		// With a session, the request goes on.
+		if !errors.Is(err, errCancelled) || !s.leave(attempt, false) {
+			cancel()
+		}
 		return "", err
 	}
 
@@ -168,13 +171,13 @@ func requestBuildError(err error) error {
 // error. A closed ready means adopt already finished; an accepted connection
 // (acceptResult nil) means the handshake is still running and its result must
 // win over the client error.
-func (s *session) requestErrorUnlessReady(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, err error) error {
+func (s *session) requestErrorUnlessReady(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, err error) error {
 	select {
 	case <-ready:
 		return nil
 	case aerr := <-acceptResult:
 		if aerr == nil {
-			return s.awaitHandshake(attempt, ready)
+			return s.awaitHandshake(ctx, attempt, ready)
 		}
 	default:
 	}
@@ -184,7 +187,7 @@ func (s *session) requestErrorUnlessReady(attempt *acceptAttempt, ready <-chan s
 			return nil
 		default:
 		}
-		return s.awaitHandshake(attempt, ready)
+		return s.awaitHandshake(ctx, attempt, ready)
 	}
 	return fmt.Errorf("request failed: %w", err)
 }
@@ -199,6 +202,11 @@ func (s *session) requestErrorUnlessReady(attempt *acceptAttempt, ready <-chan s
 // the breakpoint and won't return until the session is resumed — while we wait
 // on the listener in the foreground.
 func (s *session) DoRequest(rawurl, method string, headers map[string]string, body string, timeout time.Duration) (string, error) {
+	return s.doRequest(s.ctx, rawurl, method, headers, body, timeout)
+}
+
+// doRequest is DoRequest for the call of ctx.
+func (s *session) doRequest(ctx context.Context, rawurl, method string, headers map[string]string, body string, timeout time.Duration) (string, error) {
 	if rawurl == "" {
 		return "", fmt.Errorf("url required")
 	}
@@ -217,7 +225,7 @@ func (s *session) DoRequest(rawurl, method string, headers map[string]string, bo
 		return "", fmt.Errorf("headers: %w", err)
 	}
 
-	return s.doAndWait(req, timeout)
+	return s.doAndWait(ctx, req, timeout)
 }
 
 // applyHeaders sets h on req. A name that is not a token is an error, and so is
@@ -259,6 +267,11 @@ func applyHeaders(req *http.Request, h map[string]string) error {
 // are an error; for a repeat of the same spelling, the last value wins.
 // body_file contains raw request body bytes.
 func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile string, timeout time.Duration) (string, error) {
+	return s.doRequestFromFiles(s.ctx, rawurl, method, headersFile, bodyFile, timeout)
+}
+
+// doRequestFromFiles is DoRequestFromFiles for the call of ctx.
+func (s *session) doRequestFromFiles(ctx context.Context, rawurl, method, headersFile, bodyFile string, timeout time.Duration) (string, error) {
 	if rawurl == "" {
 		return "", fmt.Errorf("url required")
 	}
@@ -297,7 +310,7 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 		}
 	}
 
-	return s.doAndWait(req, timeout)
+	return s.doAndWait(ctx, req, timeout)
 }
 
 // parseHeadersFile parses a JSON object with string values or HTTP-style

@@ -3430,7 +3430,7 @@ func TestTruncateLocalsKeepsUTF8(t *testing.T) {
 func TestOpenOnceBindsListenAddr(t *testing.T) {
 	s := newSession(t.TempDir(), "")
 	s.dbgAddr = "127.0.0.1:0" // port 0: the OS picks one, and lsof is skipped
-	if _, _, err := s.openOnce(2*time.Second, 0); err != nil {
+	if _, _, err := s.openOnce(s.ctx, 2*time.Second, 0); err != nil {
 		t.Fatalf("openOnce: %v", err)
 	}
 	t.Cleanup(s.closeLn)

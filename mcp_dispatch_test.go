@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -61,7 +62,7 @@ func TestGetStrMap(t *testing.T) {
 
 func TestHandleInitialize(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "initialize"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "initialize"})
 	res, ok := resp.Result.(map[string]any)
 	if resp.Error != nil || !ok {
 		t.Fatalf("got %+v", resp)
@@ -77,7 +78,7 @@ func TestHandleInitialize(t *testing.T) {
 
 func TestHandleUnknownMethod(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`5`), Method: "nope/nope"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`5`), Method: "nope/nope"})
 	if resp.Error == nil || resp.Error.Code != -32601 || string(resp.ID) != "5" {
 		t.Fatalf("got %+v, want error -32601 with id 5", resp)
 	}
@@ -88,14 +89,14 @@ func TestHandleUnknownMethod(t *testing.T) {
 
 func TestHandleNotificationNoReply(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	if resp := m.handle(rpcReq{Method: "tools/list"}); resp != nil {
+	if resp := m.handle(context.Background(), rpcReq{Method: "tools/list"}); resp != nil {
 		t.Fatalf("a request without id must get no reply, got %+v", resp)
 	}
 }
 
 func TestHandleToolsList(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/list"})
 	res, _ := resp.Result.(map[string]any)
 	tools, _ := res["tools"].([]mcpTool)
 	if len(tools) != 30 {
@@ -115,7 +116,7 @@ func TestHandleToolsList(t *testing.T) {
 
 func TestCallUnknownTool(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	_, err := m.call("no_such_tool", nil)
+	_, err := m.call(context.Background(), "no_such_tool", nil)
 	if err == nil || !strings.Contains(err.Error(), `unknown tool "no_such_tool"`) {
 		t.Fatalf("err = %v", err)
 	}
@@ -130,7 +131,7 @@ func TestCallWithoutSession(t *testing.T) {
 		"property_set": {"name": "$x", "value": "1"},
 	} {
 		t.Run(tool, func(t *testing.T) {
-			_, err := m.call(tool, args)
+			_, err := m.call(context.Background(), tool, args)
 			if err == nil || !strings.Contains(err.Error(), "no active session") {
 				t.Fatalf("err = %v, want no active session", err)
 			}
@@ -163,7 +164,7 @@ func TestCallSendsDBGpCommand(t *testing.T) {
 		t.Run(c.tool+" "+c.want, func(t *testing.T) {
 			s, eng := newActiveSession(t, "break")
 			got := eng.answer(xmlProlog + `<response command="x" transaction_id="1" status="break" id="1"/>`)
-			if _, err := newMCP(s).call(c.tool, c.args); err != nil {
+			if _, err := newMCP(s).call(context.Background(), c.tool, c.args); err != nil {
 				t.Fatalf("call: %v", err)
 			}
 			if cmd := <-got; cmd != c.want {
@@ -196,7 +197,7 @@ func TestCallToolsWithoutEngine(t *testing.T) {
 		t.Run(c.tool, func(t *testing.T) {
 			s := newSession("/l", "/d")
 			s.dbgAddr = "127.0.0.1:0" // listen: let the kernel pick a free port
-			out, err := newMCP(s).call(c.tool, c.args)
+			out, err := newMCP(s).call(context.Background(), c.tool, c.args)
 			if c.wantErr {
 				if err == nil || !strings.Contains(err.Error(), c.want) {
 					t.Fatalf("err = %v, want it to contain %q", err, c.want)
@@ -219,7 +220,7 @@ func TestToolsCallRequestRejectsNonStringHeader(t *testing.T) {
 			defer server.Close()
 			s := newHTTPSession()
 			ready := s.ready
-			_, err := newMCP(s).call("request", map[string]any{
+			_, err := newMCP(s).call(context.Background(), "request", map[string]any{
 				"url":     server.URL,
 				"headers": map[string]any{"X-A": value, "x-a": "2"},
 			})
@@ -242,7 +243,7 @@ func TestUnknownArgumentEveryTool(t *testing.T) {
 	m := newMCP(s)
 	for _, tool := range m.tools {
 		t.Run(tool.Name, func(t *testing.T) {
-			_, err := m.call(tool.Name, map[string]any{"no_such_arg": "x"})
+			_, err := m.call(context.Background(), tool.Name, map[string]any{"no_such_arg": "x"})
 			want := tool.Name + `: unknown argument "no_such_arg"; `
 			if err == nil || !strings.HasPrefix(err.Error(), want) {
 				t.Errorf("err = %v, want prefix %q", err, want)
@@ -281,15 +282,15 @@ func TestUnknownArgumentText(t *testing.T) {
 		{"watch_clear", map[string]any{"session": 1.0},
 			"watch_clear takes no session: watches are global; call it again without session"},
 	} {
-		if _, err := m.call(c.tool, c.args); err == nil || err.Error() != c.want {
+		if _, err := m.call(context.Background(), c.tool, c.args); err == nil || err.Error() != c.want {
 			t.Errorf("%s: err = %v, want %q", c.tool, err, c.want)
 		}
 	}
 	// A null session is no session, also for a tool that does not take it.
-	if _, err := m.call("breakpoint_clear", map[string]any{"session": nil}); err != nil {
+	if _, err := m.call(context.Background(), "breakpoint_clear", map[string]any{"session": nil}); err != nil {
 		t.Errorf("null session: %v", err)
 	}
-	if out, err := m.call("breakpoint_list", nil); err != nil || strings.Contains(out, "a.php") {
+	if out, err := m.call(context.Background(), "breakpoint_list", nil); err != nil || strings.Contains(out, "a.php") {
 		t.Errorf("a refused set_breakpoint changed the state: %q, %v", out, err)
 	}
 }
@@ -297,7 +298,7 @@ func TestUnknownArgumentText(t *testing.T) {
 // Extra fields of params, such as _meta of the MCP protocol, are not arguments.
 func TestUnknownArgumentIgnoresParamsFields(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	resp := m.handle(rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"status","arguments":{},"_meta":{"progressToken":1}}`)})
+	resp := m.handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"status","arguments":{},"_meta":{"progressToken":1}}`)})
 	if res, ok := resp.Result.(map[string]any); !ok || res["isError"] != nil {
 		t.Fatalf("result = %+v", resp)
 	}
@@ -321,7 +322,7 @@ func TestUnknownArgumentTextStaysShort(t *testing.T) {
 		{map[string]any{exact + strings.Repeat("x", 300): 1.0}, `argument "` + exact + `"...`},
 	} {
 		want := "stack: unknown " + c.want + "; valid arguments: session"
-		if _, err := m.call("stack", c.args); err == nil || err.Error() != want {
+		if _, err := m.call(context.Background(), "stack", c.args); err == nil || err.Error() != want {
 			t.Errorf("err = %v, want %q", err, want)
 		}
 	}
@@ -330,7 +331,7 @@ func TestUnknownArgumentTextStaysShort(t *testing.T) {
 // The check runs before the session is picked.
 func TestUnknownArgumentBeforeSessionPick(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
-	_, err := m.call("stack", map[string]any{"session": 99.0, "no_such_arg": 1.0})
+	_, err := m.call(context.Background(), "stack", map[string]any{"session": 99.0, "no_such_arg": 1.0})
 	if want := `stack: unknown argument "no_such_arg"; valid arguments: session`; err == nil || err.Error() != want {
 		t.Errorf("err = %v, want %q", err, want)
 	}
@@ -395,12 +396,12 @@ func TestArgumentTypeRefused(t *testing.T) {
 		{"request", map[string]any{"url": "http://127.0.0.1:1", "body": map[string]any{"token": "s3cret"}}, `"body" ` + str + "an object"},
 	} {
 		want := c.tool + ": argument " + c.want
-		if _, err := m.call(c.tool, c.args); err == nil || err.Error() != want {
+		if _, err := m.call(context.Background(), c.tool, c.args); err == nil || err.Error() != want {
 			t.Errorf("%s %v: err = %v, want %q", c.tool, c.args, err, want)
 		}
 	}
 	// No refused set_breakpoint call set a breakpoint.
-	if out, err := m.call("breakpoint_list", nil); err != nil || strings.Contains(out, "a.php") {
+	if out, err := m.call(context.Background(), "breakpoint_list", nil); err != nil || strings.Contains(out, "a.php") {
 		t.Errorf("a refused set_breakpoint changed the state: %q, %v", out, err)
 	}
 }
@@ -437,7 +438,7 @@ func TestArgumentTypeOwnTexts(t *testing.T) {
 		{"stack", map[string]any{"session": true}, "session must be a positive integer (see sessions_list), got true"},
 		{"request", map[string]any{"url": "http://127.0.0.1:1", "headers": "x"}, "headers: must be an object with string values"},
 	} {
-		if _, err := m.call(c.tool, c.args); err == nil || err.Error() != c.want {
+		if _, err := m.call(context.Background(), c.tool, c.args); err == nil || err.Error() != c.want {
 			t.Errorf("%s: err = %v, want %q", c.tool, err, c.want)
 		}
 	}
