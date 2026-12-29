@@ -695,6 +695,7 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 		previous.close()
 	}
 	noBreakpoints := len(s.pending) == 0
+	c.noRestop = noBreakpoints
 	if c.live() {
 		c.conn.SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed connection
 		// autoRun reports the stop itself, after it has set the queued

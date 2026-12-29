@@ -7,6 +7,7 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,6 +19,7 @@ type multiEngine struct {
 	conn net.Conn
 	cmds chan string // closed when xdbg closes the connection
 	sets chan string // the breakpoint_set commands, which get an answer at once
+	hold atomic.Bool // hand breakpoint_set to the test instead
 }
 
 // dialMulti connects an engine to addr. Every breakpoint_set gets the engine id
@@ -59,6 +61,10 @@ func playMulti(t *testing.T, conn net.Conn, script string) *multiEngine {
 				select {
 				case e.sets <- line:
 				default:
+				}
+				if e.hold.Load() {
+					e.cmds <- line
+					continue
 				}
 				e.reply(line, `<response command="breakpoint_set" id="70001"/>`)
 			default:

@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -19,7 +20,7 @@ func startRunAndQueue(t *testing.T) (s *session, eng *fakeEngine, runTx string, 
 	s, eng, runTx, run = startRun(t)
 	got, err := s.SetBreakpoint(bp{file: "a.php", line: 9})
 	want := "breakpoint queued q2 /l/a.php:9" +
-		"\nnote: the script is running (state=running); the current session gets the breakpoint at its next stop"
+		"\nnote: the script is running (state=running); the current session gets the breakpoint at its next stop, if the script stops again"
 	if err != nil || got != want {
 		t.Fatalf("SetBreakpoint = %q, %v; want %q", got, err, want)
 	}
@@ -188,7 +189,7 @@ func TestQueuedBreakpointWithTwoSessions(t *testing.T) {
 	}
 	// Session 2 is paused and gets it now.
 	got, err := s.SetBreakpoint(bp{file: "b.php", line: 9})
-	want := "breakpoint set id=q2 /l/b.php:9\nnote: session 1 gets the breakpoint at its next stop because its script is running (state=running)"
+	want := "breakpoint set id=q2 /l/b.php:9\nnote: session 1 gets the breakpoint at its next stop, if its script stops again (state=running)"
 	if err != nil || got != want {
 		t.Fatalf("SetBreakpoint = %q, %v; want %q", got, err, want)
 	}
@@ -230,4 +231,119 @@ func TestQueuedBreakpointInNewSession(t *testing.T) {
 		t.Errorf("listen = %q", got)
 	}
 	b.wantSets("9")
+}
+
+// The queued path sends the condition and the hit count.
+func TestQueuedBreakpointKeepsConditionAndHitCount(t *testing.T) {
+	s, eng, runTx, run := startRun(t)
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 9, condition: "$a > 1", hitValue: 2, hitCond: "=="}); err != nil {
+		t.Fatal(err)
+	}
+	eng.replyRun(runTx, breakAt5)
+	eng.expect(`breakpoint_set -t conditional -f "file:///d/a.php" -n 9 -h 2 -o == -- JGEgPiAx`, bpReply7)
+	await(t, run)
+}
+
+func TestQueuedBreakpointWithMaxSessionsOne(t *testing.T) {
+	s, a := pausedA(t, 1)
+	a.wantSets("4")
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	cmd := a.next("run")
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 9}); err != nil {
+		t.Fatal(err)
+	}
+	a.breakAt(cmd, "a.php", "4")
+	if got := await(t, run); !strings.HasSuffix(got, "\n"+activeQ2) {
+		t.Errorf("run = %q", got)
+	}
+	a.wantSets("9")
+}
+
+// A script that started without breakpoints does not stop again.
+func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	addr, result := listen(t, s)
+	a := dialMulti(t, addr, "a.php")
+	cmd := a.next("run")
+	got, err := s.SetBreakpoint(bp{file: "a.php", line: 9})
+	want := "breakpoint queued q1 /l/a.php:9\nnote: the script started without breakpoints and does not stop; the breakpoint waits for the next session"
+	if err != nil || got != want {
+		t.Errorf("SetBreakpoint = %q, %v; want %q", got, err, want)
+	}
+	a.finishRun(cmd)
+	a.stoppedAndClosed()
+	await(t, result)
+	a.wantSets()
+	if len(s.pending) != 1 {
+		t.Errorf("pending = %d; want 1", len(s.pending))
+	}
+}
+
+// Nobody gets the gate of a session that runs on its own between its stop and
+// its queued breakpoints.
+func TestAutoRunHoldsTheGateForQueuedBreakpoints(t *testing.T) {
+	s, a := pausedA(t, 3)
+	addr, result := listen(t, s)
+	b := dialMulti(t, addr, "b.php")
+	cmd := b.next("run")
+	b.wantSets("4")
+	if _, err := s.SetBreakpoint(bp{file: "b.php", line: 9}); err != nil {
+		t.Fatal(err)
+	}
+	a.wantSets("4", "9")
+	b.hold.Store(true)
+	b.breakAt(cmd, "b.php", "4")
+	set := b.next("breakpoint_set")
+	stack := callAsync(func() (string, error) { return s.stackOf(2) })
+	select {
+	case got := <-b.cmds:
+		t.Fatalf("engine got %q before the answer to breakpoint_set", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	b.reply(set, `<response command="breakpoint_set" id="70002"/>`)
+	b.reply(b.next("stack_get"), `<response command="stack_get"/>`)
+	await(t, stack)
+	await(t, result)
+}
+
+// A removal during the run of a session reaches its engine at the next stop,
+// before the queued breakpoints.
+func TestRemovalDuringRunIsSentAtTheNextStop(t *testing.T) {
+	const note = "\nnote: session 1 can still stop at a removed breakpoint one time; xdbg removes it at the next stop of the session"
+	for _, tt := range []struct {
+		name, want string
+		remove     func(s *session) (string, error)
+	}{
+		{"remove", "removed q1", func(s *session) (string, error) { return s.BreakpointRemove("q1") }},
+		{"clear", "cleared 1 breakpoint(s)", (*session).BreakpointClearAll},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, a, b := twoSessions(t)
+			a.wantSets("4")
+			run := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+			cmd := a.next("run")
+			removed := callAsync(func() (string, error) { return tt.remove(s) })
+			b.reply(b.next("breakpoint_remove"), bpRemoved)
+			if got := await(t, removed); got != tt.want+note {
+				t.Fatalf("reply = %q; want %q", got, tt.want+note)
+			}
+			if _, err := s.SetBreakpoint(bp{file: "a.php", line: 9}); err != nil {
+				t.Fatal(err)
+			}
+			a.breakAt(cmd, "a.php", "4")
+			rm := a.next("breakpoint_remove")
+			if !strings.HasSuffix(rm, " -d 70001") || len(a.sets) != 0 {
+				t.Fatalf("engine got %q with %d sets before it", rm, len(a.sets))
+			}
+			a.reply(rm, bpRemoved)
+			if got := await(t, run); !strings.Contains(got, "location=/l/a.php:4") || !strings.HasSuffix(got, "\n"+activeQ2) {
+				t.Errorf("run = %q", got)
+			}
+			a.wantSets("9")
+			// It is sent one time.
+			next := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+			a.breakAt(a.next("run"), "a.php", "9")
+			await(t, next)
+		})
+	}
 }

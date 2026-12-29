@@ -1268,10 +1268,15 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		if state != "running" && state != "unknown" {
 			continue
 		}
-		if several {
-			note += fmt.Sprintf("\nnote: session %d gets the breakpoint at its next stop because its script is running (state=%s)", c.id, state)
-		} else {
-			note += fmt.Sprintf("\nnote: the script is running (state=%s); the current session gets the breakpoint at its next stop", state)
+		switch {
+		case c.noRestop && several:
+			note += fmt.Sprintf("\nnote: session %d does not get it: its script started without breakpoints and does not stop", c.id)
+		case c.noRestop:
+			note += "\nnote: the script started without breakpoints and does not stop; the breakpoint waits for the next session"
+		case several:
+			note += fmt.Sprintf("\nnote: session %d gets the breakpoint at its next stop, if its script stops again (state=%s)", c.id, state)
+		default:
+			note += fmt.Sprintf("\nnote: the script is running (state=%s); the current session gets the breakpoint at its next stop, if the script stops again", state)
 		}
 	}
 	s.pending = append(s.pending, b)
@@ -1284,13 +1289,23 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 	return engineID, true, note, nil
 }
 
-// applyQueued sets in c every breakpoint that c has no answer for, such as one
-// that was set while its script ran. It sends nothing unless c is paused. The
+// applyQueued brings c up to date with the list. It removes the breakpoints of
+// removeIDs, then sets every one that c has no answer for, such as one that was
+// set while its script ran. It sends nothing unless c is paused. The
 // caller holds c.seqMu for writing and no other lock. It returns the note lines
 // for the result, each after a line break.
 func (s *session) applyQueued(c *engineConn) string {
 	if state := c.currentState(); !c.live() || state != "break" && state != "started" {
 		return ""
+	}
+	c.mu.Lock()
+	removed := c.removeIDs
+	c.removeIDs = nil
+	c.mu.Unlock()
+	for _, id := range removed {
+		if _, _, err := c.send("breakpoint_remove", "-d "+id, 0); err != nil {
+			log.Printf("session %d: removed breakpoint %s is still set: %v", c.id, escapeLine(id), err)
+		}
 	}
 	s.mu.Lock()
 	var queued []bp
@@ -1675,15 +1690,25 @@ func (s *session) takeBPsLocked(qid string) []engineRemoval {
 }
 
 // removeFromEngines sends the removals and returns a note for every session that
-// keeps breakpoints.
+// has not removed them. A running one removes them at its next stop.
 func (s *session) removeFromEngines(removals []engineRemoval) string {
 	var notes strings.Builder
 	failed := map[*engineConn]bool{}
 	for _, r := range removals {
 		_, _, err := s.cmdOn(r.c, "breakpoint_remove", "-d "+r.id)
-		if err != nil && r.c.live() && !failed[r.c] {
+		if err == nil || !r.c.live() {
+			continue
+		}
+		note := fmt.Sprintf("\nnote: session %d keeps the breakpoint: %v", r.c.id, err)
+		if isRefusal(err) {
+			r.c.mu.Lock()
+			r.c.removeIDs = append(r.c.removeIDs, r.id)
+			r.c.mu.Unlock()
+			note = fmt.Sprintf("\nnote: session %d can still stop at a removed breakpoint one time; xdbg removes it at the next stop of the session", r.c.id)
+		}
+		if !failed[r.c] {
 			failed[r.c] = true
-			fmt.Fprintf(&notes, "\nnote: session %d keeps the breakpoint: %v", r.c.id, err)
+			notes.WriteString(note)
 		}
 	}
 	return notes.String()

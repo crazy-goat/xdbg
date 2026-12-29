@@ -75,6 +75,12 @@ type engineConn struct {
 	finished bool   // the engine reported the end of the script
 	lastRun  string // result of a run or step that returned early; status shows it once
 	bpNotes  string // lines of applyQueued for the current stop
+	// removeIDs are the engine ids of removed breakpoints that a running script
+	// could not take; applyQueued removes them. Guarded by mu.
+	removeIDs []string
+	// noRestop marks a script that started without breakpoints: autoRun does not
+	// keep it after a stop. Set before the connection is published.
+	noRestop bool
 	dropped  bool   // the connection ended; a replaced one is only closed
 	fileuri  string // script of <init>
 	appid    string // process id of <init>; not unique across containers
