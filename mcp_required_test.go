@@ -47,12 +47,12 @@ func TestCallRefusesAMissingRequiredArgument(t *testing.T) {
 				p, _ := props[other].(map[string]any)
 				args[other] = argValue(p)
 			}
-			want := fmt.Sprintf("%s required", name)
-			if _, err := m.call(tool.Name, args); err == nil || !strings.Contains(err.Error(), want) {
+			want := fmt.Sprintf("%s: %s required", tool.Name, name)
+			if _, err := m.call(tool.Name, args); err == nil || err.Error() != want {
 				t.Errorf("%s without %q: err = %v", tool.Name, name, err)
 			}
 			args[name] = nil
-			if _, err := m.call(tool.Name, args); err == nil || !strings.Contains(err.Error(), want) {
+			if _, err := m.call(tool.Name, args); err == nil || err.Error() != want {
 				t.Errorf("%s with a null %q: err = %v", tool.Name, name, err)
 			}
 			checked++
@@ -67,7 +67,12 @@ func TestCallRefusesAMissingRequiredArgument(t *testing.T) {
 func TestCallKeepsItsOwnTextForAnEmptyRequiredValue(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
 	_, err := m.call("run_command", map[string]any{"command": ""})
-	if err == nil || !strings.Contains(err.Error(), "command required") {
+	if err == nil || err.Error() != "command required" {
 		t.Fatalf("err = %v, want the tool's own text for an empty command", err)
+	}
+	// property_set accepts an empty value: the call goes on to the session check.
+	_, err = m.call("property_set", map[string]any{"name": "$x", "value": ""})
+	if err == nil || strings.Contains(err.Error(), "required") {
+		t.Fatalf("err = %v, want the error for a missing session", err)
 	}
 }
