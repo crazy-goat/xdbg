@@ -103,9 +103,13 @@ func (o *commandOutput) Write(p []byte) (int, error) {
 func (o *commandOutput) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := strings.TrimSpace(string(o.buf))
+	out := string(o.buf)
 	if o.dropped {
-		return "(truncated: earlier output dropped) " + strings.ToValidUTF8(out, "")
+		out = strings.ToValidUTF8(out, "")
+	}
+	out = strings.TrimSpace(cleanOutput(out))
+	if o.dropped {
+		return "(truncated: earlier output dropped) " + out
 	}
 	return out
 }
@@ -344,12 +348,8 @@ func (b *stdoutBuffer) take() string {
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		fmt.Fprintf(&out, "[%d bytes of binary output]\n", total)
 	} else {
-		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		text = strings.Map(outputRune, strings.ReplaceAll(text, "\r", "\n"))
-		if text != "" {
-			for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-				out.WriteString("| " + line + "\n")
-			}
+		if text := cleanOutput(string(data)); text != "" {
+			markLines(&out, strings.TrimSuffix(text, "\n"))
 		}
 		if dropped > 0 {
 			fmt.Fprintf(&out, "[... %d bytes dropped ...]\n", dropped)
@@ -443,7 +443,8 @@ func (b bp) setArgs() string {
 	return strings.Join(parts, " ")
 }
 
-// describe renders the breakpoint location and filters with host paths.
+// describe renders the breakpoint location and filters with host paths, on one
+// line.
 func (b bp) describe(toHost func(string) string) string {
 	var s string
 	switch b.kind {
@@ -463,7 +464,7 @@ func (b bp) describe(toHost func(string) string) string {
 	if b.hitValue > 0 {
 		s += fmt.Sprintf(" hit%s%d", b.hitCond, b.hitValue)
 	}
-	return s
+	return escapeLine(s)
 }
 
 type session struct {
@@ -630,6 +631,13 @@ func outputRune(r rune) rune {
 		return '\n'
 	}
 	return printableRune(r)
+}
+
+// cleanOutput removes terminal control characters from the output of a script
+// or a command. CR and CRLF become line breaks; tabs stay.
+func cleanOutput(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.Map(outputRune, strings.ReplaceAll(s, "\r", "\n"))
 }
 
 // printableRune is a strings.Map filter that drops control and other
@@ -1786,20 +1794,10 @@ func (s *session) watchListOf(id int) (string, error) {
 	}
 	var b strings.Builder
 	for _, w := range ws {
-		fmt.Fprintf(&b, "[%d] %s\n", w.id, escapeWatchLine(w.expr))
+		fmt.Fprintf(&b, "[%d] %s\n", w.id, escapeLine(w.expr))
 	}
 	b.WriteString("(not paused; values are shown after the next run/step)")
 	return b.String(), nil
-}
-
-// escapeWatchLine replaces CR and LF with literal \r and \n sequences so
-// every watch stays on one line.
-func escapeWatchLine(sv string) string {
-	if !strings.ContainsAny(sv, "\r\n") {
-		return sv
-	}
-	r := strings.NewReplacer("\r", "\\r", "\n", "\\n")
-	return r.Replace(sv)
 }
 
 // watchesLocked evaluates a snapshot of the watches and renders the watches
@@ -1813,15 +1811,17 @@ func (c *engineConn) watchesLocked(ws []watch) string {
 	var b strings.Builder
 	b.WriteString("watches:")
 	for _, w := range ws {
-		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, escapeWatchLine(w.expr))
+		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, escapeLine(w.expr))
 		p, err := c.evalPropLocked(w.expr)
 		switch {
 		case err != nil:
-			b.WriteString(escapeWatchLine(err.Error()))
+			// An engine error is escaped already; other errors of send are not.
+			// A second call changes nothing.
+			b.WriteString(escapeLine(err.Error()))
 		case p == nil:
 			b.WriteString("(no result)")
 		default:
-			b.WriteString(truncateBytes(escapeWatchLine(summarize(*p)), maxWatchValueBytes))
+			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
 		}
 	}
 	return b.String()
@@ -1971,7 +1971,7 @@ func describeEngineBkpt(e xBkpt, toHost func(string) string) string {
 	if e.Type != "exception" && e.HitValue > 0 {
 		s += fmt.Sprintf(" hit%s%d", e.HitCond, e.HitValue)
 	}
-	return s
+	return escapeLine(s)
 }
 
 // exceptionLocked is the exception= line of the current stop, or "". The
@@ -1980,12 +1980,12 @@ func (c *engineConn) exceptionLocked(maxMsg int) string {
 	if c.excClass == "" {
 		return ""
 	}
-	out := "exception=" + c.excClass
+	out := "exception=" + escapeLine(c.excClass)
 	if c.excCode != "" {
-		out += " (code " + c.excCode + ")"
+		out += " (code " + escapeLine(c.excCode) + ")"
 	}
 	if c.excMsg != "" {
-		out += ": " + truncateBytes(c.excMsg, maxMsg)
+		out += ": " + truncateBytes(escapeLine(c.excMsg), maxMsg)
 	}
 	return out
 }
@@ -2021,7 +2021,7 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
-		out += "\nreturn_value=(" + p.Type + ") " + summarize(p)
+		out += "\nreturn_value=(" + escapeLine(p.Type) + ") " + summarize(p)
 	}
 	if c.shutdown {
 		out += "\nnote: script is in shutdown; stack and context are not available, eval still works"
@@ -2206,7 +2206,7 @@ func (s *session) stackOf(id int) (string, error) {
 	}
 	header := b.Len()
 	for _, st := range r.Stacks {
-		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, st.Where, s.toHost(st.Filename), st.Lineno)
+		fmt.Fprintf(&b, "#%d %s  %s:%d\n", st.Level, escapeLine(st.Where), escapeLine(s.toHost(st.Filename)), st.Lineno)
 	}
 	if b.Len() == header {
 		if c.shutdown {
@@ -2302,6 +2302,18 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 	if p == nil {
 		return "(no result)", nil
 	}
+	if p.Type == "string" && !isContainer(*p) {
+		// The whole value that the engine sent: a block, or one line.
+		v := decodeVal(*p)
+		text, sep := renderString(v), " "
+		if block, ok := stringBlock(v); ok {
+			text, sep = block, "\n"
+		}
+		if int(p.Size) > len(v) {
+			text += fmt.Sprintf("%s(%d bytes, showing %d)", sep, p.Size, len(v))
+		}
+		return text, nil
+	}
 	return summarize(*p), nil
 }
 
@@ -2350,8 +2362,16 @@ func (s *session) propertyGetOf(id int, name string, stackDepth, page, depth, ma
 	}
 	out := formatTree(r.Props[0], depth)
 	if len(out) > maxPropertyOutput {
+		// A cut string block keeps its end line.
+		_, rest, _ := strings.Cut(out, "\n")
+		isBlock := strings.HasPrefix(rest, "--- string (")
 		out = strings.ToValidUTF8(out[:maxPropertyOutput], "")
-		out += "\n… (output cut at 64 KB)"
+		note := "output cut at 64 KB"
+		if isBlock && !strings.Contains(out, "\n--- end of string ---") {
+			out = strings.TrimSuffix(out, "\n") + "\n--- end of string ---"
+			note = "string and output cut at 64 KB"
+		}
+		out += "\n… (" + note + ")"
 	}
 	return out, nil
 }

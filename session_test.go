@@ -3273,7 +3273,7 @@ func TestStepWatchMultiline(t *testing.T) {
 	want := []string{
 		"watches:",
 		`  [1] $a\n$b = 2`,
-		`  [2] $s = line1\nline2\rline3`,
+		`  [2] $s = "line1\nline2\rline3"`,
 	}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("watches lines = %q; want %q", lines, want)
