@@ -439,8 +439,22 @@ is queued for the next session.
 ### Stop and detach of a running script
 
 A script that runs does not read commands. `xdbg_stop` and `xdbg_detach` wait
-500 ms for the reply and then close the connection. The script continues. These
-results are from Xdebug 3.3.2:
+500 ms for the reply and then close the connection. The script continues. This
+is not an error. The reply then has a second line:
+
+```
+stopped
+the engine did not answer, so xdbg dropped the connection; the script may still run
+```
+
+`xdbg_detach` shows `detached` as the first line. The second line does not
+appear if the engine reported the end of the script before.
+
+The engine can also stop to read while xdbg writes another command to it.
+`xdbg_stop` and `xdbg_detach` wait 500 ms in total for the write and the reply,
+and then close the connection. The reply has the same second line.
+
+These results are from Xdebug 3.3.2:
 
 - After `detach`, the script runs to its end.
 - After `stop`, the script reads the command at its next breakpoint and ends
@@ -1091,7 +1105,21 @@ not: `xdbg_pause` returns
 `engine does not support async break (supports_async=0)` at once, sends nothing
 to the engine, and the script continues. If a `run` or step is pending, wait for
 it. Otherwise check `xdbg_status`. To end the session, use `xdbg_stop` or
-`xdbg_detach`. MCP calls are handled
+`xdbg_detach`.
+
+`xdbg_pause` has 500 ms in total. This time includes the wait for the write of
+another command and the wait for the reply to `break`. Then it returns an error:
+
+- `break: not sent within 500ms: the write of another command is blocked`. xdbg
+  sent nothing, and the connection stays.
+- `break: not sent within 500ms: the engine did not read it`. xdbg sent nothing,
+  and the connection stays.
+- `break: no response within 500ms`. The connection stays, and a pending `run`
+  continues.
+
+If xdbg writes only a part of the `break` command, it drops the connection.
+
+MCP calls are handled
 concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
 an `xdbg_run` is pending. With an engine that accepts `break`, the reply is
 `pause sent; …` and the pending call reports where the script stops.
