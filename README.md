@@ -466,6 +466,8 @@ signal that the parent process ignores stays ignored.
 The HTTP connection of `request` closes when xdbg ends. PHP can then abort the
 script when it writes output, unless `ignore_user_abort` is on.
 
+After a signal, xdbg exits with code 0.
+
 Steps 2 to 4 have a limit of 2 s. `SIGKILL` of xdbg skips all these steps: the
 commands then stay alive.
 
@@ -869,8 +871,12 @@ with an established session, such as one paused at a breakpoint, stays alive
 until xdbg ends.
 
 **Process group:** the command runs in its own process group. The cancel kills
-the whole group: `sh` and its child processes. A child that makes its own
-process group or session survives. `docker exec` and `docker compose exec` do
+the whole group: `sh` and its child processes. It also kills a background job
+when `sh` has ended and xdbg still reads the output. A command that ends by
+itself keeps its background jobs. A child that makes its own process group or
+session survives. The command has no terminal of its own: if xdbg runs in a
+terminal, a command that opens `/dev/tty` (for example for a password) stops
+until its time limit. `docker exec` and `docker compose exec` do
 not stop the process inside the container. That process keeps running and can
 change data. Check it before you run the command again, for example with
 `docker compose top php`.

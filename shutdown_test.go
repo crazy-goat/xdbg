@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -218,74 +217,187 @@ func TestContainerTimeoutKillsCommandTree(t *testing.T) {
 	wantNoProcess(t, readPIDs(t, filepath.Join(s.projectDir, "pids")))
 }
 
+// sh exits while its background job still holds the output pipe, so os/exec
+// does not call Cancel any more. The cancel still kills the job.
+func TestCancelKillsJobOfExitedShell(t *testing.T) {
+	s := shutdownSession(t, 1, false)
+	done := callAsync(func() (string, error) {
+		return s.runShell(`true; sleep 30 & echo $$ $! >pids.tmp; mv pids.tmp pids; exit 3`)
+	})
+	pids := readPIDs(t, filepath.Join(s.projectDir, "pids"))
+	wantNoProcess(t, pids[:1]) // sh is reaped
+	s.stopWaits(errShutdown)
+	await(t, done)
+	wantNoProcess(t, pids[1:])
+}
+
+// A command that ends by itself keeps its background jobs.
+func TestCommandEndKeepsBackgroundJob(t *testing.T) {
+	s := shutdownSession(t, 1, false)
+	s.commandWaitDelay = 50 * time.Millisecond
+	if _, err := s.runShell(`true; sleep 30 & echo $! >pids`); err != nil {
+		t.Fatal(err)
+	}
+	pid := readPIDs(t, filepath.Join(s.projectDir, "pids"))[0]
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("the background job is gone: %v", err)
+	}
+}
+
 // The command exits by itself when the time limit ends: xdbg did not stop it.
 func TestCommandThatExitedIsNotStopped(t *testing.T) {
 	s := shutdownSession(t, 1, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c, _, killed := s.shellCommand(ctx, "exit 3")
+	// The job keeps the process group alive, so that the kill succeeds.
+	c, _, killed := s.shellCommand(ctx, `sleep 30 & echo $! >pids.tmp; mv pids.tmp pids; exit 3`)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond) // it has exited, and Wait has not seen it
+	job := readPIDs(t, filepath.Join(s.projectDir, "pids"))
+	waitFor(t, "the exit of sh", func() bool {
+		out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(c.Process.Pid)).Output()
+		return err == nil && strings.HasPrefix(string(out), "Z")
+	})
 	cancel()
-	time.Sleep(20 * time.Millisecond)
+	wantNoProcess(t, job) // Cancel has run
 	_ = c.Wait()
 	if killed() {
 		t.Fatal("killed() = true for a command that exited by itself")
 	}
 }
 
+// shutdown waits for the end of a command that no call waits for any more, such
+// as the command of a paused script.
+func TestShutdownWaitsForCommands(t *testing.T) {
+	s := shutdownSession(t, 1, true)
+	send, eof := serveUntilEOF(t, s)
+	send(toolLine(1, "run_command", `{"command":"sh -c 'trap \"\" TERM; `+pidCommand+`'","timeoutMs":60000}`))
+	pids := readPIDs(t, filepath.Join(s.projectDir, "pids"))
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	e := dialMulti(t, listenerAddr(s), "a.php")
+	live := func() (n, waiting int) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.liveConnsLocked()), len(s.waiting)
+	}
+	waitFor(t, "the end of the call", func() bool { n, w := live(); return n == 1 && w == 0 })
+	// Without a session, no detach hides a missing wait.
+	_ = e.conn.Close()
+	waitFor(t, "the end of the session", func() bool { n, _ := live(); return n == 0 })
+	// The kill comes signalGrace after this.
+	s.stopWaits(signalCause{syscall.SIGTERM})
+	eof()
+	if err := syscall.Kill(pids[0], 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("sh after the end of the server: %v; want ESRCH", err)
+	}
+	wantNoProcess(t, pids)
+}
+
+// Something that does not end must not keep the server alive.
+func TestShutdownHasLimit(t *testing.T) {
+	s := shutdownSession(t, 1, false)
+	s.shutdownLimit = 100 * time.Millisecond
+	s.cmds.Add(1)
+	defer s.cmds.Done()
+	_, eof := serveUntilEOF(t, s)
+	eof()
+}
+
+// startXdbg runs the test binary as xdbg. wrap is a command that execs it.
+func startXdbg(t *testing.T, dir string, wrap ...string) (xdbg *exec.Cmd, stdin io.WriteCloser, stderr *bytes.Buffer, done chan error) {
+	t.Helper()
+	args := append(wrap, os.Args[0], "mcp", "--dbg-port", "0", "--listen-addr", "127.0.0.1", "--local-root", dir, "--container-exec", "env")
+	xdbg = exec.Command(args[0], args[1:]...)
+	xdbg.Env = append(os.Environ(), "XDBG_TEST_MAIN=1")
+	stdin, err := xdbg.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr = &bytes.Buffer{}
+	xdbg.Stderr = stderr
+	if err := xdbg.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done = make(chan error, 1)
+	go func() { done <- xdbg.Wait() }()
+	t.Cleanup(func() { _ = xdbg.Process.Kill() })
+	return xdbg, stdin, stderr, done
+}
+
+func wantExit(t *testing.T, done chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("xdbg ended with %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("xdbg did not end")
+	}
+}
+
+// A signal that the parent ignores (nohup) stays ignored.
+func TestIgnoredSignalStaysIgnored(t *testing.T) {
+	dir := t.TempDir()
+	xdbg, stdin, _, done := startXdbg(t, dir, "sh", "-c", `trap "" INT; exec "$@"`, "sh")
+	// A command that runs shows that xdbg has set up its signals.
+	if _, err := io.WriteString(stdin, toolLine(1, "run_command", `{"command":"sh -c ': >ready; sleep 30'","timeoutMs":60000}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !waitForFile(filepath.Join(dir, "ready")) {
+		t.Fatal("the command did not start")
+	}
+	if err := xdbg.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("xdbg ended after an ignored SIGINT: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	_ = stdin.Close()
+	wantExit(t, done)
+}
+
 func TestSignalEndsServer(t *testing.T) {
-	// A shell starts a background job with SIGINT ignored, and xdbg keeps an
-	// ignored signal ignored. A caught signal has the default in a child.
+	// A shell starts a background job with SIGINT ignored, as check scripts do,
+	// and a child inherits that. Notify makes the signal caught here, and a
+	// caught signal has its default action in a child.
 	caught := make(chan os.Signal, 1)
 	signal.Notify(caught, syscall.SIGINT, syscall.SIGHUP)
 	t.Cleanup(func() { signal.Stop(caught) })
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
-		t.Run(sig.String(), func(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sig  syscall.Signal
+		trap string
+		got  bool // the command records the signal
+	}{
+		"INT":          {syscall.SIGINT, `trap "echo >got; exit" INT`, true},
+		"TERM":         {syscall.SIGTERM, `trap "echo >got; exit" TERM`, true},
+		"HUP":          {syscall.SIGHUP, `trap "echo >got; exit" HUP`, true},
+		"TERM ignored": {syscall.SIGTERM, `trap "" TERM INT HUP`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			// The command records the signal, so that Ctrl-C still reaches it.
-			name := map[syscall.Signal]string{syscall.SIGINT: "INT", syscall.SIGTERM: "TERM", syscall.SIGHUP: "HUP"}[sig]
-			script := `trap "echo >got; exit" ` + name + "\n" + pidCommand + "\n"
-			if err := os.WriteFile(filepath.Join(dir, "cmd.sh"), []byte(script), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "cmd.sh"), []byte(tc.trap+"\n"+pidCommand+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			xdbg := exec.Command(os.Args[0], "mcp", "--dbg-port", "0", "--listen-addr", "127.0.0.1", "--local-root", dir, "--container-exec", "env")
-			xdbg.Env = append(os.Environ(), "XDBG_TEST_MAIN=1")
-			stdin, err := xdbg.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var stderr bytes.Buffer
-			xdbg.Stderr = &stderr
-			if err := xdbg.Start(); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan error, 1)
-			go func() { done <- xdbg.Wait() }()
-			t.Cleanup(func() { _ = xdbg.Process.Kill() })
-			w := bufio.NewWriter(stdin)
-			_, _ = w.WriteString(toolLine(1, "run_command", `{"command":"sh cmd.sh","timeoutMs":60000}`))
-			if err := w.Flush(); err != nil {
+			xdbg, stdin, stderr, done := startXdbg(t, dir)
+			if _, err := io.WriteString(stdin, toolLine(1, "run_command", `{"command":"sh cmd.sh","timeoutMs":60000}`)); err != nil {
 				t.Fatal(err)
 			}
 			pids := readPIDs(t, filepath.Join(dir, "pids"))
-			if err := xdbg.Process.Signal(sig); err != nil {
+			if err := xdbg.Process.Signal(tc.sig); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("xdbg ended with %v: %s", err, stderr.String())
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("xdbg did not end after " + sig.String())
-			}
+			wantExit(t, done)
 			wantNoProcess(t, pids)
-			if _, err := os.Stat(filepath.Join(dir, "got")); err != nil {
-				t.Fatalf("the command did not get %s: %v", name, err)
+			if !strings.Contains(stderr.String(), "shutting down") {
+				t.Errorf("no log line of the signal: %s", stderr)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "got")); tc.got && err != nil {
+				t.Fatalf("the command did not get the signal: %v", err)
 			}
 		})
 	}

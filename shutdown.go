@@ -123,6 +123,20 @@ func killTree(ctx context.Context, c *exec.Cmd) {
 	}
 }
 
+// killRest kills what is left of the process group of c after c.Run. os/exec
+// does not call Cancel after it has reaped sh, so a background job of a shell
+// that has ended needs this.
+//
+// sh is reaped here, but its group id is still safe: the kernel does not give
+// this number to a new process while the group has a member. Without a member,
+// the kill fails with ESRCH. Another group could get the number only if the
+// system used up all process ids since the reap, at most commandWaitDelay ago.
+func killRest(c *exec.Cmd) {
+	if c.Process != nil {
+		syscall.Kill(-c.Process.Pid, syscall.SIGKILL) //nolint:errcheck // ESRCH: nothing is left
+	}
+}
+
 // stoppedBySignal reports whether a signal ended the process of c. Call it
 // after c.Wait.
 func stoppedBySignal(c *exec.Cmd) bool {

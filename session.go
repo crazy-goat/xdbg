@@ -2487,7 +2487,7 @@ func (s *session) runShell(cmd string) (string, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.containerTimeout)
 	defer cancel()
 	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+cmd)
-	err := runCommandProcess(c)
+	err := runCommandProcess(ctx, c)
 	switch {
 	case err == nil:
 		return out.String(), nil
@@ -2527,10 +2527,14 @@ func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *co
 	return c, out, func() bool { return killed.Load() && stoppedBySignal(c) }
 }
 
-// runCommandProcess runs c. A command that succeeded is not an error, also when
-// a child still holds the output pipe or ctx ended at the same moment.
-func runCommandProcess(c *exec.Cmd) error {
+// runCommandProcess runs c, which shellCommand made with ctx. A command that
+// succeeded is not an error, also when a child still holds the output pipe or
+// ctx ended at the same moment.
+func runCommandProcess(ctx context.Context, c *exec.Cmd) error {
 	err := c.Run()
+	if ctx.Err() != nil {
+		killRest(c)
+	}
 	if c.ProcessState != nil && c.ProcessState.Success() {
 		return nil
 	}
@@ -2849,7 +2853,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		defer s.cmds.Done()
 		defer close(done)
 		defer cancel()
-		err := runCommandProcess(c)
+		err := runCommandProcess(ctx, c)
 		result = commandResult{out.String(), err}
 		resultCh <- result
 		switch {
