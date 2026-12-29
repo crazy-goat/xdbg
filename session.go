@@ -2036,12 +2036,12 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		// that run. The call counts before the command goes out, so that
 		// autoRun keeps the session at the stop that pause causes, also when
 		// the script started without breakpoints.
-		c.pauses.Add(1)
+		c.pauseCalls.Add(1)
 		r, _, err := c.send("break", "", controlTimeout)
 		if err != nil {
 			// r is set when the engine answered with an error.
 			if r != nil || errors.Is(err, errNotSent) {
-				c.pauses.Add(-1)
+				c.pauseCalls.Add(-1)
 			}
 			return "", err
 		}
@@ -2050,7 +2050,7 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		// call reports the stop.
 		if r.Status == "" {
 			if r.Success == "0" {
-				c.pauses.Add(-1)
+				c.pauseCalls.Add(-1)
 				return "", errors.New(`the engine did not accept break (success="0")`)
 			}
 			out = "pause sent; if a run or step is pending, that call reports where the script stops"
