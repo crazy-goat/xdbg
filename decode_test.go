@@ -118,3 +118,26 @@ func TestEngineStatusAndBreakpointTextStaysOnOneLine(t *testing.T) {
 		t.Fatalf("SetBreakpoint() = %q, %v", id, err)
 	}
 }
+
+// --- a break reply without a location (issue #218) --------------------------
+
+func TestBreakReplyWithoutLocationClearsPreviousLocation(t *testing.T) {
+	s, eng := newActiveSession(t, "started")
+	first := eng.answer(xmlProlog + `<response command="step_into" status="break" reason="ok">` +
+		`<message filename="file:///d/a.php" lineno="3"/></response>`)
+	out, err := s.step("step_into", false)
+	<-first
+	if err != nil || !strings.Contains(out, "location=/l/a.php:3") {
+		t.Fatalf("first step() = %q, %v; want the location /l/a.php:3", out, err)
+	}
+
+	second := eng.answer(xmlProlog + `<response command="step_over" status="break" reason="ok"/>`)
+	out, err = s.step("step_over", false)
+	<-second
+	if err != nil || !strings.Contains(out, "\nlocation=-") || strings.Contains(out, "a.php") {
+		t.Fatalf("step() without a message = %q, %v; want location=-", out, err)
+	}
+	if status := s.Status(); !strings.Contains(status, "\nlocation=-\n") {
+		t.Fatalf("Status() = %q; want location=-", status)
+	}
+}

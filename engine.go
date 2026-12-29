@@ -675,9 +675,9 @@ func (c *engineConn) applyResp(r *xResp) {
 func (c *engineConn) applyRespLocked(r *xResp) {
 	if r.Status != "" {
 		c.state = escapeLine(r.Status) // printed on state= lines
-		if r.Status != "break" {
-			c.clearLocationLocked()
-		}
+		// A break reply can have no message, so the old location must not
+		// stay when this one carries none (#218).
+		c.clearLocationLocked()
 		if r.Message != nil {
 			c.excClass = r.Message.Exception
 			c.excCode = r.Message.Code
