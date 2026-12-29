@@ -80,12 +80,14 @@ type engineConn struct {
 	// removeIDs are the engine ids of removed breakpoints that a running script
 	// could not take; applyQueued removes them. Guarded by mu.
 	removeIDs []string
-	// noRestop marks a script that started without breakpoints: autoRun does not
-	// keep it after a stop. Set before the connection is published.
-	noRestop bool
-	dropped  bool   // the connection ended; a replaced one is only closed
-	fileuri  string // script of <init>
-	appid    string // process id of <init>; not unique across containers
+	// pauseStop marks a pause that the user asked for while the script runs:
+	// autoRun keeps the session at the stop that follows, also when the script
+	// started without breakpoints. It is set before the break command goes
+	// out, so the stop cannot pass it, and cleared when the engine refuses.
+	pauseStop atomic.Bool
+	dropped   bool   // the connection ended; a replaced one is only closed
+	fileuri   string // script of <init>
+	appid     string // process id of <init>; not unique across containers
 	// stdout is the script output of this connection; nil without capture.
 	stdout     *stdoutBuffer
 	asyncBreak bool // engine supports `break` while running (supports_async); optimistic by default

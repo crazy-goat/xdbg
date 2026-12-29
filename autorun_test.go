@@ -179,6 +179,52 @@ func TestAutoRunLostConnectionOfAnotherSession(t *testing.T) {
 	}
 }
 
+// Pause keeps the session of a script that started without breakpoints at
+// the stop that pause causes. A pause that the engine refuses does not.
+func TestAutoRunPauseKeepsSession(t *testing.T) {
+	for name, tc := range map[string]struct {
+		success string
+		kept    bool
+	}{
+		"accepted": {"1", true},
+		"refused":  {"0", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newMultiSession(t, 1, false)
+			addr, result := listen(t, s)
+			a := dialMulti(t, addr, "a.php")
+			cmd := a.next("run")
+			paused := callAsync(func() (string, error) { return s.step("break", false) })
+			a.reply(a.next("break"), `<response command="break" success="`+tc.success+`"/>`)
+			if tc.kept {
+				if got := await(t, paused); got != pauseSent {
+					t.Fatalf("pause = %q; want %q", got, pauseSent)
+				}
+			} else if got, want := await(t, paused), `error: the engine did not accept break (success="0")`; got != want {
+				t.Fatalf("pause = %q; want %q", got, want)
+			}
+			a.breakAt(cmd, "a.php", "5")
+			got := await(t, result)
+			if !tc.kept {
+				if !strings.HasPrefix(got, "state=no session\n") {
+					t.Errorf("listen = %q; want no session", got)
+				}
+				a.wantGone()
+				return
+			}
+			if want := "state=break\nlocation=/l/a.php:5\nbreakpoints=0"; got != want {
+				t.Fatalf("listen = %q; want %q", got, want)
+			}
+			// The kept session can be driven and ended as usual.
+			stopped := callAsync(s.Stop)
+			a.reply(a.next("stop"), `<response command="stop" status="stopped"/>`)
+			if got := await(t, stopped); got != "stopped" {
+				t.Errorf("stop = %q; want stopped", got)
+			}
+		})
+	}
+}
+
 // A command that outlasts its lost connection is not reported as completed.
 func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
 	s := newMultiSession(t, 1, false)

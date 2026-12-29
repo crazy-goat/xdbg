@@ -435,9 +435,11 @@ script is not available. The session stays live until then: with
 `xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
 an engine that stays silent and does not close the connection.
 
-xdbg does not keep the session of a script that started without breakpoints at
-a stop, for example at `xdebug_break()`. Thus a breakpoint that you set during
-this run waits for the next session.
+At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
+session when a breakpoint was set during the run, so that the breakpoint takes
+effect in this session, or when `xdbg_pause` caused the stop. Without a
+breakpoint and without pause, xdbg drops the session at the stop, so that the
+request is not left blocked.
 
 ### Breakpoints set during a run
 
@@ -456,7 +458,8 @@ note: the engine rejected breakpoint q4 /home/me/app/src/a.php:9: breakpoint_set
 `breakpoint_list` shows the rejected breakpoint as `rejected`. With several sessions, each session gets the breakpoint
 at its own next stop. A paused session gets it at once. When the script ends
 and does not stop again, xdbg sends nothing, and the breakpoint waits for the
-next session. This is always so for a script that started without breakpoints.
+next session. A script that started without breakpoints keeps its session at
+the stop, so the breakpoint takes effect there.
 If the engine refuses a removal at the next stop, the result has a
 `note: removed breakpoint <id> is still set in the engine: …` line.
 
@@ -1189,7 +1192,8 @@ If xdbg writes only a part of the `break` command, it drops the connection.
 MCP calls are handled
 concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
 an `xdbg_run` is pending. With an engine that accepts `break`, the reply is
-`pause sent; …` and the pending call reports where the script stops.
+`pause sent; …` and the pending call reports where the script stops. xdbg keeps
+the session at that stop, also when the script started without breakpoints.
 
 To check this with the [example stack](example/), start it with
 `docker compose up -d --build` in `example/` (Xdebug connects to port 9003, so
