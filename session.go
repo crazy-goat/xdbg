@@ -771,12 +771,11 @@ func isAddrInUse(err error) bool {
 // conflicts reports whether a listener lsof names `name` would take the
 // connection a listener on bindHost wants to receive. A holder on the same
 // address and a holder on a wildcard address both take it; when xdbg binds a
-// wildcard, every holder does. A name it cannot read conflicts, which keeps the
-// port-only verdict the default --listen-addr 0.0.0.0 has always had.
+// wildcard, every holder does. A name it cannot read is no holder.
 func conflicts(bindHost, name string) bool {
 	host, ok := lsofHost(name)
 	if !ok {
-		return true
+		return false
 	}
 	if isWildcardHost(bindHost) || isWildcardHost(host) {
 		return true
@@ -849,6 +848,10 @@ func (s *session) portHolder(ctx context.Context, addr string) (string, error) {
 	if err != nil {
 		return "", nil
 	}
+	// lsof -n prints numeric addresses, so compare the one net.Listen binds.
+	if tcp, err := net.ResolveTCPAddr("tcp", addr); err == nil && tcp.IP != nil {
+		host = (&net.IPAddr{IP: tcp.IP, Zone: tcp.Zone}).String()
+	}
 	cmd := s.lsofCommand(ctx, "-nP", "-iTCP:"+port, "-sTCP:LISTEN")
 	cmd.WaitDelay = 100 * time.Millisecond
 
@@ -860,7 +863,7 @@ func (s *session) portHolder(ctx context.Context, addr string) (string, error) {
 	// Wait in the background: an lsof stuck in the kernel (hung mount) cannot be
 	// killed, and waiting for it here would block past the time limit.
 	go func() {
-		out, err := cmd.CombinedOutput()
+		out, err := cmd.Output() // warnings on stderr are not holders
 		done <- result{out, err}
 	}()
 	select {
@@ -868,20 +871,21 @@ func (s *session) portHolder(ctx context.Context, addr string) (string, error) {
 		if r.err != nil {
 			return "", ctx.Err()
 		}
-		return portHolderFromLsof(host, string(r.out)), nil
+		return portHolderFromLsof(host, port, string(r.out)), nil
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
 }
 
 // portHolderFromLsof picks the holder in lsof's output that would take the
-// connection a listener on bindHost wants, or "" when none does. lsof lists the
-// holders of a port in its own order, so every line is read: the first one is not
+// connection a listener on bindHost and port wants, or "" when none does. Only a
+// line whose address ends in the port is a holder: BusyBox lsof ignores the
+// options and lists every open file, without a header. lsof lists the holders of
+// a port in its own order, so every line is read: the first one is not
 // necessarily the one that matters. macOS writes the state into the NAME column
 // (`127.0.0.1:9003 (LISTEN)`); Linux lsof does not.
-func portHolderFromLsof(bindHost, out string) string {
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	for _, line := range lines[1:] { // skip header
+func portHolderFromLsof(bindHost, port, out string) string {
+	for line := range strings.Lines(out) {
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
 			continue
@@ -890,7 +894,7 @@ func portHolderFromLsof(bindHost, out string) string {
 		if name == "(LISTEN)" && len(fields) > 3 {
 			name = fields[len(fields)-2]
 		}
-		if !conflicts(bindHost, name) {
+		if !strings.HasSuffix(name, ":"+port) || !conflicts(bindHost, name) {
 			continue
 		}
 		return fmt.Sprintf("%s (pid=%s user=%s)", fields[0], fields[1], fields[2])
