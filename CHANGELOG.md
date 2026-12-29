@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Changed
 - The reply of `stop` and `detach` now ends with the `stdout` block when the session has unread script output. The first line stays `stopped` or `detached`. Before, this output was lost (#190)
 - **This can break a client that compares the reply of `stop` or `detach` with `stopped` or `detached`.** (#190)
