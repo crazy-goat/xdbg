@@ -112,6 +112,7 @@ func newRootCmd() *cobra.Command {
 			s.maxSessions = maxSessions
 			s.projectDir = s.localRoot
 			log.Printf("MCP stdio server ready (xdbg tools)")
+			s.handleSignals()
 			newMCP(s).serve()
 			return nil
 		},

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,7 +116,7 @@ func newMCP(s *session) *mcpServer {
 			"timeoutMs":    map[string]any{"type": "integer", "default": 15000, "description": "max wait for the Xdebug connection (default 15000)"},
 		}, "url")},
 		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion, state=running if it still runs at timeoutMs, and adds a line if the connection is lost. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait (default 30000)"}})},
-		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake the local command process is killed and the error carries its output; its child processes and the process inside the container can still be running.", obj(map[string]any{
+		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake xdbg kills the local command with its child processes and the error carries its output; the process inside the container can still be running.", obj(map[string]any{
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": map[string]any{"type": "integer", "default": 30000, "description": "max wait for the Xdebug connection (default 30000)"},
 		}, "command")},
@@ -209,14 +211,22 @@ func (m *mcpServer) serve() { m.serveIO(os.Stdin, os.Stdout) }
 // per line to out. tools/call runs in its own goroutine so a blocking debug
 // command (run) cannot stop the loop from reading the next request (pause,
 // status, stop, detach). Response writes are serialized so lines never
-// interleave. It returns after EOF, once every in-flight call has finished.
+// interleave.
+//
+// It returns after EOF or after the cancel of the session context (a signal).
+// After EOF the pending calls have eofGrace to finish. Then the session shuts
+// down (see session.shutdown). Nothing is written to w after the return.
 func (m *mcpServer) serveIO(in io.Reader, w io.Writer) {
 	rd := bufio.NewReaderSize(in, 1<<20)
 	out := json.NewEncoder(w)
 	var outMu sync.Mutex
+	var closed atomic.Bool // no more writes
 	write := func(resp *rpcResp) {
 		outMu.Lock()
 		defer outMu.Unlock()
+		if closed.Load() {
+			return
+		}
 		// Encode appends the newline. The client may be gone; there is nobody
 		// to tell, so log.
 		if err := out.Encode(resp); err != nil {
@@ -224,6 +234,68 @@ func (m *mcpServer) serveIO(in io.Reader, w io.Writer) {
 		}
 	}
 	var wg sync.WaitGroup
+	var wgMu sync.Mutex // orders wg.Add before the last wg.Wait
+	ending := false
+	// The read can block after a signal, so it has its own goroutine.
+	eof := make(chan struct{})
+	go func() {
+		defer close(eof)
+		m.readRequests(rd, write, func(call func()) {
+			wgMu.Lock()
+			defer wgMu.Unlock()
+			if !ending {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					call()
+				}()
+			}
+		})
+	}()
+	s := m.sess
+	calls := make(chan struct{})
+	waitCalls := func() {
+		wgMu.Lock()
+		ending = true
+		wgMu.Unlock()
+		wg.Wait()
+		close(calls)
+	}
+	select {
+	case <-eof:
+		go waitCalls()
+		select {
+		case <-calls:
+		case <-s.ctx.Done():
+		case <-time.After(s.eofGrace):
+		}
+	case <-s.ctx.Done():
+		go waitCalls()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.shutdownLimit)
+	defer cancel()
+	s.shutdown(ctx)
+	select {
+	case <-calls:
+	case <-ctx.Done():
+	}
+	closed.Store(true)
+	// Wait for a write that runs, unless the client does not read it.
+	idle := make(chan struct{})
+	go func() {
+		outMu.Lock()
+		defer outMu.Unlock()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+	case <-ctx.Done():
+	}
+}
+
+// readRequests handles the requests of rd until it ends. spawn runs a tool call
+// in the background.
+func (m *mcpServer) readRequests(rd *bufio.Reader, write func(*rpcResp), spawn func(func())) {
 	for {
 		line, err := rd.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
@@ -243,13 +315,11 @@ func (m *mcpServer) serveIO(in io.Reader, w io.Writer) {
 				log.Printf("invalid request: missing method")
 				write(&rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcErr{Code: -32600, Message: "invalid request: missing method"}})
 			} else if req.Method == "tools/call" && len(req.ID) != 0 {
-				wg.Add(1)
-				go func(req rpcReq) {
-					defer wg.Done()
+				spawn(func() {
 					if resp := m.handle(req); resp != nil {
 						write(resp)
 					}
-				}(req)
+				})
 			} else {
 				if resp := m.handle(req); resp != nil {
 					write(resp)
@@ -257,7 +327,6 @@ func (m *mcpServer) serveIO(in io.Reader, w io.Writer) {
 			}
 		}
 		if err != nil {
-			wg.Wait()
 			return
 		}
 	}

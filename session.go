@@ -510,6 +510,15 @@ type session struct {
 	// them, before they use the session.
 	handshakeTimeout time.Duration // see defaultHandshakeTimeout
 	handshakeGrace   time.Duration // see defaultHandshakeGrace
+	// ctx ends when the server ends, see shutdown.go. cmds counts the shell
+	// commands that run; cmdMu orders its Add before the cancel.
+	ctx           context.Context
+	cancel        context.CancelCauseFunc
+	cmdMu         sync.Mutex
+	cmds          sync.WaitGroup
+	eofGrace      time.Duration // see defaultEOFGrace
+	shutdownLimit time.Duration // see defaultShutdownLimit
+
 	// commandDoneWait is how long RunCommand waits for the exit of a command
 	// whose script has ended.
 	commandDoneWait  time.Duration
@@ -554,6 +563,8 @@ func newSession(localRoot, dockerRoot string) *session {
 		setupStepTimeout: setupStepTimeout,
 		handshakeTimeout: defaultHandshakeTimeout,
 		handshakeGrace:   defaultHandshakeGrace,
+		eofGrace:         defaultEOFGrace,
+		shutdownLimit:    defaultShutdownLimit,
 		commandDoneWait:  5 * time.Second,
 		commandWaitDelay: defaultCommandWaitDelay,
 		containerTimeout: defaultContainerTimeout,
@@ -561,6 +572,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		lsofCommand:      lsofCommand,
 	}
 	s.cur = newEngineConn(s, nil)
+	s.ctx, s.cancel = context.WithCancelCause(context.Background())
 	return s
 }
 
@@ -686,6 +698,9 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 	_, port, portErr := net.SplitHostPort(s.dbgAddr)
 	probe := portErr != nil || port != "0"
 	for {
+		if s.ctx.Err() != nil {
+			return nil, errShutdown
+		}
 		// On macOS Go sets SO_REUSEADDR, so net.Listen succeeds even when
 		// another process is listening on an overlapping address (specific vs
 		// wildcard) — we'd open a "ghost" listener that never receives
@@ -872,7 +887,7 @@ func lsofCommand(ctx context.Context, args ...string) *exec.Cmd {
 // running more than s.lsofGrace past deadline.
 func (s *session) findHolder(addr string, deadline time.Time) (string, bool, error) {
 	limit := min(lsofTimeout, max(time.Until(deadline), s.lsofGrace))
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithTimeout(s.ctx, limit)
 	defer cancel()
 	return s.portHolder(ctx, addr)
 }
@@ -2577,46 +2592,65 @@ func (s *session) runShell(cmd string) (string, error) {
 	if cmd == "" {
 		return "", fmt.Errorf("command not configured (pass the relevant --xdebug-*-cmd flag)")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.containerTimeout)
+	if err := s.startCommand(); err != nil {
+		return "", err
+	}
+	defer s.cmds.Done()
+	ctx, cancel := context.WithTimeout(s.ctx, s.containerTimeout)
 	defer cancel()
 	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+cmd)
-	err := c.Run()
+	err := runCommandProcess(ctx, c)
 	switch {
-	// The command succeeded; only a child still holds the output pipe.
-	case err == nil || errors.Is(err, exec.ErrWaitDelay):
+	case err == nil:
 		return out.String(), nil
-	case killed.Load():
+	case s.ctx.Err() != nil:
+		return "", errShutdown
+	case killed():
 		return "", fmt.Errorf("the command did not finish within %s, so xdbg stopped it: %s\noutput so far: %s", s.containerTimeout, killedCommandNote, out)
 	default:
 		return "", fmt.Errorf("%s: %w", out, err)
 	}
 }
 
-// killedCommandNote says what a kill of the local command process does not stop.
-const killedCommandNote = "xdbg killed the local command process, but its child processes and the process inside the container can still be running"
+// killedCommandNote says what a kill of the local command does not stop.
+const killedCommandNote = "xdbg killed the local command and its child processes, but the process inside the container can still be running"
 
 // shellCommand prepares "sh -c line" in the project directory, with capped
-// output and a limited wait for the output pipe. The returned value is true
-// after the end of ctx killed the process.
-//
-// The command stays in the process group of xdbg, so that a group signal such
-// as Ctrl-C reaches it. The kill therefore stops only the direct child: sh, or
-// the program that sh replaced itself with.
-func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *commandOutput, *atomic.Bool) {
+// output and a limited wait for the output pipe. The end of ctx stops the whole
+// command tree, see killTree. The returned function reports, after the Wait of
+// the command, whether that stopped it.
+func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *commandOutput, func() bool) {
 	c := exec.CommandContext(ctx, "sh", "-c", line)
 	c.Dir = s.projectDir
 	out := &commandOutput{}
 	c.Stdout, c.Stderr = out, out
 	c.WaitDelay = s.commandWaitDelay
-	killed := new(atomic.Bool)
+	killTree(ctx, c)
+	kill := c.Cancel
+	var killed atomic.Bool
 	c.Cancel = func() error {
-		err := c.Process.Kill()
+		err := kill()
 		if err == nil {
 			killed.Store(true)
 		}
 		return err
 	}
-	return c, out, killed
+	// A command can exit by itself at the moment of the kill.
+	return c, out, func() bool { return killed.Load() && stoppedBySignal(c) }
+}
+
+// runCommandProcess runs c, which shellCommand made with ctx. A command that
+// succeeded is not an error, also when a child still holds the output pipe or
+// ctx ended at the same moment.
+func runCommandProcess(ctx context.Context, c *exec.Cmd) error {
+	err := c.Run()
+	if ctx.Err() != nil {
+		killRest(c)
+	}
+	if c.ProcessState != nil && c.ProcessState.Success() {
+		return nil
+	}
+	return err
 }
 
 // --- waiting for a connection ----------------------------------------------
@@ -2655,6 +2689,8 @@ func (s *session) awaitOutcome(attempt *acceptAttempt, ready <-chan struct{}, ac
 			return s.requestErrorUnlessReady(attempt, ready, acceptResult, res.err)
 		}
 		return s.awaitExit(attempt, ready, acceptResult, fmt.Errorf("no Xdebug connection: the request finished (%s) without one — is Xdebug enabled in the container? (check with container_status, enable with container_enable)", res.status))
+	case <-s.ctx.Done():
+		return errShutdown
 	}
 }
 
@@ -2679,6 +2715,8 @@ func (s *session) awaitCommand(attempt *acceptAttempt, ready <-chan struct{}, ac
 		return s.awaitHandshake(attempt, ready)
 	case res := <-resultCh:
 		return s.awaitCommandExit(attempt, ready, acceptResult, res)
+	case <-s.ctx.Done():
+		return errShutdown
 	}
 }
 
@@ -2789,13 +2827,20 @@ func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) 
 	case <-ready:
 		return s.attemptError(attempt)
 	case <-time.After(s.handshakeTimeout + s.handshakeGrace):
+	case <-s.ctx.Done():
+		return errShutdown
 	}
 	s.mu.Lock()
 	published := attempt.first != nil
 	s.mu.Unlock()
 	if published {
-		<-ready
-		return s.attemptError(attempt)
+		// The script has no breakpoints, or another session waits for it.
+		select {
+		case <-ready:
+			return s.attemptError(attempt)
+		case <-s.ctx.Done():
+			return errShutdown
+		}
 	}
 	s.dropOrphan(attempt, ready)
 	return fmt.Errorf("xdebug connected but the DBGp handshake did not finish within %s", s.handshakeTimeout)
@@ -2886,10 +2931,10 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // run/step — the command output is not available until the script finishes.
 //
 // When no session is established (no engine connected, or the handshake failed)
-// the local command process is killed and the error carries its output so far.
-// Otherwise the command stays alive until it finishes by itself. A kill of the
-// local docker client stops neither every child process nor the process inside
-// the container. See shellCommand for what the kill stops.
+// the local command tree is killed and the error carries its output so far.
+// Otherwise the command stays alive until it finishes by itself or the server
+// ends. A kill of the local docker client does not stop the process inside the
+// container. See shellCommand for what the kill stops.
 func (s *session) RunCommand(command string, timeout time.Duration) (string, error) {
 	if command == "" {
 		return "", fmt.Errorf("command required")
@@ -2906,24 +2951,25 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		return "", err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.startCommand(); err != nil {
+		s.release(attempt)
+		return "", err
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
 	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+command)
 
 	resultCh := make(chan commandResult, 1)
 	done := make(chan struct{})
 	var result commandResult // read it only after done is closed
 	go func() {
+		defer s.cmds.Done()
 		defer close(done)
 		defer cancel()
-		err := c.Run()
-		// The command succeeded; only a child still holds the output pipe.
-		if errors.Is(err, exec.ErrWaitDelay) {
-			err = nil
-		}
+		err := runCommandProcess(ctx, c)
 		result = commandResult{out.String(), err}
 		resultCh <- result
 		switch {
-		case killed.Load():
+		case killed():
 			// We gave up: that is not news.
 		case err != nil:
 			log.Printf("command error: %v", err)
@@ -2939,7 +2985,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		switch {
 		case errors.As(err, &exited):
 			return "", err
-		case killed.Load():
+		case killed():
 			return "", fmt.Errorf("%w\nthe command was cancelled: %s\noutput so far: %s", err, killedCommandNote, out)
 		default:
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
