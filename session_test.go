@@ -1034,12 +1034,15 @@ func TestBreakpointClearAllBestEffort(t *testing.T) {
 	}
 	go eng.respond(
 		`<response command="breakpoint_remove"><error code="205"><message>no such breakpoint</message></error></response>`,
-		`<response command="breakpoint_remove"/>`,
+		`<response command="breakpoint_remove"><error code="206"><message>breakpoint could not be removed</message></error></response>`,
 	)
 
 	text, err := s.BreakpointClearAll()
-	if err != nil || text != "cleared 4 breakpoint(s)" || len(s.pending) != 0 || s.cur.tx != 2 {
-		t.Fatalf("BreakpointClearAll = %q, %v; pending = %+v, tx = %d; want best-effort removal of all entries", text, err, s.pending, s.cur.tx)
+	want := "cleared 4 breakpoint(s)" +
+		"\nnote: the engine did not remove breakpoint q2 /l/b.php:4: breakpoint_remove error 205: no such breakpoint" +
+		"\nnote: the engine did not remove breakpoint q3 /l/c.php:5: breakpoint_remove error 206: breakpoint could not be removed"
+	if err != nil || text != want || len(s.pending) != 0 || s.cur.tx != 2 {
+		t.Fatalf("BreakpointClearAll = %q, %v; pending = %+v, tx = %d; want %q and best-effort removal of all entries", text, err, s.pending, s.cur.tx, want)
 	}
 }
 

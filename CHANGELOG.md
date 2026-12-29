@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
+- With one session, `breakpoint_clear` now names each breakpoint that the engine did not remove in a note in the reply. Before, the reply said `cleared` and the engine could still stop there (#228)
 - xdbg ends in a short time after EOF on stdin and after `SIGINT`, `SIGTERM` or `SIGHUP`, also with pending calls. It leaves no local command process (#173)
 - A command that exits by itself at the moment of its time limit is no longer reported as stopped by xdbg (#173)
 - When the engine stops after `run` or `step_*` and sends no location, the result and `status` now show `location=-`, not the location of the previous stop (#218)
