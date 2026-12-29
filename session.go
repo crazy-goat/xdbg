@@ -1169,7 +1169,7 @@ func (s *session) statusOf(id int) (string, error) {
 // exception breakpoints and returns the final hit_condition.
 func validateHit(hitValue int, hitCond string) (string, error) {
 	if hitValue < 0 {
-		return "", fmt.Errorf("hit_value must be >= 1")
+		return "", fmt.Errorf("hit_value must be >= 0")
 	}
 	if hitCond != "" && hitCond != ">=" && hitCond != "==" && hitCond != "%" {
 		return "", fmt.Errorf("hit_condition must be one of >=, ==, %%")
