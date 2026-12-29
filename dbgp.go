@@ -165,6 +165,12 @@ func decodeVal(p xProp) string {
 	return strings.TrimSpace(p.Value)
 }
 
+// childCount is the number of children of p. numchildren is missing in some
+// engines, so the children in the response are the minimum.
+func childCount(p xProp) int {
+	return max(int(p.NumChildren), len(p.Children))
+}
+
 // isContainer reports whether p has child properties.
 func isContainer(p xProp) bool {
 	return p.Type == "array" || p.Type == "object" || p.HasChildren == "1" || len(p.Children) > 0
@@ -274,7 +280,7 @@ func renderString(v string) string {
 // summarize renders a property as one readable line.
 func summarize(p xProp) string {
 	if isContainer(p) {
-		n := max(int(p.NumChildren), len(p.Children)) // numchildren is missing in some engines
+		n := childCount(p)
 		return typeLabel(p) + " {" + strconv.Itoa(n) + " children}"
 	}
 	v := decodeVal(p)
@@ -314,7 +320,7 @@ func facetSuffix(p xProp) string {
 // formatTree renders a property and its children up to levels levels deep.
 func formatTree(p xProp, levels int) string {
 	var b strings.Builder
-	n := max(int(p.NumChildren), len(p.Children))
+	n := childCount(p)
 	if isContainer(p) {
 		fmt.Fprintf(&b, "%s (%s) %d children", propName(p), typeLabel(p), n)
 		pages := 0
@@ -359,7 +365,7 @@ func formatTree(p xProp, levels int) string {
 func writeChild(b *strings.Builder, p xProp, indent, levels int) {
 	prefix := strings.Repeat("  ", indent)
 	if isContainer(p) {
-		n := max(int(p.NumChildren), len(p.Children))
+		n := childCount(p)
 		fmt.Fprintf(b, "%s%s (%s%s) {%d children}\n", prefix, propName(p), typeLabel(p), facetSuffix(p), n)
 		if levels > 0 {
 			for _, c := range p.Children {
