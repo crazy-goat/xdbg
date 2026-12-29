@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg exits with code 0. Before, the signal ended the process (#173)
 - A command that opens `/dev/tty` stops until its time limit when xdbg runs in a terminal (#173)
 - At the end, xdbg detaches every live session, so that its script runs to its end (#173)
-- `run_command` and `container_*` commands run in their own process group. A timeout or a cancel kills the whole group, so a compound command leaves no child process. A command that ends by itself keeps its background jobs. After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg sends the signal to the group first (#173)
+- `run_command` and `container_*` commands run in their own process group. A timeout or a cancel kills the whole group, so a compound command leaves no child process. A command that ends by itself keeps its background jobs, unless its time limit or a cancel comes while xdbg still reads its output. After `SIGINT`, `SIGTERM` or `SIGHUP`, xdbg sends the signal to the group first (#173)
 - `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
 - **This can break a client that reads the `eval` result as the raw value.** (#165)
 - `return_value` shows the class name of an object, as `context` does, for example `return_value=(object Foo) object Foo {2 children}` (#165)

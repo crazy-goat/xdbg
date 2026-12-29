@@ -886,8 +886,7 @@ until xdbg ends.
 
 **Process group:** the command runs in its own process group. The cancel kills
 the whole group: `sh` and its child processes. It also kills a background job
-when `sh` has ended and xdbg still reads the output. A command that ends by
-itself keeps its background jobs. A child that makes its own process group or
+when `sh` has ended and xdbg still reads the output. A command that ends by itself keeps its background jobs, unless its time limit or a cancel comes while xdbg still reads its output. A child that makes its own process group or
 session survives. The command has no terminal of its own: if xdbg runs in a
 terminal, a command that opens `/dev/tty` (for example for a password) stops
 until its time limit. `docker exec` and `docker compose exec` do
