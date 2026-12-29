@@ -1017,8 +1017,8 @@ to the engine, and the script continues. If a `run` or step is pending, wait for
 it. Otherwise check `xdbg_status`. To end the session, use `xdbg_stop` or
 `xdbg_detach`.
 
-`xdbg_pause` waits 500 ms for the write of another command, and 500 ms for the
-reply to `break`. Then it returns an error:
+`xdbg_pause` has 500 ms in total. This time includes the wait for the write of
+another command and the wait for the reply to `break`. Then it returns an error:
 
 - `break: not sent within 500ms: the write of another command is blocked`. xdbg
   sent nothing, and the connection stays.

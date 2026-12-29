@@ -86,6 +86,47 @@ func TestPauseWithoutReply(t *testing.T) {
 	}
 }
 
+// The lock wait and the reply wait share one timeout.
+func TestControlCommandHasOneDeadline(t *testing.T) {
+	s, eng, _ := blockWrite(t)
+	c := s.current()
+	const timeout = 400 * time.Millisecond
+	start := time.Now()
+	sent := callAsync(func() (string, error) {
+		_, _, err := c.send("break", "", timeout)
+		return "", err
+	})
+	time.Sleep(timeout * 3 / 4)
+	eng.drain()
+	await(t, sent)
+	if got := time.Since(start); got > timeout*3/2 {
+		t.Errorf("the command took %s; want about %s", got, timeout)
+	}
+}
+
+// The write deadline of a control command must not stay on the connection.
+func TestControlCommandClearsWriteDeadline(t *testing.T) {
+	s, eng := newActivePipe(t)
+	s.cur.state = "break"
+	c := s.current()
+	const timeout = 100 * time.Millisecond
+	answered := eng.answer(`<response command="break" success="1"/>`)
+	if _, _, err := c.send("break", "", timeout); err != nil {
+		t.Fatal(err)
+	}
+	<-answered
+	// The deadline of the pause is in the past now.
+	time.Sleep(2 * timeout)
+	answered = eng.answer(`<response command="eval"><property type="int">1</property></response>`)
+	if _, err := s.Eval("1"); err != nil {
+		t.Fatal(err)
+	}
+	<-answered
+	if !c.live() {
+		t.Error("the connection was dropped")
+	}
+}
+
 // A part of a command breaks the stream, so the connection must not be reused.
 func TestPartialWriteDropsConnection(t *testing.T) {
 	s, eng := newActivePipe(t)
@@ -106,16 +147,25 @@ func TestStopAndDetachReplyWithoutAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		finished bool
+		closed   bool
 		reply    string // "" for none
 		want     string
 	}{
-		{"silent", false, "", "stopped" + noAnswerNote},
-		{"silent after the end of the script", true, "", "stopped"},
-		{"engine error", false, `<response command="stop"><error code="4"/></response>`, "stopped"},
+		{"silent", false, false, "", "stopped" + noAnswerNote},
+		{"silent after the end of the script", true, false, "", "stopped"},
+		{"no live connection", false, true, "", "stopped"},
+		{"engine error", false, false, `<response command="stop"><error code="4"/></response>`, "stopped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, eng := newActivePipe(t)
 			s.cur.finished = tc.finished
+			if tc.closed {
+				s.cur.close()
+				if got := within(t, callAsync(s.Stop)); got != tc.want {
+					t.Errorf("stop = %q; want %q", got, tc.want)
+				}
+				return
+			}
 			stopped := callAsync(s.Stop)
 			_, tx := eng.readCmd()
 			if tc.reply != "" {
