@@ -460,10 +460,14 @@ func checkType(typ, v any) error {
 				return nil
 			}
 		case string:
-			if _, err := strconv.Atoi(n); err == nil {
+			_, err := strconv.Atoi(n)
+			if err == nil {
 				return nil
 			}
 			got = "a string that is not an integer"
+			if errors.Is(err, strconv.ErrRange) {
+				got = "a number that is out of range"
+			}
 		}
 		want = "an integer"
 	case "boolean":
