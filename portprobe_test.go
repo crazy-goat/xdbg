@@ -135,8 +135,9 @@ func TestAcquireListenerPermissionErrorIsNotBusy(t *testing.T) {
 }
 
 func TestMayBeHeldNonLocalAddress(t *testing.T) {
-	// 192.0.2.0/24 is reserved for documentation, so no interface has it.
-	if mayBeHeld("192.0.2.1:47108") {
+	// 192.0.2.0/24 is reserved for documentation, so no interface has it. The
+	// port is below the range that the system gives to outgoing connections.
+	if mayBeHeld("192.0.2.1:19108") {
 		t.Fatal("mayBeHeld = true for an address this machine does not have")
 	}
 }

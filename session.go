@@ -2625,7 +2625,7 @@ func (s *session) shellCommand(ctx context.Context, line string) (*exec.Cmd, *co
 	out := &commandOutput{}
 	c.Stdout, c.Stderr = out, out
 	c.WaitDelay = s.commandWaitDelay
-	killTree(ctx, c)
+	killTree(s.ctx, c)
 	kill := c.Cancel
 	var killed atomic.Bool
 	c.Cancel = func() error {
