@@ -584,7 +584,7 @@ func TestSummarizeValueMarkers(t *testing.T) {
 		{"float", `<property type="float">1.5</property>`, "1.5"},
 		{"resource", `<property type="resource">null</property>`, "null"},
 		{"other type without text", `<property type="foo"></property>`, ""},
-		{"whitespace string stays raw", str("  "), "  "},
+		{"whitespace string is quoted", str("  "), `"  "`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var r xResp

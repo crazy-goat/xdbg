@@ -98,9 +98,13 @@ func (o *commandOutput) Write(p []byte) (int, error) {
 func (o *commandOutput) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := strings.TrimSpace(string(o.buf))
+	out := string(o.buf)
 	if o.dropped {
-		return "(truncated: earlier output dropped) " + strings.ToValidUTF8(out, "")
+		out = strings.ToValidUTF8(out, "")
+	}
+	out = strings.TrimSpace(cleanOutput(out))
+	if o.dropped {
+		return "(truncated: earlier output dropped) " + out
 	}
 	return out
 }
@@ -339,12 +343,8 @@ func (b *stdoutBuffer) take() string {
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		fmt.Fprintf(&out, "[%d bytes of binary output]\n", total)
 	} else {
-		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		text = strings.Map(outputRune, strings.ReplaceAll(text, "\r", "\n"))
-		if text != "" {
-			for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-				out.WriteString("| " + line + "\n")
-			}
+		if text := cleanOutput(string(data)); text != "" {
+			markLines(&out, strings.TrimSuffix(text, "\n"))
 		}
 		if dropped > 0 {
 			fmt.Fprintf(&out, "[... %d bytes dropped ...]\n", dropped)
@@ -623,6 +623,13 @@ func outputRune(r rune) rune {
 		return '\n'
 	}
 	return printableRune(r)
+}
+
+// cleanOutput removes terminal control characters from the output of a script
+// or a command. CR and CRLF become line breaks; tabs stay.
+func cleanOutput(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.Map(outputRune, strings.ReplaceAll(s, "\r", "\n"))
 }
 
 // printableRune is a strings.Map filter that drops control and other
@@ -1779,20 +1786,10 @@ func (s *session) watchListOf(id int) (string, error) {
 	}
 	var b strings.Builder
 	for _, w := range ws {
-		fmt.Fprintf(&b, "[%d] %s\n", w.id, escapeWatchLine(w.expr))
+		fmt.Fprintf(&b, "[%d] %s\n", w.id, escapeLine(w.expr))
 	}
 	b.WriteString("(not paused; values are shown after the next run/step)")
 	return b.String(), nil
-}
-
-// escapeWatchLine replaces CR and LF with literal \r and \n sequences so
-// every watch stays on one line.
-func escapeWatchLine(sv string) string {
-	if !strings.ContainsAny(sv, "\r\n") {
-		return sv
-	}
-	r := strings.NewReplacer("\r", "\\r", "\n", "\\n")
-	return r.Replace(sv)
 }
 
 // watchesLocked evaluates a snapshot of the watches and renders the watches
@@ -1806,15 +1803,15 @@ func (c *engineConn) watchesLocked(ws []watch) string {
 	var b strings.Builder
 	b.WriteString("watches:")
 	for _, w := range ws {
-		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, escapeWatchLine(w.expr))
+		fmt.Fprintf(&b, "\n  [%d] %s = ", w.id, escapeLine(w.expr))
 		p, err := c.evalPropLocked(w.expr)
 		switch {
 		case err != nil:
-			b.WriteString(escapeWatchLine(err.Error()))
+			b.WriteString(escapeLine(err.Error()))
 		case p == nil:
 			b.WriteString("(no result)")
 		default:
-			b.WriteString(truncateBytes(escapeWatchLine(summarize(*p)), maxWatchValueBytes))
+			b.WriteString(truncateBytes(summarize(*p), maxWatchValueBytes))
 		}
 	}
 	return b.String()
@@ -1978,7 +1975,7 @@ func (c *engineConn) exceptionLocked(maxMsg int) string {
 		out += " (code " + c.excCode + ")"
 	}
 	if c.excMsg != "" {
-		out += ": " + truncateBytes(c.excMsg, maxMsg)
+		out += ": " + truncateBytes(escapeLine(c.excMsg), maxMsg)
 	}
 	return out
 }
@@ -2295,6 +2292,15 @@ func (s *session) evalOf(id int, expr string) (out string, err error) {
 	if p == nil {
 		return "(no result)", nil
 	}
+	if p.Type == "string" && !isContainer(*p) {
+		v := decodeVal(*p)
+		if block, ok := stringBlock(v); ok {
+			if int(p.Size) > len(v) {
+				block += fmt.Sprintf("\n(%d bytes, showing %d)", p.Size, len(v))
+			}
+			return block, nil
+		}
+	}
 	return summarize(*p), nil
 }
 
@@ -2438,7 +2444,7 @@ func (s *session) runShell(cmd string) (string, error) {
 	c := exec.Command("sh", "-c", fullCmd)
 	c.Dir = s.projectDir
 	out, err := c.CombinedOutput()
-	text := strings.TrimSpace(string(out))
+	text := strings.TrimSpace(cleanOutput(string(out)))
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", text, err)
 	}

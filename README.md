@@ -822,6 +822,12 @@ finishes, except for the [script output](#script-output) in later results. If th
 promptly with the command output and exit status instead of waiting for
 `timeoutMs`. This is the CLI equivalent of `xdbg_request`.
 
+xdbg removes terminal control characters (ESC, BEL, bidi controls and other
+non-printing characters) from the command output. Newlines and tabs stay. CR and
+CRLF become newlines. The visible rest of an escape sequence, such as `[31m`,
+stays. The command output has no `| ` marks, so a command can print text that
+looks like text from xdbg.
+
 If no engine connects within the timeout, or the DBGp handshake fails, the tool
 cancels the command and returns the error with the output so far. A command
 with an established session, such as one paused at a breakpoint, stays alive.
@@ -908,8 +914,8 @@ shows in its line (for example `eval error 206: ...`) and does not stop the
 other watches or fail the step. A null or undefined result shows `null` (see
 [value markers](#value-markers)); a result without a property shows
 `(no result)`; a long value is cut at 200 bytes plus `…`. CR and LF in
-expressions and values show as literal `\r` and `\n` sequences, so each watch
-stays on one line. Watches are not evaluated after `xdbg_pause` or for any
+expressions and errors show as [escapes](#control-characters), and values follow
+the [quoting rule](#value-markers), so each watch stays on one line. Watches are not evaluated after `xdbg_pause` or for any
 status other than `break`. With no watches, the output is identical to the
 output without this feature.
 ```
@@ -930,12 +936,66 @@ watches:
 | null | `null` |
 | Uninitialized variable | `<uninitialized>` |
 
-`xdbg_property_get` always shows strings in quotes. The other outputs show
-strings without quotes, with one exception. A string is shown in quotes when its text is `null`, `<uninitialized>` or
-`""`, or a double-quoted Go string of one of these, at any depth. Other strings
-are shown as they are.
-So the string `null` shows as `"null"`. A value of another type that has no
-text shows as nothing after `=`.
+A string on a `name = value` line of `xdbg_property_get` is always in quotes.
+The other outputs show a string as it is. They show it in quotes when one of
+these is true:
+
+- The string has only whitespace, for example `"   "`.
+- The string has a line break, a tab or another control character, a bidi
+  control, or bytes that are not valid UTF-8. The zero width joiners and the
+  Unicode spaces do not count.
+- The text is `null`, `<uninitialized>` or `""`, or a quoted form of a string
+  in this list. So the string `null` shows as `"null"`.
+
+The quoted form is a Go string. It uses escapes such as `\n`, `\r`, `\t`,
+`\x1b`, `\u202e`, `\"` and `\\`.
+
+```
+$a (string) = hello
+$b (string) = "   "
+$c (string) = "x\nstate=break"
+```
+
+A value of another type that has no text shows as nothing after `=`.
+
+### Multi-line strings
+
+`xdbg_eval` shows a string result with a line break as a block.
+`xdbg_property_get` does the same for the variable that you ask for:
+
+```
+$sql (string) =
+--- string (15 bytes) ---
+| SELECT *
+| FROM t
+--- end of string ---
+```
+
+`xdbg_eval` shows the block without the `$sql (string) =` line. Each line of the
+value starts with `| `, so it cannot pass for a line of xdbg. The text of these
+lines is data of the debugged application.
+
+- The header gives the number of value bytes that the reply has.
+- A final line break shows as a last line with `| ` only.
+- When all line ends are CRLF, the header is
+  `--- string (N bytes, CRLF line ends) ---`.
+- A value stays on one quoted line when it has only whitespace, mixed line ends,
+  a lone CR, invalid UTF-8 or a control character other than LF and tab. The
+  block never drops a character.
+- When the engine cut the value, a line such as `(20 bytes, showing 15)` follows
+  the block.
+- The block shows all bytes that Xdebug sends: 4096 by default for `xdbg_eval`,
+  and `maxData` for `xdbg_property_get`. A one-line result is cut at 300
+  characters.
+
+Children, `xdbg_context`, step locals, watches and `return_value` always use one
+line.
+
+### Control characters
+
+xdbg shows names, class names, exception messages and engine error messages on
+one line. It writes each control character there as an escape, for example `\n`
+or `\x1b`. Tabs stay.
 
 Xdebug decides which of these values you get (checked with Xdebug 3.3.2):
 - A local that has no value yet shows `<uninitialized>` in `xdbg_context` and
@@ -1048,8 +1108,8 @@ What the expression prints shows as [script output](#script-output) after the re
 The expression runs in the current frame only (frame 0); Xdebug ignores a
 depth argument for `eval`. Side effects are real: `$counter++`, a method call
 that changes state, or a new variable assignment changes the debugged program.
-An empty string, null and uninitialized are shown as described in
-[value markers](#value-markers).
+Strings, null and uninitialized are shown as described in
+[value markers](#value-markers) and [multi-line strings](#multi-line-strings).
 An undefined variable returns `null` with no error; use
 `isset($x) ? $x : '<undefined>'` to tell undefined from a real null. Only
 expressions are allowed: `echo`, `return` and statements return error 206,
@@ -1069,7 +1129,8 @@ is not in any context.
 
 Returns one variable or property in the given stack frame. The header shows
 the name, type, class name for objects, child count, and page information.
-Each child line shows its full name, type, facet, and value. Pass a child's
+Each child line shows its full name, type, facet, and value.
+A multi-line string that you ask for shows as a [block](#multi-line-strings). Pass a child's
 full name back to `xdbg_property_get` to drill in; this works for array keys
 with spaces, quotes, backslashes, and brackets. Large arrays show
 `(more: page=N+1)` when more pages exist and `(no children on this page)`
@@ -1129,7 +1190,8 @@ configured. `_status` runs the status command and returns its output (e.g.
 whether Xdebug is currently on or off). `_enable` / `_disable` run the
 enable/disable commands to toggle Xdebug in the container at runtime, so the
 agent can turn it on for a debug session and off again afterwards without
-shell access.
+shell access. xdbg removes terminal control characters from the output, as for
+[`xdbg_run_command`](#xdbg_run_commandstring-command-int-timeoutms).
 
 ## Typical flows
 
