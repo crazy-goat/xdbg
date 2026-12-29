@@ -249,6 +249,9 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
 - `the Xdebug connection closed before the script reported its end`: the result
   is unknown, and the script may still run. Check its effects before you run it
   again.
+- `stop` and `detach` do not end a running script at once. After `detach`, it
+  runs to its end. After `stop`, it ends at its next breakpoint, if it reaches
+  one.
 
 ## Sub-requests and parallel processes (several sessions)
 
@@ -274,7 +277,8 @@ Example: script A calls endpoint B over HTTP, and the bug is in B.
    `session 2 ended`, do not stop it.
 8. `status`. `last_run: …` shows where A stopped. While it shows
    `state=running`, call `status` again. If it stays `running`, the script
-   still runs or waits. `stop` or `detach` ends it.
+   still runs or waits. `stop` or `detach` ends the session. The script can
+   continue after that.
 9. Drive A, then `stop`. Make sure that `sessions_list` shows
    `(no live sessions)`.
 
@@ -417,14 +421,14 @@ apart). Only expressions are allowed.
 | The first `run` after `request` returns `(script finished)` | Breakpoint not hit | Wrong line, wrong file, Xdebug off, or route mismatch. Check `breakpoint_list` and `container_status`. |
 | The first `run` after `run_command` returns `(script finished)` | Breakpoint not hit, or command has no Xdebug trigger | Same as above. Try `listen` + manual launch to verify the command actually runs the code. |
 | `listen` returns `no engine connected` | Engine never connected | Xdebug off, wrong container, network issue. Ask user to verify `php -i \| grep xdebug.mode` inside the container. |
-| `request` / `run_command` error: "debug session already active — call detach or stop first" | Stale session from previous run | `detach` or `stop` first. Always check `status` before starting a new session. |
+| `request` / `run_command` error: "debug session already active — the script may still run: check status, or call detach or stop first" | Stale session from previous run | `detach` or `stop` first. Always check `status` before starting a new session. |
 | `request` returns `no Xdebug connection: the request finished (...)` | The app answered, but Xdebug did not connect | Xdebug off or wrong URL (proxy, cache, static file). Check `container_status`, then `container_enable`. |
 | `step_into` behaves like `step_over` | No function call on current line, or function is internal/native | Normal. Use `step_over` or `run` instead. |
 | Variables show `object {3 children}` | Nested values are collapsed | Call `property_get {name: "$variable"}`. Each child line shows its full name. Pass that full name back to `property_get` to drill in. For large arrays, pass `page`. |
 | `eval` returns an error | Expression throws an exception or uses undefined variable | Check `context` first to see what's in scope. Try simpler expressions. |
 | Watch shows `null` after `step_into` | Watches run in frame 0 only; a caller variable is not in the callee frame | Expected: frame 0 only. Watch callee variables, or step out to see caller variables. |
 | `context` fails after a `Fatal error` break | The script is in shutdown; Xdebug crashes on `context_get` here, so xdbg guards it and returns an error | Use `eval` instead; stack and context are not available in shutdown. |
-| Error `the script is running; wait for the pending call, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session; `pause` does not work with Xdebug 3.3.2. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
+| Error `the script is still running: check status, or use stop or detach`; `status` shows `state=running` | `run`, `step_*` or `run_to_line` is pending; the engine answers only at a stop | Wait for the pending call. `stop` and `detach` end the session; `pause` does not work with Xdebug 3.3.2. A breakpoint set now is only queued: when the script is paused, remove it by its handle and set it again. |
 | Error `state=unknown, the script may be running or paused` | `run` or `step_*` failed without its reply (1000 other packets, or a malformed packet) | Check `status`. If the damaged packet was the reply, the state stays `unknown` while the engine is connected, even if the script is paused. Then only `stop` or `detach` end it. |
 | Error `xdebug port … is busy` | Another debugger (IDE, other xdbg instance) holds the port | Do not kill the process. It can be the IDE debugger of the user. The error can show the holder after `held by:`. Ask the user to stop that debugger, or wait for it to finish. As an alternative, set another `--dbg-port` in the MCP config, set the same `xdebug.client_port` in the container, and restart both. |
 | `status` shows `rejected=N` and `last_rejected=…` | Another PHP process connected while the port was open (parallel request, sub-request, worker). xdbg closed the connection and the script ran without a debugger | Check `last_rejected` to see which script it was. More connections than `--max-sessions` (default 3) arrived. Stop finished sessions, raise the flag, or run fewer requests. |
@@ -446,7 +450,7 @@ apart). Only expressions are allowed.
 | *"Continue until line N"* | `run_to_line` (`{file, line}`; temporary breakpoint, removed afterwards) |
 | *"Run until this function returns"* | `step_out` |
 | *"Set $limit to 5 and go on"* | `property_set('$limit', '5')` → `run` |
-| *"It is stuck in a loop, stop there"* | `stop` or `detach`. `pause` interrupts a run only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: `pause` returns `engine does not support async break (supports_async=0)` at once and the run stays pending |
+| *"It is stuck in a loop, stop there"* | `stop` or `detach` ends the session, but a loop without a breakpoint continues. `pause` interrupts a run only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: `pause` returns `engine does not support async break (supports_async=0)` at once and the run stays pending |
 | *"Remove that breakpoint"* | `breakpoint_list` → `breakpoint_remove('<id>')` |
 | *"Remove all breakpoints"* | `breakpoint_clear` |
 | *"A request returns 500 and I do not know where"* | `set_exception_breakpoint {exception: "Fatal error"}` (or the class from the log) → `request` → `run` → inspect `stack`/`context` or `eval` |
@@ -467,4 +471,4 @@ Always clean up to leave port 9003 free and container performance restored:
 2. `container_disable` — turns Xdebug off (optional but recommended)
 3. `status` — confirm `no session` and port is free
 
-> **Note:** If you forget `detach`/`stop`, the next `request` or `run_command` will fail with "debug session already active — call detach or stop first". Always check `status` before starting a new session.
+> **Note:** If you forget `detach`/`stop`, the next `request` or `run_command` will fail with "debug session already active — the script may still run: check status, or call detach or stop first". Always check `status` before starting a new session.

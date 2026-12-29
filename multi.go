@@ -232,7 +232,7 @@ func (s *session) attach(a *acceptAttempt, portWait time.Duration, first bool) e
 			if n := len(s.liveConnsLocked()) + len(s.joining); n >= s.maxSessions {
 				s.mu.Unlock()
 				s.openMu.Unlock()
-				return fmt.Errorf("%d debug sessions already active (--max-sessions %d) — call detach or stop first", n, s.maxSessions)
+				return fmt.Errorf("%d debug sessions already active (--max-sessions %d) — the script may still run: check status, or call detach or stop first", n, s.maxSessions)
 			}
 			if s.slotBusyLocked() {
 				s.mu.Unlock()

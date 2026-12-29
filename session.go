@@ -504,6 +504,9 @@ type session struct {
 	// them, before they use the session.
 	handshakeTimeout time.Duration // see defaultHandshakeTimeout
 	handshakeGrace   time.Duration // see defaultHandshakeGrace
+	// commandDoneWait is how long RunCommand waits for the exit of a command
+	// whose script has ended.
+	commandDoneWait  time.Duration
 	commandWaitDelay time.Duration // see defaultCommandWaitDelay
 	lsofGrace        time.Duration // see defaultLsofGrace
 	lsofCommand      func(ctx context.Context, args ...string) *exec.Cmd
@@ -544,6 +547,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		setupStepTimeout: setupStepTimeout,
 		handshakeTimeout: defaultHandshakeTimeout,
 		handshakeGrace:   defaultHandshakeGrace,
+		commandDoneWait:  5 * time.Second,
 		commandWaitDelay: defaultCommandWaitDelay,
 		lsofGrace:        defaultLsofGrace,
 		lsofCommand:      lsofCommand,
@@ -639,7 +643,7 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 	s.mu.Lock()
 	if s.maxSessions <= 1 && (s.ln != nil || s.cur.live()) {
 		s.mu.Unlock()
-		return nil, fmt.Errorf("debug session already active — call detach or stop first")
+		return nil, fmt.Errorf("debug session already active — the script may still run: check status, or call detach or stop first")
 	}
 	s.mu.Unlock()
 
@@ -2396,7 +2400,7 @@ func (s *session) end(id int, name, done string) (string, error) {
 		// Nobody waits for this session: its run returned early.
 		if state == "running" || lastRun != "" {
 			done += fmt.Sprintf("\ncall status for its result; while it shows state=running, call status again. "+
-				"If it stays running, the script still runs or waits: stop or detach with session=%d ends it", s.cur.id)
+				"If it stays running, the script still runs or waits: stop or detach with session=%d ends the session", s.cur.id)
 		}
 	}
 	return done, nil
@@ -2793,7 +2797,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 				return r.out, nil
 			}
 			return "command completed", nil
-		case <-time.After(5 * time.Second):
+		case <-time.After(s.commandDoneWait):
 			if note != "" {
 				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, out), nil
 			}

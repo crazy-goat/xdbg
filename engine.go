@@ -138,7 +138,7 @@ func (c *engineConn) unfinished() string {
 	case c.finished:
 		return ""
 	case c.ended:
-		return "stop or detach ended the session before the script reported its end"
+		return "stop or detach ended the session before the script reported its end; the script may still run"
 	default:
 		return "the Xdebug connection closed before the script reported its end; the script may still run"
 	}
@@ -331,7 +331,7 @@ func isContinuation(name string) bool {
 // command has no reply: it is pending (state=running) or it failed
 // (state=unknown).
 var (
-	errScriptRunning = errors.New("the script is running; wait for the pending call, or use stop or detach")
+	errScriptRunning = errors.New("the script is still running: check status, or use stop or detach")
 	errStateUnknown  = errors.New("state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session")
 )
 
@@ -675,7 +675,6 @@ func (c *engineConn) applyResp(r *xResp) {
 func (c *engineConn) applyRespLocked(r *xResp) {
 	if r.Status != "" {
 		c.state = r.Status
-		c.finished = c.finished || r.Status == "stopping"
 		if r.Status != "break" {
 			c.clearLocationLocked()
 		}
@@ -840,6 +839,8 @@ func (c *engineConn) settleContinuation(r *xResp) bool {
 		return false
 	}
 	c.applyRespLocked(r)
+	// Only run and step_* report the end of the script, not stop or detach.
+	c.finished = c.finished || r.Status == "stopping"
 	c.setContLocked(0, nil)
 	c.answered.Add(1)
 	return true

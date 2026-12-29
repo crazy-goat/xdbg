@@ -10,7 +10,7 @@ import (
 
 const (
 	runningStatus = "state=running\nlocation=-\nbreakpoints=1"
-	runningErr    = "the script is running; wait for the pending call, or use stop or detach"
+	runningErr    = "the script is still running: check status, or use stop or detach"
 	pauseSent     = "pause sent; if a run or step is pending, that call reports where the script stops"
 )
 

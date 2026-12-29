@@ -73,7 +73,7 @@ func TestAcquireListenerSessionActive(t *testing.T) {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
 	s.cur = newEngineConn(s, conn)
-	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active") {
+	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active — the script may still run: check status") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -87,7 +87,7 @@ func TestAcquireListenerListenerActive(t *testing.T) {
 	}
 	defer ln.Close()
 	s.ln = ln
-	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active") {
+	if _, err := s.acquireListener(0); err == nil || !strings.Contains(err.Error(), "debug session already active — the script may still run: check status") {
 		t.Fatalf("err = %v", err)
 	}
 }

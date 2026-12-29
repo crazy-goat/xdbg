@@ -98,14 +98,98 @@ func TestAutoRunLostConnection(t *testing.T) {
 	}
 }
 
-// A stop during the run is not a completion of the script.
+// A stop or a detach during the run is not a completion of the script, also when
+// the engine answers the command with status="stopping".
 func TestAutoRunStopped(t *testing.T) {
-	s, e, _, result := startAutoRun(t, 1, "request", 5*time.Second)
-	stopped := callAsync(s.Stop)
-	e.stoppedAndClosed()
-	await(t, stopped)
-	want := "request fired; stop or detach ended the session before the script reported its end"
+	want := "request fired; stop or detach ended the session before the script reported its end; the script may still run"
+	for name, end := range map[string]func(*session) (string, error){"stop": (*session).Stop, "detach": (*session).Detach} {
+		for _, status := range []string{"stopped", "stopping"} {
+			t.Run(name+"/"+status, func(t *testing.T) {
+				t.Parallel()
+				s, e, _, result := startAutoRun(t, 1, "request", 5*time.Second)
+				ended := callAsync(func() (string, error) { return end(s) })
+				e.reply(e.next(name), `<response command="`+name+`" status="`+status+`"/>`)
+				await(t, ended)
+				if got := await(t, result); got != want {
+					t.Fatalf("request = %q; want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// The commands during the run and after the call that gave up say what to do.
+func TestAutoRunBusyTexts(t *testing.T) {
+	s, _, _, result := startAutoRun(t, 1, "listen", time.Second)
+	await(t, result)
+	_, err := s.step("run", false)
+	if want := "run: the script is still running: check status, or use stop or detach"; err == nil || err.Error() != want {
+		t.Errorf("run = %v; want %q", err, want)
+	}
+	_, err = s.ListenWait(time.Second)
+	if want := "debug session already active — the script may still run: check status, or call detach or stop first"; err == nil || err.Error() != want {
+		t.Errorf("listen = %v; want %q", err, want)
+	}
+}
+
+// A handshake that ends after the limit of the call leaves the script
+// commandExitGrace to finish.
+func TestAutoRunLateHandshake(t *testing.T) {
+	for name, tc := range map[string]struct {
+		finish bool
+		want   string
+	}{
+		"ends in the grace time": {true, "request fired; script ran to completion"},
+		"still runs":             {false, "request fired; session still running — check status"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const limit = time.Second // wide enough to connect on a loaded machine
+			s := newMultiSession(t, 1, false)
+			result := autoRunCalls["request"](t, s, limit)
+			waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+			conn := dialEngine(t, listenerAddr(s))
+			time.Sleep(limit + 100*time.Millisecond) // the limit passes before <init>
+			e := playMulti(t, conn, "a.php")
+			run := e.next("run")
+			if tc.finish {
+				time.Sleep(commandExitGrace / 5)
+				e.finishRun(run)
+				e.stopped()
+			}
+			if got := await(t, result); got != tc.want {
+				t.Fatalf("request = %q; want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// With several sessions, listen names the lost session when the status is of
+// another one.
+func TestAutoRunLostConnectionOfAnotherSession(t *testing.T) {
+	s, _ := pausedA(t, 3)
+	addr, result := listen(t, s)
+	b := dialMulti(t, addr, "b.php")
+	b.next("run")
+	_ = b.conn.Close()
+	want := "\nsession 2: the Xdebug connection closed before the script reported its end; the script may still run"
+	if got := await(t, result); !strings.HasPrefix(got, "state=started\n") || !strings.HasSuffix(got, want) {
+		t.Fatalf("listen = %q; want the status of session 1 and %q", got, want)
+	}
+}
+
+// A command that outlasts its lost connection is not reported as completed.
+func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	s.containerExec = "echo printed; exec sleep 2 #"
+	s.commandDoneWait = 500 * time.Millisecond
+	result := callAsync(func() (string, error) { return s.RunCommand("x", 5*time.Second) })
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	e := dialMulti(t, listenerAddr(s), "a.php")
+	e.next("run")
+	_ = e.conn.Close()
+	want := "command fired; the Xdebug connection closed before the script reported its end; the script may still run\nthe command still runs; output so far: printed"
 	if got := await(t, result); got != want {
-		t.Fatalf("request = %q; want %q", got, want)
+		t.Fatalf("run_command = %q; want %q", got, want)
 	}
 }

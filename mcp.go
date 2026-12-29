@@ -139,7 +139,7 @@ func newMCP(s *session) *mcpServer {
 		}, "name")},
 		{"property_set", "Set a variable to a PHP literal value.", obj(map[string]any{"name": prop("string", "variable name"), "value": prop("string", "PHP value")}, "name", "value")},
 		{"detach", "Detach: let the script finish, drop the session.", obj(nil)},
-		{"stop", "Stop: terminate the debugged script.", obj(nil)},
+		{"stop", "Stop: terminate the debugged script and end the session. A script that runs is not terminated at once: it ends at its next breakpoint, or runs to its end.", obj(nil)},
 		{"sessions_list", "List the live debug sessions, one line each: id, state, location, fileuri, appid. `*` marks the active session. Each PHP process (sub-request, worker, parallel request) is its own session.", obj(nil)},
 		{"session_select", "Make a session the active one, so that the tools without `session` act on it. Returns its status.", obj(map[string]any{"session": prop("integer", "session id from sessions_list")}, "session")},
 	}
