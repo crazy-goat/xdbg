@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // quoteArg quotes a DBGp argument. Callers must reject NUL bytes.
@@ -42,7 +43,7 @@ func (r *xResp) err(cmd string) error {
 	if r == nil || r.Error == nil {
 		return nil
 	}
-	return fmt.Errorf("%s error %s: %s", cmd, r.Error.Code, strings.TrimSpace(r.Error.Message))
+	return fmt.Errorf("%s error %s: %s", cmd, escapeLine(r.Error.Code), escapeLine(strings.TrimSpace(r.Error.Message)))
 }
 
 // xStream is a <stream> packet with a piece of the script output.
@@ -145,17 +146,72 @@ func isContainer(p xProp) bool {
 // typeLabel renders the type with the class name for objects.
 func typeLabel(p xProp) string {
 	if p.Type == "object" && p.Classname != "" {
-		return p.Type + " " + p.Classname
+		return escapeLine(p.Type + " " + p.Classname)
 	}
-	return p.Type
+	return escapeLine(p.Type)
 }
 
 // propName returns the full name when the engine sent one, otherwise the name.
+// An array key is script data, so the name is escaped.
 func propName(p xProp) string {
 	if p.Fullname != "" {
-		return p.Fullname
+		return escapeLine(p.Fullname)
 	}
-	return p.Name
+	return escapeLine(p.Name)
+}
+
+// isControl reports whether r must not reach a line of xdbg as it is: a line
+// break, a tab, or a rune that the output filter drops or changes.
+func isControl(r rune) bool {
+	return r == '\n' || r == '\t' || outputRune(r) != r
+}
+
+// escapeLine writes the control characters of s as Go escapes (\n, \r, \x1b,
+// \u202e), so that text of the script or the engine stays on one line. Tabs stay.
+func escapeLine(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && n == 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case r != '\t' && isControl(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteString(s[i : i+n])
+		}
+		i += n
+	}
+	return b.String()
+}
+
+// markLines writes each line of text after "| ", so that it cannot pass for a
+// line of xdbg.
+func markLines(b *strings.Builder, text string) {
+	for _, line := range strings.Split(text, "\n") {
+		b.WriteString("| " + line + "\n")
+	}
+}
+
+// stringBlock renders a multi-line string value as a marked block. It reports
+// false for a value without a line break or with only whitespace, and when the
+// block would hide something: invalid UTF-8, mixed line ends or another control
+// character. Such a value is shown on one line.
+func stringBlock(v string) (string, bool) {
+	text, ends := v, ""
+	if n := strings.Count(v, "\r\n"); n > 0 && n == strings.Count(v, "\n") {
+		text, ends = strings.ReplaceAll(v, "\r\n", "\n"), ", CRLF line ends"
+	}
+	hidden := func(r rune) bool { return r != '\n' && r != '\t' && isControl(r) }
+	if !strings.Contains(text, "\n") || strings.TrimSpace(text) == "" || !utf8.ValidString(text) || strings.IndexFunc(text, hidden) >= 0 {
+		return "", false
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "--- string (%d bytes%s) ---\n", len(v), ends)
+	markLines(&b, text)
+	b.WriteString("--- end of string ---")
+	return b.String(), true
 }
 
 // Markers for values that would otherwise render as nothing (issue #101). The
@@ -165,12 +221,19 @@ const (
 	uninitializedMarker = "<uninitialized>"
 )
 
+// needsQuotes reports whether the string t, shown as it is, would be unclear:
+// it looks empty, looks like a marker, or has characters that need an escape.
+func needsQuotes(t string) bool {
+	return strings.TrimSpace(t) == "" || t == nullMarker || t == uninitializedMarker ||
+		!utf8.ValidString(t) || strings.IndexFunc(t, isControl) >= 0
+}
+
 // renderString returns a string value as summarize shows it: unchanged, except
-// when it could be read as a marker. The empty string, "null",
-// "<uninitialized>" and quoted forms of them (such as `""`) are Go-quoted.
+// when needsQuotes reports true for it. Such a string, and a quoted form of it
+// (such as `""`), is Go-quoted.
 func renderString(v string) string {
 	for t := v; ; {
-		if t == "" || t == nullMarker || t == uninitializedMarker {
+		if needsQuotes(t) {
 			return strconv.Quote(v)
 		}
 		u, err := strconv.Unquote(t)
@@ -195,6 +258,8 @@ func summarize(p xProp) string {
 		return uninitializedMarker
 	case "string":
 		v = renderString(v)
+	default:
+		v = escapeLine(v)
 	}
 	if r := []rune(v); len(r) > 300 {
 		v = string(r[:300]) + "…"
@@ -216,7 +281,7 @@ func facetSuffix(p xProp) string {
 	if p.Facet == "" {
 		return ""
 	}
-	return ", " + p.Facet
+	return ", " + escapeLine(p.Facet)
 }
 
 // formatTree renders a property and its children up to levels levels deep.
@@ -247,10 +312,17 @@ func formatTree(p xProp, levels int) string {
 		}
 		return strings.TrimSuffix(b.String(), "\n")
 	}
-	fmt.Fprintf(&b, "%s (%s%s) = %s", propName(p), typeLabel(p), facetSuffix(p), scalarValue(p))
+	fmt.Fprintf(&b, "%s (%s%s) =", propName(p), typeLabel(p), facetSuffix(p))
+	value, sep := " "+scalarValue(p), " "
+	if p.Type == "string" {
+		if block, ok := stringBlock(decodeVal(p)); ok {
+			value, sep = "\n"+block, "\n"
+		}
+	}
+	b.WriteString(value)
 	if p.Type == "string" {
 		if shown := len(decodeVal(p)); int(p.Size) > shown {
-			fmt.Fprintf(&b, " (%d bytes, showing %d; use maxData=0 for all)", p.Size, shown)
+			fmt.Fprintf(&b, "%s(%d bytes, showing %d; use maxData=0 for all)", sep, p.Size, shown)
 		}
 	}
 	return b.String()

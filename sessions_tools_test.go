@@ -247,7 +247,7 @@ func TestEarlyReturnNamesTheException(t *testing.T) {
 	b := dialMulti(t, listenerAddr(s), "b.php")
 	b.reply(b.next("run"), `<response xmlns:xdebug="https://xdebug.org/dbgp/xdebug" command="run" status="break" reason="ok">`+
 		`<xdebug:message filename="file:///d/b.php" lineno="4" exception="RuntimeException">bo&#x202E;om&#x2028;&#10;state=break</xdebug:message></response>`)
-	want := "session 1 still running; session 2 paused at /l/b.php:4\nexception=RuntimeException: boom state=break\n"
+	want := "session 1 still running; session 2 paused at /l/b.php:4\nexception=RuntimeException: bo\\u202eom\\u2028\\nstate=break\n"
 	if got := await(t, run); !strings.HasPrefix(got, want) {
 		t.Errorf("run = %q; want prefix %q", got, want)
 	}

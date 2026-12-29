@@ -946,7 +946,7 @@ func (s *session) pausedNoteLocked(c *engineConn) string {
 	c.mu.Lock()
 	note := fmt.Sprintf("session %d paused at %s", c.id, c.location())
 	if exception := c.exceptionLocked(200); exception != "" {
-		note += "\n" + cleanClientText(strings.ReplaceAll(exception, "\n", " "), 300)
+		note += "\n" + truncateBytes(exception, 300)
 	}
 	c.mu.Unlock()
 	if c == s.cur {
@@ -966,14 +966,14 @@ func (s *session) notActiveNoteLocked(c *engineConn) string {
 // c.mu must be held.
 func (c *engineConn) summaryLocked(err error) string {
 	if err != nil {
-		return "error: " + truncateBytes(strings.ReplaceAll(err.Error(), "\n", " "), 500)
+		return "error: " + truncateBytes(escapeLine(err.Error()), 500)
 	}
 	state := c.stateLocked()
 	out := fmt.Sprintf("state=%s location=%s", state, c.location())
 	if c.excClass != "" {
-		out += " exception=" + c.excClass
+		out += " exception=" + escapeLine(c.excClass)
 		if c.excMsg != "" {
-			out += ": " + truncateBytes(strings.ReplaceAll(c.excMsg, "\n", " "), 200)
+			out += ": " + truncateBytes(escapeLine(c.excMsg), 200)
 		}
 	}
 	if state == "stopping" {
