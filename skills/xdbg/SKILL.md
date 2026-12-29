@@ -255,6 +255,9 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
 - `stop` and `detach` do not end a running script at once. After `detach`, it
   runs to its end. After `stop`, it ends at its next breakpoint, if it reaches
   one.
+- A second line `the engine did not answer … the script may still run` in the
+  reply of `stop` or `detach` is not an error. The session has ended. Check the
+  effects of the script before you run it again.
 
 ## Sub-requests and parallel processes (several sessions)
 

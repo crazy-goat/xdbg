@@ -54,7 +54,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		// No client timeout: the request legitimately blocks while paused at a breakpoint.
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			fail(err)
+			fail(shownRequestError(err))
 			return
 		}
 		defer resp.Body.Close()
@@ -63,7 +63,7 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 			return
 		}
 		reqDone <- requestResult{status: resp.Status}
-		log.Printf("request completed: %s %s -> %s", req.Method, req.URL, resp.Status)
+		log.Printf("request completed: %s %s -> %s", req.Method, shownURL(req.URL), resp.Status)
 	}()
 
 	err = s.waitForSession(attempt, attempt.ready, acceptResult, reqDone, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)")
@@ -94,6 +94,77 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		return withStdout("request fired; script ran to completion", nil, output.take())
 	}
 	return withStdout(s.waitText("request", c, state), nil, output.take())
+}
+
+// shownURL formats a URL for logs and errors. It keeps the scheme, host and
+// path, and the names of the query parameters, but never the user info, a
+// query value or the fragment, which can hold a secret.
+func shownURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	shown := &url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}
+	if u.Opaque != "" {
+		// The opaque part is not split into host, path and query, so none of
+		// it can be shown safely. The scheme alone still says what was asked.
+		return shown.Scheme + ":"
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		name, _, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, url.QueryEscape(name))
+	}
+	shown.RawQuery = strings.Join(names, "&")
+	return shown.String()
+}
+
+// shownRawURL is shownURL for a URL that is still text. Text that does not
+// parse is not shown at all, because no part of it can be told apart from a
+// secret in it.
+func shownRawURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return shownURL(u)
+}
+
+// shownRequestError returns an error of http.Client.Do with the URL in it
+// replaced by its shown form. The client puts the full URL in its errors, query
+// values and all, and those errors reach both the log and the caller. The cause
+// stays, so errors.Is keeps working.
+func shownRequestError(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	cause := urlErr.Err
+	// The client quotes a Location header that does not parse. It has no error
+	// type for this case, only the text.
+	if strings.HasPrefix(cause.Error(), "failed to parse Location header") {
+		cause = errors.New("the response has an invalid Location header")
+	}
+	return &url.Error{Op: urlErr.Op, URL: shownRawURL(urlErr.URL), Err: cause}
+}
+
+// requestBuildError returns the error for a request that could not be built.
+// A URL that does not parse is not shown, and neither is the parse reason,
+// which can quote part of the URL. Other build errors, such as a bad method,
+// are returned as they are.
+func requestBuildError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return errors.New("invalid URL")
+	}
+	return err
 }
 
 // requestErrorUnlessReady preserves a completed DBGp result after a late client
@@ -143,7 +214,7 @@ func (s *session) DoRequest(rawurl, method string, headers map[string]string, bo
 
 	req, err := http.NewRequest(strings.ToUpper(method), rawurl, strings.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("request build: %w", err)
+		return "", fmt.Errorf("request build: %w", requestBuildError(err))
 	}
 	if err := applyHeaders(req, headers); err != nil {
 		return "", fmt.Errorf("headers: %w", err)
@@ -212,7 +283,7 @@ func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile strin
 
 	req, err := http.NewRequest(strings.ToUpper(method), rawurl, bodyReader)
 	if err != nil {
-		return "", fmt.Errorf("request build: %w", err)
+		return "", fmt.Errorf("request build: %w", requestBuildError(err))
 	}
 
 	if headersFile != "" {
