@@ -207,7 +207,7 @@ Reconnect MCP in Claude Code. Tools appear as `mcp__xdbg__*`.
 | `--xdebug-enable-cmd` | — | Command that enables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-on`) |
 | `--xdebug-disable-cmd` | — | Command that disables Xdebug. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-off`) |
 | `--xdebug-status-cmd` | — | Command that prints the Xdebug status. It runs inside the container, after the `--container-exec` prefix (example: `xdebug-status`) |
-| `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands |
+| `--container-exec` | `docker compose exec -T php` | Prefix for `xdbg_run_command` and for the three `--xdebug-*-cmd` commands. With an empty prefix, these tools return an error |
 | `--capture-stdout` | `true` | Return the [script output](#script-output) in tool results. `--capture-stdout=false` turns it off |
 | `--max-sessions` | `3` | How many Xdebug connections xdbg debugs at once, at least 1. See [Multiple sessions](#multiple-sessions) |
 
