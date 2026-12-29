@@ -87,12 +87,15 @@ type commandOutput struct {
 	mu      sync.Mutex
 	buf     []byte
 	dropped bool
+	total   int // bytes written
+	seen    int // bytes of total that a result has shown
 }
 
 func (o *commandOutput) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.buf = append(o.buf, p...)
+	o.total += len(p)
 	if n := len(o.buf) - maxCommandOutput; n > 0 {
 		o.buf = append(o.buf[:0], o.buf[n:]...)
 		o.dropped = true
@@ -103,7 +106,47 @@ func (o *commandOutput) Write(p []byte) (int, error) {
 func (o *commandOutput) String() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := string(o.buf)
+	return o.textLocked(o.buf)
+}
+
+// show is String for the result of a call that returns while the command still
+// runs: a later report starts after this output. An incomplete UTF-8 character
+// at the end waits for that report.
+func (o *commandOutput) show() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	end := incompleteRune(o.buf)
+	o.seen = o.total - (len(o.buf) - end)
+	return o.textLocked(o.buf[:end])
+}
+
+// takeUnseen returns the output that no result has shown as a result block, or
+// "". Each line starts with "| ", so it cannot pass for a line of xdbg.
+func (o *commandOutput) takeUnseen() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	total := o.total - o.seen
+	o.seen = o.total
+	if total == 0 {
+		return ""
+	}
+	kept := min(total, len(o.buf))
+	text := cleanOutput(strings.ToValidUTF8(string(o.buf[len(o.buf)-kept:]), ""))
+	var out strings.Builder
+	fmt.Fprintf(&out, "--- command output (%d bytes) ---\n", total)
+	if total > kept {
+		fmt.Fprintf(&out, "[... %d bytes dropped ...]\n", total-kept)
+	}
+	if text != "" {
+		markLines(&out, strings.TrimSuffix(text, "\n"))
+	}
+	out.WriteString("--- end of command output ---")
+	return out.String()
+}
+
+// textLocked is buf, a part of o.buf, as the text of a result.
+func (o *commandOutput) textLocked(buf []byte) string {
+	out := string(buf)
 	if o.dropped {
 		out = strings.ToValidUTF8(out, "")
 	}
@@ -547,6 +590,12 @@ type session struct {
 	rejMu        sync.Mutex
 	rejected     int
 	lastRejected string // time, fileuri, appid and idekey of the last one
+
+	// Ends that wait for status, see takeReports. Guarded by repMu.
+	repMu          sync.Mutex
+	reports        []lateReport
+	reportsDropped int
+	running        []*lateCommand // outlasted their calls
 }
 
 func newSession(localRoot, dockerRoot string) *session {
@@ -1155,7 +1204,11 @@ func (s *session) Status() string {
 	return out
 }
 
-func (s *session) statusOf(id int) (string, error) {
+func (s *session) statusOf(id int) (string, error) { return s.status(id, true) }
+
+// status is statusOf. With reports it also shows, and drops, the unread reports
+// of ended scripts and commands.
+func (s *session) status(id int, reports bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, err := s.pickLocked(id)
@@ -1165,7 +1218,7 @@ func (s *session) statusOf(id int) (string, error) {
 	c.mu.Lock()
 	out := fmt.Sprintf("state=%s\nlocation=%s\nbreakpoints=%d", c.stateLocked(), c.location(), len(s.pending))
 	// The reply of stop and detach shows the output of the session that it ends.
-	if n := c.stdout.size(); n > 0 && !c.ended {
+	if n := c.stdout.size(); n > 0 && !c.ended && (!reports || !s.hasReport(c)) {
 		out += fmt.Sprintf("\nstdout_buffered=%d bytes", n)
 	}
 	if c.lastRun != "" {
@@ -1184,6 +1237,9 @@ func (s *session) statusOf(id int) (string, error) {
 	defer s.rejMu.Unlock()
 	if s.rejected > 0 {
 		out += fmt.Sprintf("\nrejected=%d\nlast_rejected=%s", s.rejected, s.lastRejected)
+	}
+	if reports {
+		out += s.takeReports()
 	}
 	return out, nil
 }
@@ -2908,17 +2964,10 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 	if err := s.waitForSession(attempt, attempt.ready, acceptResult, nil, timeout, "no engine connected within %s"); err != nil {
 		return "", err
 	}
-	c, state := s.outcome(attempt)
-	s.mu.Lock()
-	output := attempt.stdout
-	s.mu.Unlock()
-	// Taken first, so that the status does not report it as buffered. The output
-	// of a script that still runs comes with its next result.
-	var block string
-	if state != "running" {
-		block = output.take()
-	}
-	out := s.Status()
+	// outcome takes the output first, so that the status does not report it as
+	// buffered. The output of a script that still runs comes later.
+	c, state, block := s.outcome(attempt, false)
+	out, _ := s.status(0, false) //nolint:errcheck // the active session always exists
 	if c.currentState() == "no session" {
 		if note := c.unfinished(); note != "" {
 			if c != s.current() { // the status above is of another session
@@ -2976,6 +3025,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 
 	resultCh := make(chan commandResult, 1)
 	done := make(chan struct{})
+	late := &lateCommand{name: command, out: out}
 	var result commandResult // read it only after done is closed
 	go func() {
 		defer s.cmds.Done()
@@ -2983,6 +3033,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		defer cancel()
 		err := runCommandProcess(ctx, c)
 		result = commandResult{out.String(), err}
+		s.commandEnded(late, err, killed() || s.ctx.Err() != nil)
 		resultCh <- result
 		switch {
 		case killed():
@@ -3007,40 +3058,54 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
 		}
 	}
-	c2, state := s.outcome(attempt)
-	s.mu.Lock()
-	output := attempt.stdout
-	s.mu.Unlock()
+	c2, state, block := s.outcome(attempt, true)
+	// keep arranges the report of a command that this result leaves behind.
+	keep := func() {
+		if !s.keepCommand(late) && s.ctx.Err() == nil {
+			s.addReport(lateReport{cmd: late})
+		}
+	}
 	if state == "running" {
-		return s.waitText("command", c2, state), nil
+		res := s.waitText("command", c2, state)
+		if shown := late.out.show(); shown != "" {
+			res += "\noutput so far: " + shown
+		}
+		keep()
+		return res, nil
 	}
 	if state == "stopping" || state == "no session" {
-		output.take() // the command output has it already
+		// The command output has the script output of block already.
 		note := c2.unfinished()
 		// Script ran to completion — collect command output. waitForCommand
 		// may have received from resultCh already, so wait for done.
 		select {
 		case <-done:
-			r := result
-			if note != "" {
-				if r.err != nil {
-					return "", fmt.Errorf("command fired; %s\ncommand output: %s: %w", note, r.out, r.err)
-				}
-				return fmt.Sprintf("command fired; %s\ncommand output: %s", note, r.out), nil
-			}
-			if r.err != nil {
-				return r.out, fmt.Errorf("%s: %w", r.out, r.err)
-			}
-			if r.out != "" {
-				return r.out, nil
-			}
-			return "command completed", nil
 		case <-time.After(s.commandDoneWait):
-			if note != "" {
-				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, out), nil
-			}
-			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", out), nil
 		}
+		// keepCommand alone says whether the command still runs: it can end
+		// at the limit.
+		if shown := late.out.show(); s.keepCommand(late) {
+			if note != "" {
+				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, shown), nil
+			}
+			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", shown), nil
+		}
+		<-done
+		r := result
+		if note != "" {
+			if r.err != nil {
+				return "", fmt.Errorf("command fired; %s\ncommand output: %s: %w", note, r.out, r.err)
+			}
+			return fmt.Sprintf("command fired; %s\ncommand output: %s", note, r.out), nil
+		}
+		if r.err != nil {
+			return r.out, fmt.Errorf("%s: %w", r.out, r.err)
+		}
+		if r.out != "" {
+			return r.out, nil
+		}
+		return "command completed", nil
 	}
-	return withStdout(s.waitText("command", c2, state), nil, output.take())
+	keep()
+	return withStdout(s.waitText("command", c2, state), nil, block)
 }
