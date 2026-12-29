@@ -95,7 +95,7 @@ func newMCP(s *session) *mcpServer {
 		{"watch_remove", "Remove one watch expression.", obj(map[string]any{"id": prop("integer", "watch id from watch_list")}, "id")},
 		{"watch_list", "List watch expressions with their ids. Values are evaluated now in frame 0 only when a session is paused.", obj(nil)},
 		{"watch_clear", "Remove all watch expressions.", obj(nil)},
-		{"request", "Fire an HTTP request at the app (any method, headers, body) and wait for the Xdebug connection. When no breakpoints are set, the script runs to completion. When breakpoints are set, the session pauses at script start with breakpoints applied — call run/step to drive, and stop/detach when done so the HTTP request can finish.", obj(map[string]any{
+		{"request", "Fire an HTTP request at the app (any method, headers, body) and wait for the Xdebug connection. When no breakpoints are set, the script runs to completion; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses at script start with breakpoints applied — call run/step to drive, and stop/detach when done so the HTTP request can finish.", obj(map[string]any{
 			"url":       prop("string", "full URL, e.g. http://127.0.0.1:8090/api/foo"),
 			"method":    prop("string", "HTTP method (default GET)"),
 			"headers":   strMap,
@@ -109,8 +109,8 @@ func newMCP(s *session) *mcpServer {
 			"body_file":    prop("string", "path to body file (raw bytes)"),
 			"timeoutMs":    prop("integer", "max wait for the Xdebug connection (default 15000)"),
 		}, "url")},
-		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
-		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake the local command process is killed and the error carries its output; its child processes and the process inside the container can still be running.", obj(map[string]any{
+		{"listen", "Arm the listener and block until the NEXT engine connection is adopted or the timeout ends — use for CLI/Symfony commands launched separately while listen waits. With breakpoints set, returns state=started with the script paused at its start (not the first breakpoint) — call run/step to drive. With no breakpoints set, returns state=no session when the script runs to completion, state=running if it still runs at timeoutMs, and adds a line if the connection is lost. Returns an error if no engine connects within timeout.", obj(map[string]any{"timeoutMs": prop("integer", "max wait (default 30000)")})},
+		{"run_command", "Run a command inside the container (e.g. a Symfony console command) and wait for the Xdebug connection. Like request but for CLI commands. When no breakpoints are set, the script runs to completion and the command output is returned; if it still runs at timeoutMs, or the connection is lost, the result says so. When breakpoints are set, the session pauses — call run/step to drive. On a connection timeout or a failed handshake the local command process is killed and the error carries its output; its child processes and the process inside the container can still be running.", obj(map[string]any{
 			"command":   prop("string", "command to run in the container, e.g. \"bin/console app:my-command --option=value\""),
 			"timeoutMs": prop("integer", "max wait for the Xdebug connection (default 30000)"),
 		}, "command")},
@@ -122,7 +122,7 @@ func newMCP(s *session) *mcpServer {
 		{"step_into", "Step into the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_over", "Step over the next line. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
 		{"step_out", "Step out of the current function. Returns the state and location (file:line). Set locals to also list top-level local variables of the current frame. If watches exist, they are evaluated and shown in a watches block after a break.", obj(stepLocalsSchema())},
-		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. To get out of a run, wait for the pending call, or use stop or detach.", obj(nil)},
+		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. If a run or step is pending, wait for it. Otherwise check status. Use stop or detach to end the session.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
 			"stackDepth": prop("integer", "stack frame, default 0"),
@@ -139,7 +139,7 @@ func newMCP(s *session) *mcpServer {
 		}, "name")},
 		{"property_set", "Set a variable to a PHP literal value.", obj(map[string]any{"name": prop("string", "variable name"), "value": prop("string", "PHP value")}, "name", "value")},
 		{"detach", "Detach: let the script finish, drop the session.", obj(nil)},
-		{"stop", "Stop: terminate the debugged script.", obj(nil)},
+		{"stop", "Stop: terminate the debugged script and end the session. A script that runs is not terminated at once: it ends at its next breakpoint, or runs to its end.", obj(nil)},
 		{"sessions_list", "List the live debug sessions, one line each: id, state, location, fileuri, appid. `*` marks the active session. Each PHP process (sub-request, worker, parallel request) is its own session.", obj(nil)},
 		{"session_select", "Make a session the active one, so that the tools without `session` act on it. Returns its status.", obj(map[string]any{"session": prop("integer", "session id from sessions_list")}, "session")},
 	}

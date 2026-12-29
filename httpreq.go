@@ -86,6 +86,9 @@ func (s *session) doAndWait(req *http.Request, timeout time.Duration) (string, e
 		return s.waitText("request", c, state), nil
 	}
 	if state == "stopping" || state == "no session" {
+		if note := c.unfinished(); note != "" {
+			return withStdout("request fired; "+note, nil, output.take())
+		}
 		return withStdout("request fired; script ran to completion", nil, output.take())
 	}
 	return withStdout(s.waitText("request", c, state), nil, output.take())

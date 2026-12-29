@@ -23,7 +23,12 @@ type multiEngine struct {
 // 70001, as two real Xdebug processes can both answer.
 func dialMulti(t *testing.T, addr, script string) *multiEngine {
 	t.Helper()
-	conn := dialEngine(t, addr)
+	return playMulti(t, dialEngine(t, addr), script)
+}
+
+// playMulti is dialMulti on a connection that is open already.
+func playMulti(t *testing.T, conn net.Conn, script string) *multiEngine {
+	t.Helper()
 	// An engine of a long test must not fail on the deadline of the dial.
 	_ = conn.SetDeadline(time.Time{})
 	e := &multiEngine{t: t, conn: conn, cmds: make(chan string, 100)}
@@ -382,7 +387,7 @@ func TestContinuationReturnsWhenOtherSessionPauses(t *testing.T) {
 			stop := callAsync(s.Stop)
 			b.stopped()
 			if got := await(t, stop); got != "stopped\nactive session is now 1 (state=running)\ncall status for its result; while it shows state=running, call status again. "+
-				"If it stays running, the script still runs or waits: stop or detach with session=1 ends it" {
+				"If it stays running, the script still runs or waits: stop or detach with session=1 ends the session" {
 				t.Errorf("stop = %q", got)
 			}
 			a.breakAt(cmdA, "a.php", "8")
@@ -778,7 +783,7 @@ func TestListenAtTheLimit(t *testing.T) {
 	s.maxSessions = 2
 	s.mu.Unlock()
 	_, err := s.ListenWait(time.Second)
-	if err == nil || err.Error() != "2 debug sessions already active (--max-sessions 2) — call detach or stop first" {
+	if err == nil || err.Error() != "2 debug sessions already active (--max-sessions 2) — the session is paused: call detach or stop first" {
 		t.Errorf("listen = %v", err)
 	}
 }

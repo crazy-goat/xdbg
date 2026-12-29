@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- Without breakpoints, the run of the script has no 10 s limit now. `request`, `request_from_files`, `listen` and `run_command` wait for it until their `timeoutMs` ends. Then they report `session still running — check status` (`listen`: `state=running`), and xdbg keeps the connection until the script ends. With `--max-sessions 1`, a new call returns `debug session already active` until then, or until `stop` or `detach` (#182)
+- The running error now says `the script is still running: check status, or use stop or detach`. The end of the `already active` errors now depends on the state: a script that may still run, a paused session, a finished script, or another call that waits for an engine (#182)
+- The `stop` tool description and the docs now say that `stop` and `detach` do not end a running script at once (checked with Xdebug 3.3.2) (#182)
 - A tool call with an unknown argument now returns an error, and the tool does nothing. Before, xdbg ignored the argument (#189)
 - **This can break a client that sends extra fields in `arguments`.** (#189)
 - Fields of `params`, such as `_meta`, still work (#189)
@@ -15,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `container_enable`, `container_disable` and `container_status` now stop a command after 30 seconds and return an error with the output so far. The process inside the container can still be running (#172)
 - A child process that keeps the output open no longer blocks these tools (#172)
 - These tools now keep only the last 64 KiB of the command output (#172)
+- A script without breakpoints that ran longer than 10 s, or lost its Xdebug connection, is no longer reported as completed. The result now says that the connection closed before the script reported its end (#182)
 
 ## [0.5.0] - 2026-12-29
 

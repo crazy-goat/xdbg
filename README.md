@@ -52,7 +52,7 @@ plus CLI/Symfony command debugging and host↔container path translation.
    again while you inspect a paused script. Between calls, port 9003 is free for
    PhpStorm, browser Xdebug, or any other debugger. With `--max-sessions 1`,
    the port closes when the setup of the first connection ends (with no
-   breakpoints, when the script ends).
+   breakpoints, when the script ends or the call reaches its timeout).
 
 xdbg debugs up to `--max-sessions` connections at once (default 3), see
 [Multiple sessions](#multiple-sessions). Connections over the limit are
@@ -381,7 +381,8 @@ The reply of call 4:
 
 Call 5 is not necessary here, because session 2 is already active. When call 9
 shows `state=running` and no `last_run`, call `status` again. If it stays
-`running`, the script still runs or waits; `stop` or `detach` ends it.
+`running`, the script still runs or waits; `stop` or `detach` ends the session
+(see [Stop and detach of a running script](#stop-and-detach-of-a-running-script)).
 
 Cost and limits:
 
@@ -404,6 +405,45 @@ Cost and limits:
   your code.
 - `--max-sessions 1` debugs one connection at a time, and `xdbg_run` and the
   steps do not open the port.
+
+## Scripts without breakpoints
+
+With no breakpoints set, xdbg runs the script of a new connection to its end.
+This run has no time limit of its own. The 10 s handshake limit does not apply
+to it. `xdbg_request`, `xdbg_request_from_files`, `xdbg_listen` and
+`xdbg_run_command` wait for the script until their `timeoutMs` ends. If the
+handshake ends after that time, they give the script 500 ms more. `xdbg_status`
+does not wait.
+
+| The script at the end of the call | `request` and `run_command` result (`… fired;`) | `listen` result |
+|---|---|---|
+| Ended | `request fired; script ran to completion`, or the command output | `state=no session` |
+| Still runs | `… fired; session still running — check status` | `state=running` |
+| The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
+| `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
+
+In the last two cases, `run_command` also returns the command output.
+
+xdbg does not close the connection of a script that still runs. The script, the
+HTTP request and the command continue. When the script ends, xdbg closes the
+connection, and `xdbg_status` shows `state=no session`. The later result of the
+script is not available. The session stays live until then: with
+`--max-sessions 1`, a new call returns `debug session already active`.
+`xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
+an engine that stays silent and does not close the connection.
+
+A breakpoint that you set during this run does not stop the running script. It
+is queued for the next session.
+
+### Stop and detach of a running script
+
+A script that runs does not read commands. `xdbg_stop` and `xdbg_detach` wait
+500 ms for the reply and then close the connection. The script continues. These
+results are from Xdebug 3.3.2:
+
+- After `detach`, the script runs to its end.
+- After `stop`, the script reads the command at its next breakpoint and ends
+  there. A script that reaches no breakpoint runs to its end.
 
 ## Tools (`xdbg_*`)
 
@@ -522,7 +562,7 @@ early it shows that result once as `last_run: …` (see
 |---|---|---|---|
 | `no session` | No engine is connected. | `request`, `request_from_files`, `run_command`, `listen`. Breakpoints are queued, listed and removed locally. Watch tools. Other engine commands return `no active session`. | An engine connects. |
 | `started` | The script is paused at its start. | All engine commands (`stack` is empty), `run`, `step_*`, `run_to_line`, breakpoint and watch tools. | `run`, `step_*`, `run_to_line`, `detach`, `stop`. |
-| `running` | `run`, `step_*` or `run_to_line` is pending. | `status`, `stop`, `detach`, `pause` (an error at once with Xdebug 3.3.2, see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The reply of the pending call arrives (the script stops or ends), or `stop`, `detach`. |
+| `running` | The script runs: `run`, `step_*` or `run_to_line` started it, or it has no breakpoints. A pending call is not certain. | `status`, `stop`, `detach`, `pause` (an error at once with Xdebug 3.3.2, see [`xdbg_pause`](#xdbg_pause)), watch tools (`watch_list` shows no values), `breakpoint_list` (local entries only). `set_*breakpoint` only queues. `breakpoint_remove` and `breakpoint_clear` work only when they touch no breakpoint that the engine has. | The script stops or ends, or `stop`, `detach`. |
 | `break` | The script is paused. | As `started`; `watch_list` shows values. | As `started`. |
 | `stopping` | The script finished; the session is still open. | Commands go to the engine, which has little left to answer. | `detach` or `stop`. |
 | `unknown` | `run`, `step_*` or `run_to_line` failed with `no response with transaction_id … after 1000 other packets`, or because of a malformed packet. The script may be running or paused. | As `running`. | The late reply arrives, or `stop`, `detach`. If the damaged packet was the reply, no late reply comes: only `stop` or `detach`. |
@@ -531,10 +571,10 @@ In `running` and `unknown`, the other commands that need the engine (`stack`,
 `context`, `eval`, `property_get`, `property_set`, `run`,
 `step_*`, `run_to_line`, and a removal of a breakpoint that the engine has)
 return an error at once and send nothing. The error is
-`the script is running; wait for the pending call, or use stop or detach` (with
+`the script is still running: check status, or use stop or detach` (with
 several sessions, `session N: ` comes first), or in
 `unknown`, `state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session`.
-If the damaged packet was the reply of the pending call, the state stays
+If the damaged packet was the reply to `run` or a step, the state stays
 `unknown` while the engine is connected, even if the script is paused. Only
 `stop` or `detach` end this state.
 `run`, `step_*` and `run_to_line` put their tool name before it. A refused
@@ -716,7 +756,9 @@ string→string (a value that is not a string is an error);
 Because the container has `xdebug.start_with_request=yes`, the request makes
 php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
 breakpoints. When no breakpoints are set, the script runs to completion and
-the tool returns `request fired; script ran to completion`. When breakpoints
+the tool returns `request fired; script ran to completion`. A script that still
+runs at `timeoutMs`, or a lost connection, gives a different result (see
+[Scripts without breakpoints](#scripts-without-breakpoints)). When breakpoints
 are set, the tool returns `request fired; session paused at script start —
 call run/step to drive`: the engine waits at the first line of the script.
 Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
@@ -743,7 +785,7 @@ As in `xdbg_request`, names that differ only in case are an error. When the same
 `method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
-With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`.
+With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`, or one of the other results in [Scripts without breakpoints](#scripts-without-breakpoints).
 It reads headers and body from disk once, at call time.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
 xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give full paths.
@@ -759,7 +801,8 @@ returns with `state=started`: the script is paused at its start with
 breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
 to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
 With no breakpoints set, the script runs to completion and the tool returns
-`state=no session`. The reply ends with the [script output](#script-output), if
+`state=no session`, or one of the other results in
+[Scripts without breakpoints](#scripts-without-breakpoints). The reply ends with the [script output](#script-output), if
 there is any. If no engine connects within the timeout, it returns the
 error `no engine connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
 own 10s deadline; if it does not finish, the connection is dropped and the
@@ -771,7 +814,8 @@ failing with "debug session already active".
 `timeoutMs` defaults to 30000. Runs the command inside the container (prefixed
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
-is returned. When breakpoints are set, the tool returns `command fired; session
+is returned (see [Scripts without breakpoints](#scripts-without-breakpoints)
+for a script that did not report its end). When breakpoints are set, the tool returns `command fired; session
 paused at script start — call run/step to drive`. Call `xdbg_run` to go to the
 first breakpoint. The command output is not available until the script
 finishes, except for the [script output](#script-output) in later results. If the command exits before Xdebug connects (a bad service, a typo, or Xdebug off in the container), it returns
@@ -803,7 +847,7 @@ and the response notes `(script finished)`. The session stays open
 (`state=stopping`) until you call `xdbg_detach` or `xdbg_stop`, and the request
 of the script waits until then. With `--max-sessions 1`, `xdbg_request` and
 `xdbg_run_command` also fail until then with `debug session already active
-— call detach or stop first`. Call it repeatedly to step through breakpoints.
+— the script has finished: call detach or stop first`. Call it repeatedly to step through breakpoints.
 Every step tool returns the location as `location=<host path>:<line>` (or `-`
 when there is no location). When one breakpoint caused the stop, the reply adds
 `breakpoint=id=<id> <describe>` after the location, for example
@@ -952,8 +996,9 @@ Sends the DBGp `break` command. A running script is interrupted only if the
 engine supports asynchronous commands (`supports_async`). Xdebug 3.3.2 does
 not: `xdbg_pause` returns
 `engine does not support async break (supports_async=0)` at once, sends nothing
-to the engine, and the run stays pending. To get out of a run, wait for the
-pending call, or use `xdbg_stop` or `xdbg_detach`. MCP calls are handled
+to the engine, and the script continues. If a `run` or step is pending, wait for
+it. Otherwise check `xdbg_status`. To end the session, use `xdbg_stop` or
+`xdbg_detach`. MCP calls are handled
 concurrently, so `xdbg_status`, `xdbg_stop` and `xdbg_detach` also answer while
 an `xdbg_run` is pending. With an engine that accepts `break`, the reply is
 `pause sent; …` and the pending call reports where the script stops.
@@ -1058,9 +1103,10 @@ debugging but want the request/command to complete normally. Returns
 `detached`.
 
 ### `xdbg_stop(int? session)`
-Stops the debugged script immediately — the engine terminates the PHP
-process and the session ends. xdbg closes the DBGp connection. Use it
-to abort a stuck request or command. Returns `stopped`.
+Stops the debugged script and ends the session. xdbg closes the DBGp
+connection. A paused script ends at once. A script that runs does not end at
+once, see [Stop and detach of a running script](#stop-and-detach-of-a-running-script).
+Returns `stopped`.
 
 ### `xdbg_sessions_list()`
 Lists the live sessions, one line each: the number, state, location, `fileuri`
@@ -1088,7 +1134,7 @@ shell access.
 Each of these commands has a limit of 30 seconds. You cannot change this limit.
 At the limit, xdbg kills the local command process and returns an error with the
 output so far. The child processes of the command and the process inside the
-container can still be running. Run `_status` to see the state before you try
+container can still be running. Run `xdbg_container_status` to see the state before you try
 again. As in `xdbg_run_command`, xdbg keeps only the last 64 KiB of the output.
 
 ## Typical flows

@@ -509,6 +509,9 @@ type session struct {
 	// them, before they use the session.
 	handshakeTimeout time.Duration // see defaultHandshakeTimeout
 	handshakeGrace   time.Duration // see defaultHandshakeGrace
+	// commandDoneWait is how long RunCommand waits for the exit of a command
+	// whose script has ended.
+	commandDoneWait  time.Duration
 	commandWaitDelay time.Duration // see defaultCommandWaitDelay
 	containerTimeout time.Duration // see defaultContainerTimeout
 	lsofGrace        time.Duration // see defaultLsofGrace
@@ -550,6 +553,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		setupStepTimeout: setupStepTimeout,
 		handshakeTimeout: defaultHandshakeTimeout,
 		handshakeGrace:   defaultHandshakeGrace,
+		commandDoneWait:  5 * time.Second,
 		commandWaitDelay: defaultCommandWaitDelay,
 		containerTimeout: defaultContainerTimeout,
 		lsofGrace:        defaultLsofGrace,
@@ -637,6 +641,23 @@ func printableRune(r rune) rune {
 	return r
 }
 
+// busyReasonLocked says what blocks a new session and what to do. A script
+// that runs counts first. s.mu must be held.
+func (s *session) busyReasonLocked() string {
+	reason := "another call is waiting for an engine"
+	for _, c := range s.liveConnsLocked() {
+		switch c.currentState() {
+		case "running", "unknown":
+			return "the script may still run: check status, or call detach or stop first"
+		case "stopping":
+			reason = "the script has finished: call detach or stop first"
+		default: // started, break
+			reason = "the session is paused: call detach or stop first"
+		}
+	}
+	return reason
+}
+
 // acquireListener tries to open the DBGp port. With one session, when our own
 // listener is already open or the session is live, it tells the caller to
 // finish or stop the existing session. If another
@@ -645,8 +666,9 @@ func printableRune(r rune) rune {
 func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) {
 	s.mu.Lock()
 	if s.maxSessions <= 1 && (s.ln != nil || s.cur.live()) {
+		reason := s.busyReasonLocked()
 		s.mu.Unlock()
-		return nil, fmt.Errorf("debug session already active — call detach or stop first")
+		return nil, fmt.Errorf("debug session already active — %s", reason)
 	}
 	s.mu.Unlock()
 
@@ -2403,7 +2425,7 @@ func (s *session) end(id int, name, done string) (string, error) {
 		// Nobody waits for this session: its run returned early.
 		if state == "running" || lastRun != "" {
 			done += fmt.Sprintf("\ncall status for its result; while it shows state=running, call status again. "+
-				"If it stays running, the script still runs or waits: stop or detach with session=%d ends it", s.cur.id)
+				"If it stays running, the script still runs or waits: stop or detach with session=%d ends the session", s.cur.id)
 		}
 	}
 	return done, nil
@@ -2438,7 +2460,7 @@ func (s *session) runShell(cmd string) (string, error) {
 const killedCommandNote = "xdbg killed the local command process, but its child processes and the process inside the container can still be running"
 
 // shellCommand prepares "sh -c line" in the project directory, with capped
-// output and a limited wait for the output pipe. The returned flag is true
+// output and a limited wait for the output pipe. The returned value is true
 // after the end of ctx killed the process.
 //
 // The command stays in the process group of xdbg, so that a group signal such
@@ -2623,9 +2645,9 @@ func commandOutcomeError(res commandResult) error {
 // awaitHandshake waits for the wait of attempt to end after Xdebug connected.
 // adopt bounds the handshake with s.handshakeTimeout, so this wait is bounded
 // too; the grace only covers scheduler delay. If adopt still has not finished,
-// the accepted connection is dropped so no orphan paused session remains. With
-// several sessions, a published connection whose script still runs stays: the
-// call waits for it until its own timeout, and then reports it as running.
+// the accepted connection is dropped so no orphan paused session remains. A
+// published connection whose script still runs stays: the call waits for it
+// until its own timeout (see autoRun), and then reports it as running.
 func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) error {
 	select {
 	case <-ready:
@@ -2633,15 +2655,11 @@ func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) 
 	case <-time.After(s.handshakeTimeout + s.handshakeGrace):
 	}
 	s.mu.Lock()
-	running := s.maxSessions > 1 && attempt.first != nil
+	published := attempt.first != nil
 	s.mu.Unlock()
-	if running {
-		select {
-		case <-ready:
-			return s.attemptError(attempt)
-		case <-time.After(time.Until(attempt.deadline)):
-			return nil
-		}
+	if published {
+		<-ready
+		return s.attemptError(attempt)
 	}
 	s.dropOrphan(attempt, ready)
 	return fmt.Errorf("xdebug connected but the DBGp handshake did not finish within %s", s.handshakeTimeout)
@@ -2704,6 +2722,14 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 		block = output.take()
 	}
 	out := s.Status()
+	if c.currentState() == "no session" {
+		if note := c.unfinished(); note != "" {
+			if c != s.current() { // the status above is of another session
+				note = fmt.Sprintf("session %d: %s", c.id, note)
+			}
+			out += "\n" + note
+		}
+	}
 	if s.multi() && (state == "break" || state == "running") {
 		s.mu.Lock()
 		if state == "break" {
@@ -2792,11 +2818,18 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 	}
 	if state == "stopping" || state == "no session" {
 		output.take() // the command output has it already
+		note := c2.unfinished()
 		// Script ran to completion — collect command output. waitForCommand
 		// may have received from resultCh already, so wait for done.
 		select {
 		case <-done:
 			r := result
+			if note != "" {
+				if r.err != nil {
+					return "", fmt.Errorf("command fired; %s\ncommand output: %s: %w", note, r.out, r.err)
+				}
+				return fmt.Sprintf("command fired; %s\ncommand output: %s", note, r.out), nil
+			}
 			if r.err != nil {
 				return r.out, fmt.Errorf("%s: %w", r.out, r.err)
 			}
@@ -2804,7 +2837,10 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 				return r.out, nil
 			}
 			return "command completed", nil
-		case <-time.After(5 * time.Second):
+		case <-time.After(s.commandDoneWait):
+			if note != "" {
+				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, out), nil
+			}
 			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", out), nil
 		}
 	}
