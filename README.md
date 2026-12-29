@@ -533,6 +533,14 @@ The engine can also stop to read while xdbg writes another command to it.
 `xdbg_stop` and `xdbg_detach` wait 500 ms in total for the write and the reply,
 and then close the connection. The reply has the same second line.
 
+When the engine answers with an error, xdbg closes the connection too. The second
+line then shows that error:
+
+```
+stopped
+stop error 4: <message of the engine>
+```
+
 These results are from Xdebug 3.3.2:
 
 - After `detach`, the script runs to its end.
