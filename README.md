@@ -463,7 +463,7 @@ each name at 64 characters. It uses the tool name without the client prefix:
 set_breakpoint: unknown argument "conditon"; valid arguments: condition, file, hit_condition, hit_value, line
 ```
 
-The names of the `headers` map are not checked. Fields of the MCP request
+The names in the `headers` map are header names, not arguments. Fields of the MCP request
 `params`, such as `_meta`, are not arguments.
 
 ### Script output
@@ -751,7 +751,9 @@ Removes all watch expressions and returns `cleared <N> watch(es)`.
 
 ### `xdbg_request(string url, string? method, map<string,string>? headers, string? body, int? timeoutMs)`
 `url` is required; `method` defaults to `GET`; `headers` is an object of
-string→string (a value that is not a string is an error);
+string→string. A `headers` argument that is not an object is an error. A value
+that is not a string is an error. If `headers` is absent or `null`, xdbg adds no
+headers.
 `body` is a raw string; `timeoutMs` defaults to 15000. Fires an HTTP request at the app with full control over method, headers, and body.
 Because the container has `xdebug.start_with_request=yes`, the request makes
 php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
@@ -765,6 +767,9 @@ Call `xdbg_run` to go to the first breakpoint, then use `xdbg_step_*`,
 `xdbg_stack`, `xdbg_context`, `xdbg_eval`. When you are done, call
 `xdbg_detach` or `xdbg_stop` so the HTTP request can finish.
 A `Host` header sets the request Host, regardless of case, without a change to the destination URL.
+Header names must use RFC 7230 token characters. For an invalid name, xdbg
+returns an error and does not send the request. The error shows the name, not
+the value. It cuts the name at the first colon.
 Header names that differ only in case (`X-A` and `x-a`, `Host` and `host`) are an error, and no request is sent. The error shows the names, not the values.
 HTTP client errors, which include a response body that ends early, return immediately as `request failed: <error>` instead of an Xdebug connection timeout.
 When the request finishes and Xdebug did not connect, the tool returns a
@@ -779,7 +784,7 @@ script printed it and Xdebug sent it.
 `url` is required. `headers_file` is a path to a JSON object with string values
 (one line or multiple lines), or a file with `Name: Value` lines.
 The line format ignores blank lines and lines that start with `#`.
-Header names in the line format must use RFC 7230 token characters; empty or invalid names, and lines without a colon, return an error with the line number. The error does not show the text of the line.
+Header names must use RFC 7230 token characters. In the line format, an empty or invalid name, or a line without a colon, returns an error with the line number. The error does not show the text of the line. In a JSON file, an invalid name returns an error with the name.
 An error in a JSON file shows the byte offset or the header name, not the values.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
 `method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.

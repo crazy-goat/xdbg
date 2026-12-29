@@ -78,7 +78,7 @@ func TestDoRequestFromFiles_RejectsNull(t *testing.T) {
 }
 
 func TestParseHeadersFile_Lines(t *testing.T) {
-	data := "# comment\r\n\r\nAuthorization: Bearer x\r\nX-Url: http://a\r\nX!#$%&'*+-.^_`|~09AZaz: token\r\n"
+	data := "# comment\r\n\r\n   \r\n \t \nAuthorization: Bearer x\r\nX-Url: http://a\r\nX!#$%&'*+-.^_`|~09AZaz: token\r\n"
 	want := map[string]string{
 		"Authorization":          "Bearer x",
 		"X-Url":                  "http://a",
@@ -402,9 +402,9 @@ func TestDoRequest_ClientErrorFailsFast(t *testing.T) {
 	t.Run("invalid header", func(t *testing.T) {
 		s := newRequestTestSession(t)
 		start := time.Now()
-		text, err := s.DoRequest("http://127.0.0.1:1/", "GET", map[string]string{"Bad Name": "x"}, "", 10*time.Second)
+		text, err := s.DoRequest("http://127.0.0.1:1/", "GET", map[string]string{"X-A": "a\nb"}, "", 10*time.Second)
 		elapsed := time.Since(start)
-		if err == nil || !strings.Contains(err.Error(), "request failed:") || !strings.Contains(err.Error(), "invalid header field name") || text != "" {
+		if err == nil || !strings.Contains(err.Error(), "request failed:") || !strings.Contains(err.Error(), "invalid header field value") || text != "" {
 			t.Fatalf("DoRequest = %q, %v; want the HTTP client error", text, err)
 		}
 		if elapsed > 2*time.Second {
@@ -842,9 +842,6 @@ func TestDoRequest_CaseVariantDuplicateHeaders(t *testing.T) {
 		{name: "JSON Host", fileData: `{"host":"secret1","HOST":"secret2"}`, first: "HOST", second: "host"},
 		{name: "lines", fileData: "x-a: secret1\nX-A: secret2\n", first: "X-A", second: "x-a"},
 		{name: "lines Host", fileData: "Host: secret1\nhOsT: secret2\n", first: "Host", second: "hOsT"},
-		// Invalid names must fail here too, not later in net/http.
-		{name: "inline invalid name", inline: map[string]string{"x a": "secret1", "X A": "secret2"}, first: "X A", second: "x a"},
-		{name: "JSON leading space", fileData: `{" x-a":"secret1"," X-A":"secret2"}`, first: " X-A", second: " x-a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newHTTPSession()
@@ -934,5 +931,60 @@ func TestParseHeadersFile_JSONErrorsHideValues(t *testing.T) {
 				t.Fatalf("parseHeadersFile = %v, %v; want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// A headers argument that is not an object and a header name that is not a token
+// fail before the request. The error shows no value.
+func TestRequest_BadHeadersSendNothing(t *testing.T) {
+	const notObject = "headers: must be an object with string values"
+	for _, tc := range []struct {
+		name     string
+		headers  any    // the inline argument of request
+		fileData string // else the headers_file of request_from_files
+		want     string
+	}{
+		{name: "string", headers: "Authorization: Bearer secret", want: notObject},
+		{name: "array", headers: []any{"secret"}, want: notObject},
+		{name: "number", headers: 1.0, want: notObject},
+		{name: "boolean", headers: false, want: notObject},
+		{name: "inline space", headers: map[string]any{"x a": "secret"}, want: `headers: invalid header name "x a"`},
+		{name: "inline empty", headers: map[string]any{"": "secret"}, want: `headers: invalid header name ""`},
+		{name: "inline newline", headers: map[string]any{"x\na": "secret"}, want: `headers: invalid header name "x\na"`},
+		{name: "inline line as name", headers: map[string]any{"Authorization: Bearer secret": ""}, want: `headers: invalid header name "Authorization:..."`},
+		{name: "JSON", fileData: `{" x-a":"secret"}`, want: `headers_file: invalid header name " x-a"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newHTTPSession()
+			// openOnce is the only writer of s.ready.
+			ready := s.ready
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the request must not be sent")
+			}))
+			defer server.Close()
+
+			tool, args := "request", map[string]any{"url": server.URL, "headers": tc.headers, "timeoutMs": 1000.0}
+			if tc.fileData != "" {
+				file := filepath.Join(t.TempDir(), "headers")
+				if err := os.WriteFile(file, []byte(tc.fileData), 0600); err != nil {
+					t.Fatal(err)
+				}
+				tool, args = "request_from_files", map[string]any{"url": server.URL, "headers_file": file, "timeoutMs": 1000.0}
+			}
+			if _, err := newMCP(s).call(tool, args); err == nil || err.Error() != tc.want {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if listenerAddr(s) != "" || s.ready != ready {
+				t.Fatal("the DBGp listener must not be opened")
+			}
+		})
+	}
+}
+
+func TestGetStrMap_AbsentOrNullIsNoHeaders(t *testing.T) {
+	for _, args := range []map[string]any{nil, {"headers": nil}} {
+		if got, err := getStrMap(args, "headers"); err != nil || len(got) != 0 {
+			t.Errorf("getStrMap(%v) = %v, %v; want no headers", args, got, err)
+		}
 	}
 }

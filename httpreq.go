@@ -150,14 +150,20 @@ func (s *session) DoRequest(rawurl, method string, headers map[string]string, bo
 	return s.doAndWait(req, timeout)
 }
 
-// applyHeaders sets h on req. Two names that differ only in case target the same
-// header, so they are an error. The error names them but never their values,
-// which can be secrets.
+// applyHeaders sets h on req. A name that is not a token is an error. Two names
+// that differ only in case target the same header, so they are an error too. The
+// errors name the headers but never their values, which can be secrets.
 func applyHeaders(req *http.Request, h map[string]string) error {
 	// Sorted, so that the error is the same on every run.
 	seen := make(map[string]string, len(h))
 	for _, k := range slices.Sorted(maps.Keys(h)) {
-		// Not CanonicalHeaderKey: it leaves invalid names such as "x a" unchanged.
+		if !validHeaderName(k) {
+			// A whole "Name: Value" line as the name would show the value.
+			if name, _, found := strings.Cut(k, ":"); found {
+				return fmt.Errorf("invalid header name %q", name+":...")
+			}
+			return fmt.Errorf("invalid header name %q", k)
+		}
 		key := strings.ToLower(k)
 		if other, ok := seen[key]; ok {
 			return fmt.Errorf("duplicate header names %q and %q differ only in case", other, k)
@@ -177,7 +183,7 @@ func applyHeaders(req *http.Request, h map[string]string) error {
 //
 // headers_file accepts a JSON object with string values (one line or multiple
 // lines), or HTTP-style "Name: Value" lines. The line format ignores blank lines
-// and lines that start with #. Header names in the line format must use RFC 7230 token characters.
+// and lines that start with #. Header names must use RFC 7230 token characters.
 // Host sets the request Host, regardless of case. Names that differ only in case
 // are an error; for a repeat of the same spelling, the last value wins.
 // body_file contains raw request body bytes.
@@ -253,7 +259,7 @@ func parseHeadersFile(data []byte) (map[string]string, error) {
 	}
 	for i, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimRight(line, "\r")
-		if line == "" || strings.HasPrefix(line, "#") {
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		idx := strings.Index(line, ":")
