@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `run_command` output is now limited to its last 64 KiB, also when the command succeeds. Earlier output is dropped and the reply says so (#94)
 
 ### Fixed
+- The busy-port message no longer names a wrong process: only a line of `lsof` whose address ends in the port counts. BusyBox `lsof` (Alpine), which lists every open file, and `lsof` warnings give no name now. A listen address that is a host name is resolved before it is compared (#170)
 - `set_breakpoint` now shows the host path in its reply, for a queued and for an applied breakpoint, as the other tools do. Before, it showed the container path (#188)
 - A DBGp length line that never ends with NUL is now rejected after 20 bytes, so a client cannot grow xdbg's memory without bound. The `session started` log line now cleans control characters from `fileuri`, so a client cannot forge log lines (#180)
 - `pause` during a run now returns `engine does not support async break (supports_async=0)` at once with Xdebug 3.3.2. Before, xdbg did not read the `supports_async` value of the engine, so `pause` waited until the script stopped and then returned `break error 4: unimplemented command`. A `break` that an engine accepts now replies `pause sent; ...` (#113)
