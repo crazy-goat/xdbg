@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - The reply of `stop` and `detach` now ends with the `stdout` block when the session has unread script output. The first line stays `stopped` or `detached`. Before, this output was lost (#190)
+- **This can break a client that compares the reply of `stop` or `detach` with `stopped` or `detached`.** (#190)
 - `eval` and watches show the PHP type before the value, as `context` does, for example `(string) 42` or `(int) 42`. A multi-line string block has no new label, because its header names the type (#165)
 - **This can break a client that reads the `eval` result as the raw value.** (#165)
 - `return_value` shows the class name of an object, as `context` does, for example `return_value=(object Foo) object Foo {2 children}` (#165)

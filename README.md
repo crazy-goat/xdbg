@@ -448,7 +448,8 @@ the engine did not answer, so xdbg dropped the connection; the script may still 
 ```
 
 `xdbg_detach` shows `detached` as the first line. The second line does not
-appear if the engine reported the end of the script before.
+appear if the engine reported the end of the script before. With unread output,
+the reply ends with the [script output](#script-output) block.
 
 The engine can also stop to read while xdbg writes another command to it.
 `xdbg_stop` and `xdbg_detach` wait 500 ms in total for the write and the reply,
@@ -1242,13 +1243,15 @@ For example, `{name:"$arr['a b']", value:"99"}` changes the array entry with the
 Detaches from the engine: lets the script finish on its own and drops the
 session. xdbg closes the DBGp connection (the listener on port 9003 already closed after the setup of the session). Use it when you're done
 debugging but want the request/command to complete normally. Returns
-`detached`.
+`detached`. With unread output, the reply ends with the
+[script output](#script-output) block.
 
 ### `xdbg_stop(int? session)`
 Stops the debugged script and ends the session. xdbg closes the DBGp
 connection. A paused script ends at once. A script that runs does not end at
 once, see [Stop and detach of a running script](#stop-and-detach-of-a-running-script).
-Returns `stopped`.
+Returns `stopped`. With unread output, the reply ends with the
+[script output](#script-output) block.
 
 ### `xdbg_sessions_list()`
 Lists the live sessions, one line each: the number, state, location, `fileuri`
