@@ -1257,15 +1257,14 @@ func (s *session) SetBreakpoint(b bp) (string, error) {
 	b.file = cpath
 	b.qid = "q" + strconv.Itoa(s.nextQID)
 	s.mu.Unlock()
-	identity := func(p string) string { return p }
 	id, applied, queuedNote, err := s.addBreakpoint(b)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
-		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s%s", b.qid, b.describe(identity), note, queuedNote), nil
+		return fmt.Sprintf("breakpoint queued %s %s (applied on next session)%s%s", b.qid, b.describe(s.toHost), note, queuedNote), nil
 	}
-	return fmt.Sprintf("breakpoint set id=%s %s%s%s", id, b.describe(identity), note, queuedNote), nil
+	return fmt.Sprintf("breakpoint set id=%s %s%s%s", id, b.describe(s.toHost), note, queuedNote), nil
 }
 
 // SetExceptionBreakpoint sets an exception breakpoint for name, which is an

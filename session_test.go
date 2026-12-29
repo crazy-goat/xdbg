@@ -663,8 +663,8 @@ func TestBreakpointRemoveQueuedNoSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first != "breakpoint queued q1 /var/www/app/src/Foo.php:10 (applied on next session)" ||
-		second != "breakpoint queued q2 /var/www/app/src/Bar.php:20 (applied on next session)" {
+	if first != "breakpoint queued q1 /home/dev/app/src/Foo.php:10 (applied on next session)" ||
+		second != "breakpoint queued q2 /home/dev/app/src/Bar.php:20 (applied on next session)" {
 		t.Errorf("SetBreakpoint replies = %q, %q; want distinct local handles", first, second)
 	}
 
@@ -953,7 +953,7 @@ func TestBreakpointHandlesNotReused(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, err = s.SetBreakpoint(bp{file: "d.php", line: 3})
-	if err != nil || text != "breakpoint queued q4 /d/d.php:3 (applied on next session)" {
+	if err != nil || text != "breakpoint queued q4 /l/d.php:3 (applied on next session)" {
 		t.Fatalf("SetBreakpoint = %q, %v; a cleared handle must not be reused", text, err)
 	}
 }

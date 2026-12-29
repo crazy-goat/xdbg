@@ -561,9 +561,9 @@ Optional filters:
   `hit_condition` without `hit_value` is rejected.
 
 Example: `{file:"src/Service/Importer.php", line:6, condition:"$i == 5"}`
-returns `breakpoint set id=10001 /app/src/Service/Importer.php:6 if $i == 5`.
+returns `breakpoint set id=10001 /home/dev/app/src/Service/Importer.php:6 if $i == 5`.
 Example: `{file:"src/Service/Importer.php", line:6, hit_value:3, hit_condition:"=="}`
-queues `breakpoint queued q1 /app/src/Service/Importer.php:6 hit==3 (applied on next session)`.
+queues `breakpoint queued q1 /home/dev/app/src/Service/Importer.php:6 hit==3 (applied on next session)`.
 
 ### `xdbg_set_exception_breakpoint(string exception, int? hit_value, string? hit_condition)`
 `exception` is required. It is an exception class name without a leading

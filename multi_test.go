@@ -241,7 +241,7 @@ func TestBreakpointIDsMapPerSession(t *testing.T) {
 
 	// A new breakpoint goes to both, and the reply names the handle.
 	out, err := s.SetBreakpoint(bp{file: "c.php", line: 9})
-	if err != nil || !strings.HasPrefix(out, "breakpoint set id=q2 /d/c.php:9") {
+	if err != nil || !strings.HasPrefix(out, "breakpoint set id=q2 /l/c.php:9") {
 		t.Errorf("set = %q, %v", out, err)
 	}
 	for _, id := range []int{1, 2} {
@@ -649,7 +649,7 @@ func TestBreakpointToolWaitsForSetup(t *testing.T) {
 	}
 	set := callAsync(func() (string, error) { return s.SetBreakpoint(bp{file: "c.php", line: 9}) })
 	// The engine of session 1 answers breakpoint_set by itself.
-	if got := await(t, set); !strings.HasPrefix(got, "breakpoint set id=70001 /d/c.php:9") {
+	if got := await(t, set); !strings.HasPrefix(got, "breakpoint set id=70001 /l/c.php:9") {
 		t.Errorf("set = %q", got)
 	}
 	if got := await(t, result); !strings.Contains(got, "DBGp handshake failed") {
