@@ -41,7 +41,8 @@ import (
 //
 // session.mu guards the registry of connections and the data shared by all of
 // them. engineConn.mu guards the state of one connection, so that a blocked
-// connection does not block the others. wmu serializes the writes, rmu guards
+// connection does not block the others. wmu serializes the writes (a control
+// command waits for it with a limit), rmu guards
 // the reader bookkeeping, and one reader goroutine per connection, from
 // startReader until the connection ends, owns reading.
 type engineConn struct {
@@ -88,7 +89,7 @@ type engineConn struct {
 	// command runs while the depth is changed. It refuses its callers while a
 	// continuation command has no reply.
 	seqMu   seqGate
-	wmu     sync.Mutex // serializes conn.Write; guards tx
+	wmu     writeLock // serializes conn.Write; guards tx
 	tx      int
 	rmu     sync.Mutex
 	reading bool            // the reader goroutine serves this connection
@@ -118,12 +119,35 @@ func newEngineConn(s *session, conn net.Conn) *engineConn {
 		conn:       conn,
 		state:      "no session",
 		asyncBreak: true, // assume the engine can break while running until it says otherwise
+		wmu:        make(writeLock, 1),
 	}
 	if conn != nil {
 		c.r = bufio.NewReader(conn)
 	}
 	c.seqMu.changed.L = &c.seqMu.mu
 	return c
+}
+
+// writeLock is a mutex that can be waited for with a limit. A write can block
+// for as long as the engine does not read, and a control command must not.
+type writeLock chan struct{}
+
+func (l writeLock) Lock()   { l <- struct{}{} }
+func (l writeLock) Unlock() { <-l }
+
+// LockWithin takes the lock and reports true, or reports false after d. A zero
+// d waits without a limit.
+func (l writeLock) LockWithin(d time.Duration) bool {
+	if d <= 0 {
+		l.Lock()
+		return true
+	}
+	select {
+	case l <- struct{}{}:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // live reports whether the connection is neither dropped nor replaced.
@@ -558,13 +582,18 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 // send sends one DBGp command on this connection and waits for its reply,
 // without taking seqMu: the caller holds it, or sends a control command. The
 // check that the connection still reads is atomic with the waiter registration.
+// A non-zero timeout (a control command) limits the wait for the write lock,
+// the write, and the wait for the reply, each on its own. A failed write can
+// leave a part of the command in the stream, so it drops the connection.
 func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, string, error) {
 	if !c.live() {
 		return nil, "", fmt.Errorf("no active session")
 	}
 
 	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{}), continuation: isContinuation(name)}
-	c.wmu.Lock()
+	if !c.wmu.LockWithin(timeout) {
+		return nil, "", fmt.Errorf("%s: not sent within %s: the write of another command is blocked", name, timeout)
+	}
 	c.rmu.Lock()
 	if !c.reading {
 		c.rmu.Unlock()

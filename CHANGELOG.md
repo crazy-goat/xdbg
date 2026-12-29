@@ -17,8 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A tool call with an unknown argument now returns an error, and the tool does nothing. Before, xdbg ignored the argument (#189)
 - **This can break a client that sends extra fields in `arguments`.** (#189)
 - Fields of `params`, such as `_meta`, still work (#189)
+- When the engine does not answer, the reply of `stop` and `detach` now has a second line: `the engine did not answer, so xdbg dropped the connection; the script may still run`. The first line stays `stopped` or `detached` (#168)
 
 ### Fixed
+- `stop`, `detach` and `pause` no longer wait without a limit for a blocked write of another command. `stop` and `detach` drop the connection after 500 ms (#168)
+- `pause` now returns an error when the engine does not take or answer `break` within 500 ms (#168)
 - `container_enable`, `container_disable` and `container_status` now stop a command after 30 seconds and return an error with the output so far. The process inside the container can still be running (#172)
 - A child process that keeps the output open no longer blocks these tools (#172)
 - These tools now keep only the last 64 KiB of the command output (#172)

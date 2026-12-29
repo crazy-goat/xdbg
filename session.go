@@ -1868,7 +1868,7 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 		// Pause is a control command that bypasses seqMu, so it is sent also
 		// while a run is pending. It takes no output: it would steal it from
 		// that run.
-		r, _, err := c.send("break", "", 0)
+		r, _, err := c.send("break", "", controlTimeout)
 		if err != nil {
 			return "", err
 		}
@@ -2375,7 +2375,7 @@ func (s *session) propertySetOf(id int, name, value string) (string, error) {
 	return fmt.Sprintf("%s = %s", name, value), nil
 }
 
-// controlTimeout bounds the best-effort detach/stop command so Detach/Stop
+// controlTimeout bounds the control commands (stop, detach and break), so they
 // return even when a run is pending and the engine is not reading commands.
 const controlTimeout = 500 * time.Millisecond
 
@@ -2407,9 +2407,17 @@ func (s *session) end(id int, name, done string) (string, error) {
 	c.mu.Unlock()
 	// It does not take seqMu: control commands must not wait behind a hung
 	// multi-command sequence or a pending run.
-	if _, _, err := c.send(name, "", controlTimeout); err != nil {
+	wasLive := c.live() // without a connection, there is none to drop
+	r, _, err := c.send(name, "", controlTimeout)
+	if err != nil {
 		log.Printf("%s: %v", name, err) // best-effort: the engine may be mid-run
 	}
+	// Without a response, nothing confirms what the script does now.
+	c.mu.Lock()
+	if wasLive && r == nil && !c.finished {
+		done += "\nthe engine did not answer, so xdbg dropped the connection; the script may still run"
+	}
+	c.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.live() {
