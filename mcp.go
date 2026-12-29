@@ -369,10 +369,11 @@ func (m *mcpServer) handle(req rpcReq) *rpcResp {
 	return resp
 }
 
-// checkArgs refuses the arguments that the schema of the tool does not list, and
-// the values that do not have the type of the schema, so that a typing error
-// never makes a tool act on another target. A null value is the same as a
-// missing argument. An unknown tool passes; call reports it.
+// checkArgs refuses a call that leaves out an argument the schema requires, the
+// arguments that the schema of the tool does not list, and the values that do not
+// have the type of the schema, so that a typing error never makes a tool act on
+// another target or on an empty value. A null value is the same as a missing
+// argument. An unknown tool passes; call reports it.
 func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 	i := slices.IndexFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
 	if i < 0 {
@@ -386,6 +387,21 @@ func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 		}
 	}
 	if len(unknown) == 0 {
+		// A tool must not act on a call that leaves out an argument its schema requires:
+		// property_set without value would set an empty string. A null counts as missing, and the
+		// text is the one the tools use for it ("command required"); an empty string the client
+		// sends is a value and still reaches the tool.
+		if required, ok := m.tools[i].InputSchema["required"].([]string); ok {
+			for _, k := range required {
+				// sessionArg checks session and has its own text.
+				if k == "session" {
+					continue
+				}
+				if v, present := a[k]; !present || v == nil {
+					return fmt.Errorf("%s: %s required", name, k)
+				}
+			}
+		}
 		// Sorted, so that the error names the same argument on every run.
 		for _, k := range slices.Sorted(maps.Keys(a)) {
 			// sessionArg checks session and has its own text.
