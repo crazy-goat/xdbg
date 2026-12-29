@@ -45,6 +45,7 @@ func startRun(t *testing.T) (s *session, eng *fakeEngine, runTx string, run <-ch
 	s, eng = newActiveSession(t, "break")
 	s.cur.file, s.cur.line = "/l/a.php", 3
 	s.pending = []bp{applied(s, "3", bp{file: "/d/a.php", line: 3, qid: "q1"})}
+	s.nextQID = 1
 	run = callAsync(func() (string, error) { return s.step("run", false) })
 	_, runTx = eng.readCmd()
 	return s, eng, runTx, run
@@ -126,6 +127,11 @@ func TestCommandsWhileRunning(t *testing.T) {
 		t.Errorf("pause = %q; want %q", got, pauseSent)
 	}
 	eng.send(xmlProlog + withTx(`<response command="run" status="break"><message filename="file:///d/a.php" lineno="4"/></response>`, runTx))
+	// The two breakpoints that were set during the run, and not removed again.
+	for range 2 {
+		_, tx = eng.readCmd()
+		eng.send(xmlProlog + withTx(`<response command="breakpoint_set" id="8"/>`, tx))
+	}
 	if got := await(t, run); !strings.HasPrefix(got, "state=break") {
 		t.Errorf("run = %q", got)
 	}
