@@ -1773,20 +1773,24 @@ func (s *session) BreakpointClearAll() (string, error) {
 			unlock()
 		}
 	}
-	var ids []string // engine ids of the applied entries
+	type appliedBP struct {
+		bp bp
+		id string // engine id
+	}
+	var applied []appliedBP
 	for _, p := range s.pending {
 		if id := s.cur.engineBP(p.qid).id; id != "" {
 			if err := validateBreakpointID(id); err != nil {
 				s.unlockList()
 				return "", err
 			}
-			ids = append(ids, id)
+			applied = append(applied, appliedBP{p, id})
 		}
 	}
 	c := s.liveLocked()
 	// A running script keeps the applied breakpoints, so a refused clear changes
 	// nothing. Queued entries need no engine command.
-	if refused != nil && c != nil && len(ids) > 0 {
+	if refused != nil && c != nil && len(applied) > 0 {
 		s.unlockList()
 		return "", refused
 	}
@@ -1799,13 +1803,18 @@ func (s *session) BreakpointClearAll() (string, error) {
 	}
 	s.unlockList()
 	// If a session is active, tell the engine to drop each applied breakpoint.
-	// The ids belong to c: a replacement engine must not receive them.
-	for _, id := range ids {
-		if c != nil {
-			c.send("breakpoint_remove", "-d "+id, 0) //nolint:errcheck // best-effort cleanup
+	// The ids belong to c: a replacement engine must not receive them. A
+	// breakpoint that the engine does not remove stays in the engine, so the
+	// reply names it.
+	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
+	for _, a := range applied {
+		if c == nil {
+			break
+		}
+		if _, _, err := c.send("breakpoint_remove", "-d "+a.id, 0); err != nil && c.live() {
+			out += fmt.Sprintf("\nnote: the engine did not remove breakpoint %s %s: %v", a.bp.qid, a.bp.describe(s.toHost), err)
 		}
 	}
-	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if now := s.liveLocked(); c != nil && now != nil && now != c {
