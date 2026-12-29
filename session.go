@@ -1247,7 +1247,7 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		case err == nil && registered:
 			c.setEngineBP(b.qid, engineBP{id: r.ID})
 			if engineID == "" {
-				engineID, applied = r.ID, true
+				engineID, applied = escapeLine(r.ID), true
 			}
 		}
 	}
@@ -1433,7 +1433,7 @@ func (s *session) breakpointListOf(id int) (string, error) {
 				id = c.handleOfLocked(id)
 				c.mu.Unlock()
 			}
-			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", id, e.State, describeEngineBkpt(e, s.toHost), e.HitCount)
+			fmt.Fprintf(&b, "id=%s %s %s hits=%d\n", escapeLine(id), escapeLine(e.State), describeEngineBkpt(e, s.toHost), e.HitCount)
 		}
 		s.mu.Unlock()
 	}
@@ -2004,7 +2004,7 @@ func (s *session) finishedHint(c *engineConn, err error) error {
 // response. With several sessions the fired breakpoint shows its handle. The
 // caller holds c.mu.
 func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
-	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", r.Status, r.Reason, c.location())
+	out := fmt.Sprintf("state=%s reason=%s\nlocation=%s", escapeLine(r.Status), escapeLine(r.Reason), c.location())
 	multi := slices.Contains(several, true)
 	if multi {
 		out += fmt.Sprintf("\nsession=%d", c.id)
@@ -2017,7 +2017,7 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 		if multi {
 			id = c.handleOfLocked(id)
 		}
-		out += "\nbreakpoint=id=" + id + " " + describeEngineBkpt(r.Breakpoints[0], c.s.toHost)
+		out += "\nbreakpoint=id=" + escapeLine(id) + " " + describeEngineBkpt(r.Breakpoints[0], c.s.toHost)
 	}
 	if r.ReturnValue != nil && len(r.ReturnValue.Props) > 0 {
 		p := r.ReturnValue.Props[0]
@@ -2100,7 +2100,7 @@ func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, 
 		}
 	}
 	if err != nil && unknown {
-		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, id)
+		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, escapeLine(id))
 	}
 	if err != nil {
 		return "", err

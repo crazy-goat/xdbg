@@ -84,3 +84,37 @@ func TestRunToLineMalformedLine(t *testing.T) {
 		}
 	}
 }
+
+// --- engine status, reason, breakpoint state and id (issue #164) ------------
+
+func TestEngineStatusAndBreakpointTextStaysOnOneLine(t *testing.T) {
+	s, eng := newActiveSession(t, "started")
+	response := eng.answer(xmlProlog + `<response command="step_into" transaction_id="1" status="odd&#10;a" reason="ok&#10;b">` +
+		`<breakpoint id="7&#10;c" type="line" filename="file:///d/a.php" lineno="3"/></response>`)
+	out, err := s.step("step_into", false)
+	<-response
+	want := `state=odd\na reason=ok\nb` + "\nlocation=-\n" + `breakpoint=id=7\nc /l/a.php:3`
+	if err != nil || out != want {
+		t.Fatalf("step() = %q, %v; want %q", out, err, want)
+	}
+	if status := s.Status(); status != `state=odd\na`+"\nlocation=-\nbreakpoints=0" {
+		t.Fatalf("Status() = %q", status)
+	}
+
+	s, eng = newActiveSession(t, "break")
+	response = eng.answer(xmlProlog + `<response command="breakpoint_list" transaction_id="1">` +
+		`<breakpoint id="7&#10;c" type="line" state="on&#10;d" filename="file:///d/a.php" lineno="3"/></response>`)
+	out, err = s.BreakpointList()
+	<-response
+	if want := `id=7\nc on\nd /l/a.php:3 hits=0`; err != nil || strings.TrimSpace(out) != want {
+		t.Fatalf("BreakpointList() = %q, %v; want %q", out, err, want)
+	}
+
+	s, eng = newActiveSession(t, "break")
+	response = eng.answer(xmlProlog + `<response command="breakpoint_set" transaction_id="1" id="7&#10;c"/>`)
+	id, err := s.SetBreakpoint(bp{file: "a.php", line: 3})
+	<-response
+	if err != nil || !strings.HasPrefix(id, `breakpoint set id=7\nc `) {
+		t.Fatalf("SetBreakpoint() = %q, %v", id, err)
+	}
+}

@@ -674,7 +674,7 @@ func (c *engineConn) applyResp(r *xResp) {
 // a response. Caller holds c.mu.
 func (c *engineConn) applyRespLocked(r *xResp) {
 	if r.Status != "" {
-		c.state = r.Status
+		c.state = escapeLine(r.Status) // printed on state= lines
 		if r.Status != "break" {
 			c.clearLocationLocked()
 		}

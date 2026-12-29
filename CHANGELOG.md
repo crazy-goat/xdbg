@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fields of `params`, such as `_meta`, still work (#189)
 - A string that has only whitespace, a line break, a tab or another control character shows in quotes with escapes in `context`, `eval`, step locals, watches and `return_value` (#164, #183)
 - `eval` and `property_get` show a multi-line string as a block. Each line starts with `| `, and the header gives the byte count. `eval` does not cut a string at 300 characters now, on one line or in a block (#164, #183)
-- Exception messages, engine error messages, names, class names, function names, file names and breakpoint conditions show control characters as escapes. Before, the `run` note for another session and `last_run` replaced line breaks with spaces (#164, #183)
+- Exception messages, engine error messages, names, class names, function names, file names, breakpoint conditions, and the status, reason, breakpoint state and breakpoint id from the engine show control characters as escapes. Before, the `run` note for another session and `last_run` replaced line breaks with spaces (#164, #183)
 - `run_command` and the `container_*` tools remove terminal control characters from the command output. Newlines and tabs stay; CR and CRLF become newlines (#183)
 
 ### Fixed
