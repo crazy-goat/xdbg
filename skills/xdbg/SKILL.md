@@ -268,11 +268,11 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
   effects of the script before you run it again.
 - At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
   session paused. The reply has the location
-  (`session paused at <file>:<line>`, or `state=break`). `pause` and a
-  breakpoint set during the run stop the script in the same way. The request or
-  command stays blocked until you continue or end the session. Drive it with
-  `run` or a step, and end it with `stop` or `detach`. If no call waits,
-  `status` shows the stop.
+  (`session paused at <file>:<line>`, or `state=break`). `pause` can stop the
+  script in the same way. A breakpoint set during the run does not stop it:
+  xdbg sets it at the next stop. The request or command stays blocked until you
+  continue or end the session. Drive it with `run` or a step, and end it with
+  `stop` or `detach`. If no call waits, `status` shows the stop.
 
 ## Sub-requests and parallel processes (several sessions)
 

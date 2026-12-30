@@ -3041,9 +3041,9 @@ func (s *session) listenWait(ctx context.Context, timeout time.Duration) (string
 // command) and waits for the resulting Xdebug connection. Like doAndWait but
 // for CLI commands instead of HTTP requests. When no breakpoints are set and the
 // script does not stop, it runs to completion and the command output is
-// returned. When
-// breakpoints are set, the session pauses and the caller drives it with
-// run/step — the command output is not available until the script finishes.
+// returned. When breakpoints are set, the session pauses and the caller drives
+// it with run/step — the command output is not available until the script
+// finishes.
 //
 // When no session is established (no engine connected, or the handshake failed)
 // the local command tree is killed and the error carries its output so far.

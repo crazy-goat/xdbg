@@ -442,9 +442,11 @@ an engine that stays silent and does not close the connection.
 ### Stops without breakpoints
 
 A script that started without breakpoints can stop, for example at
-`xdebug_break()`. A `xdbg_pause` or a
-[breakpoint set during the run](#breakpoints-set-during-a-run) can stop it too.
-xdbg then keeps the session paused. The call that waits reports the location.
+`xdebug_break()`. `xdbg_pause` can stop it too, if the engine supports it.
+xdbg then keeps the session paused. A
+[breakpoint set during the run](#breakpoints-set-during-a-run) does not stop the
+script by itself. xdbg sets it at this stop. The call that waits reports the
+location.
 The request or the command stays blocked until you continue or end the session.
 Use `xdbg_run` or a step to continue, or `xdbg_stop` or `xdbg_detach` to end
 the session. If no xdbg call waits at that time, `xdbg_status` shows the stop.

@@ -289,9 +289,9 @@ func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
 }
 
 // A breakpoint that arrives exactly when a session ends waits for the gate that
-// autoRun holds. autoRun then drops the session, so
-// the set finds no active session. The breakpoint is queued for the next
-// session instead of being lost with that error (#239).
+// autoRun holds. autoRun then drops the session, so the set finds no active
+// session. The breakpoint is queued for the next session instead of being lost
+// with that error (#239).
 func TestBreakpointQueuedWhenSessionEndsDuringSet(t *testing.T) {
 	s, _ := newActiveSession(t, "break")
 	// The gate as autoRun holds it between the stop and the drop.

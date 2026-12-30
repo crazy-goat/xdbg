@@ -3,6 +3,8 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +248,23 @@ func TestAutoRunBreakAfterTheCall(t *testing.T) {
 	}
 }
 
+// A call whose limit ends before xdbg has set the queued breakpoints still
+// reports the location of the stop.
+func TestAutoRunLimitEndsAtTheStop(t *testing.T) {
+	s, e, run, result := startAutoRun(t, 1, "request", time.Second)
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 9}); err != nil {
+		t.Fatal(err)
+	}
+	e.hold.Store(true)
+	e.breakAt(run, "a.php", "5")
+	set := e.next("breakpoint_set")
+	want := "request fired; session paused at /l/a.php:5 — call run/step to drive"
+	if got := await(t, result); got != want {
+		t.Errorf("request = %q; want %q", got, want)
+	}
+	e.reply(set, `<response command="breakpoint_set" id="70001"/>`)
+}
+
 // A script without breakpoints also stays paused when another session is
 // active.
 func TestAutoRunBreakInSecondSession(t *testing.T) {
@@ -270,12 +289,17 @@ func TestAutoRunBreakInSecondSession(t *testing.T) {
 // A command that outlasts its lost connection is not reported as completed.
 func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
 	s := newMultiSession(t, 1, false)
-	s.containerExec = "echo printed; exec sleep 2 #"
+	printed := filepath.Join(t.TempDir(), "printed")
+	s.containerExec = "echo printed; : >'" + printed + "'; exec sleep 2 #"
 	s.commandDoneWait = 500 * time.Millisecond
 	result := callAsync(func() (string, error) { return s.RunCommand("x", 5*time.Second) })
 	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
 	e := dialMulti(t, listenerAddr(s), "a.php")
 	e.next("run")
+	waitFor(t, "the output of the command", func() bool {
+		_, err := os.Stat(printed)
+		return err == nil
+	})
 	_ = e.conn.Close()
 	want := "command fired; the Xdebug connection closed before the script reported its end; the script may still run\nthe command still runs; output so far: printed"
 	if got := await(t, result); got != want {

@@ -1110,8 +1110,10 @@ func (s *session) waitText(what string, c *engineConn, state string) string {
 	if several {
 		name = fmt.Sprintf("session %d", c.id)
 	}
-	// With one session, only a real breakpoint stop differs from the start.
-	if state == "break" && !several && c.pausedSeq == 0 {
+	// With one session, only a stop after a reply to run or a step differs from
+	// the start. answered counts it together with the new state, so it is
+	// current also before pausedNow.
+	if state == "break" && !several && c.answered.Load() == 0 {
 		state = "started"
 	}
 	var out string
