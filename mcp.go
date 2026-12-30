@@ -75,7 +75,7 @@ func stepLocalsSchema() map[string]any {
 func newMCP(s *session) *mcpServer {
 	strMap := map[string]any{"type": "object", "description": "HTTP headers with string values; names must use RFC 7230 token characters; names that differ only in case are an error", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
-		{"status", "Current debug session state and location. Also shows, one time, each script or run_command command that ended after its call, with the output that no result showed, and each such command that still runs.", obj(nil)},
+		{"status", "Current debug session state and location. Also shows, one time, each script or run_command command that ended after its call, with the output that no result showed, and each such command that still runs. Also shows, one time, the script output or last_run that a cancelled call took, below cancelled_call. Late results that a cancelled status took show again as before.", obj(nil)},
 		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Queued while the script runs; that session gets it at its next stop, if the script stops again, and xdbg keeps that session at the stop, also when the script started without breakpoints. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
 			"file":      prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line":      map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
@@ -368,9 +368,14 @@ func (m *mcpServer) handle(ctx context.Context, req rpcReq) *rpcResp {
 			resp.Error = &rpcErr{Code: -32602, Message: "invalid params: " + err.Error()}
 			return resp
 		}
-		text, err := m.call(ctx, p.Name, p.Arguments)
+		var t taken
+		text, err := m.dispatch(ctx, p.Name, p.Arguments, &t)
 		// A cancelled call gets no response, see waitingTools.
-		if errors.Is(err, errCancelled) || !waitingTools[p.Name] && m.sess.callCancelled(ctx) {
+		if errors.Is(err, errCancelled) {
+			return nil
+		}
+		if !waitingTools[p.Name] && m.sess.callCancelled(ctx) {
+			m.sess.keepCancelled(p.Name, text, err, &t)
 			return nil
 		}
 		if err != nil {
@@ -390,7 +395,7 @@ func (m *mcpServer) handle(ctx context.Context, req rpcReq) *rpcResp {
 // arguments that the schema of the tool does not list, and the values that do not
 // have the type of the schema, so that a typing error never makes a tool act on
 // another target or on an empty value. A null value is the same as a missing
-// argument. An unknown tool passes; call reports it.
+// argument. An unknown tool passes; dispatch reports it.
 func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 	i := slices.IndexFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
 	if i < 0 {
@@ -550,6 +555,11 @@ func timeoutArg(a map[string]any, def int) (time.Duration, error) {
 }
 
 func (m *mcpServer) call(ctx context.Context, name string, a map[string]any) (string, error) {
+	return m.dispatch(ctx, name, a, &taken{})
+}
+
+// dispatch runs the tool. t gets the data that no later result shows again.
+func (m *mcpServer) dispatch(ctx context.Context, name string, a map[string]any, t *taken) (string, error) {
 	s := m.sess
 	id := 0
 	if err := m.checkArgs(name, a); err != nil {
@@ -569,11 +579,11 @@ func (m *mcpServer) call(ctx context.Context, name string, a map[string]any) (st
 	}
 	switch name {
 	case "status":
-		return s.statusOf(id)
+		return s.status(id, true, t)
 	case "sessions_list":
 		return s.SessionsList(), nil
 	case "session_select":
-		return s.SessionSelect(id)
+		return s.SessionSelect(id, t)
 	case "set_breakpoint":
 		b := bp{file: getStr(a, "file"), line: getInt(a, "line"), condition: getStr(a, "condition"), hitValue: getInt(a, "hit_value"), hitCond: getStr(a, "hit_condition")}
 		return s.SetBreakpoint(b)
@@ -640,7 +650,7 @@ func (m *mcpServer) call(ctx context.Context, name string, a map[string]any) (st
 	case "context":
 		return s.contextOf(id, getInt(a, "stackDepth"), getInt(a, "context"))
 	case "eval":
-		return s.evalOf(id, getStr(a, "expression"))
+		return s.evalOf(id, getStr(a, "expression"), t)
 	case "property_get":
 		page := getInt(a, "page")
 		if page < 0 {
@@ -667,9 +677,9 @@ func (m *mcpServer) call(ctx context.Context, name string, a map[string]any) (st
 	case "property_set":
 		return s.propertySetOf(id, getStr(a, "name"), getStr(a, "value"))
 	case "detach":
-		return s.detachOf(id)
+		return s.end(id, "detach", "detached", t)
 	case "stop":
-		return s.stopOf(id)
+		return s.end(id, "stop", "stopped", t)
 	case "container_status":
 		return s.runShell(ctx, s.statusCmd)
 	case "container_enable":

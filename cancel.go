@@ -9,12 +9,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"strings"
 )
 
 // errCancelled ends a call that its client cancelled. A call that returns it
 // gets no response, so it must leave everything that a result would show for a
-// later result.
+// later result. A call of another tool that the client cancelled gets no
+// response either, and keepCancelled keeps what it took.
 var errCancelled = errors.New("the client cancelled the call")
 
 // maxCancelLog limits the text of the client in the log line of a cancel.
@@ -25,11 +28,47 @@ const maxCancelLog = 200
 // same, it finished before the cancel took effect and xdbg sends the result: it
 // can be the only copy of output or of an end of a script. The other tools
 // answer fast, or wait for a reply of the engine that xdbg must read for the
-// protocol. They run to their end, and xdbg drops the response.
+// protocol. They run to their end, and xdbg drops the response. The data that
+// such a response shows one time stays for status, see taken.
 var waitingTools = map[string]bool{
 	"listen": true, "request": true, "request_from_files": true, "run_command": true,
 	"run": true, "run_to_line": true, "step_into": true, "step_over": true, "step_out": true,
 	"container_status": true, "container_enable": true, "container_disable": true,
+}
+
+// taken is the data that a call took for its result and that no later result
+// shows again. The code that takes the data fills it in.
+type taken struct {
+	session int          // the session of the result and of lastRun
+	whole   bool         // all of the result is kept: it has script output, or it hides a late report
+	lastRun string       // of status
+	reports []lateReport // of status, with their text in shown
+	dropped int          // of status: reports_dropped
+}
+
+// keepCancelled keeps the data in t for the next status, because the client
+// gets no response for its call of tool. result and err are what that response
+// had. The reports of a status go back as they were. Each line of the rest
+// starts with "> ", so it cannot pass for a line of the status that shows it.
+func (s *session) keepCancelled(tool, result string, err error, t *taken) {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	// They are older than the reports that came in the meantime.
+	s.reports = append(t.reports, s.reports...)
+	s.reportsDropped += t.dropped
+	s.trimReportsLocked()
+	switch {
+	case t.whole:
+		if err != nil {
+			result = err.Error()
+		}
+	case t.lastRun != "":
+		result = "last_run: " + t.lastRun
+	default:
+		return
+	}
+	text := fmt.Sprintf("\ncancelled_call: %s (session %d)\n> %s", tool, t.session, strings.ReplaceAll(result, "\n", "\n> "))
+	s.addReportLocked(lateReport{shown: text, awaited: true})
 }
 
 // callCancelled reports whether the client cancelled the call of ctx. ctx also
