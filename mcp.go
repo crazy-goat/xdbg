@@ -75,7 +75,7 @@ func stepLocalsSchema() map[string]any {
 func newMCP(s *session) *mcpServer {
 	strMap := map[string]any{"type": "object", "description": "HTTP headers with string values; names must use RFC 7230 token characters; names that differ only in case are an error", "additionalProperties": map[string]any{"type": "string"}}
 	t := []mcpTool{
-		{"status", "Current debug session state and location. Also shows, one time, each script or run_command command that ended after its call, with the output that no result showed, and each such command that still runs. Also shows, one time, the output, last_run and late results that a cancelled call took, below cancelled_call.", obj(nil)},
+		{"status", "Current debug session state and location. Also shows, one time, each script or run_command command that ended after its call, with the output that no result showed, and each such command that still runs. Also shows, one time, the script output or last_run that a cancelled call took, below cancelled_call. Late results that a cancelled status took show again as before.", obj(nil)},
 		{"set_breakpoint", "Set a line breakpoint, optionally with a PHP condition expression and/or a hit count. `file` is a HOST path (absolute or project-relative); it is auto-translated to the container path. Queued if no session is active yet. Queued while the script runs; that session gets it at its next stop, if the script stops again, and xdbg keeps that session at the stop, also when the script started without breakpoints. Xdebug does not validate conditions: a condition with a syntax error or an undefined variable never stops.", obj(map[string]any{
 			"file":      prop("string", "host path, e.g. src/Foo/Bar.php"),
 			"line":      map[string]any{"type": "integer", "minimum": 1, "description": "1-based line"},
@@ -395,7 +395,7 @@ func (m *mcpServer) handle(ctx context.Context, req rpcReq) *rpcResp {
 // arguments that the schema of the tool does not list, and the values that do not
 // have the type of the schema, so that a typing error never makes a tool act on
 // another target or on an empty value. A null value is the same as a missing
-// argument. An unknown tool passes; call reports it.
+// argument. An unknown tool passes; dispatch reports it.
 func (m *mcpServer) checkArgs(name string, a map[string]any) error {
 	i := slices.IndexFunc(m.tools, func(t mcpTool) bool { return t.Name == name })
 	if i < 0 {
@@ -583,7 +583,7 @@ func (m *mcpServer) dispatch(ctx context.Context, name string, a map[string]any,
 	case "sessions_list":
 		return s.SessionsList(), nil
 	case "session_select":
-		return s.sessionSelect(id, t)
+		return s.SessionSelect(id, t)
 	case "set_breakpoint":
 		b := bp{file: getStr(a, "file"), line: getInt(a, "line"), condition: getStr(a, "condition"), hitValue: getInt(a, "hit_value"), hitCond: getStr(a, "hit_condition")}
 		return s.SetBreakpoint(b)

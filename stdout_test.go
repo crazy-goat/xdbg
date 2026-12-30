@@ -545,8 +545,8 @@ var endCommands = []struct {
 	name, done string
 	end        func(*session, int) (string, error)
 }{
-	{"stop", "stopped", (*session).stopOf},
-	{"detach", "detached", (*session).detachOf},
+	{"stop", "stopped", func(s *session, id int) (string, error) { return s.end(id, "stop", "stopped", &taken{}) }},
+	{"detach", "detached", func(s *session, id int) (string, error) { return s.end(id, "detach", "detached", &taken{}) }},
 }
 
 func TestStdoutInStopAndDetachResult(t *testing.T) {
@@ -664,7 +664,7 @@ func TestStdoutOfEarlyReturnInStopAndDetach(t *testing.T) {
 				if got := await(t, run); !strings.HasPrefix(got, "session 1 still running") || strings.Contains(got, "stdout") {
 					t.Fatalf("run = %q; want an early return without output", got)
 				}
-				if _, err := s.SessionSelect(active); err != nil {
+				if _, err := s.SessionSelect(active, &taken{}); err != nil {
 					t.Fatal(err)
 				}
 

@@ -2509,7 +2509,7 @@ func (s *session) evalOf(id int, expr string, t *taken) (out string, err error) 
 	output := c.output()
 	defer func() {
 		block := output.take()
-		t.session, t.output = c.id, block != ""
+		t.session, t.whole = c.id, block != ""
 		out, err = withStdout(out, err, block)
 	}()
 	p, err := c.evalPropLocked(expr)
@@ -2620,15 +2620,9 @@ func (s *session) propertySetOf(id int, name, value string) (string, error) {
 // return even when a run is pending and the engine is not reading commands.
 const controlTimeout = 500 * time.Millisecond
 
-func (s *session) Detach() (string, error) { return s.detachOf(0) }
+func (s *session) Detach() (string, error) { return s.end(0, "detach", "detached", &taken{}) }
 
-func (s *session) Stop() (string, error) { return s.stopOf(0) }
-
-func (s *session) detachOf(id int) (string, error) {
-	return s.end(id, "detach", "detached", &taken{})
-}
-
-func (s *session) stopOf(id int) (string, error) { return s.end(id, "stop", "stopped", &taken{}) }
+func (s *session) Stop() (string, error) { return s.end(0, "stop", "stopped", &taken{}) }
 
 // end sends the control command name to session id and drops that connection.
 func (s *session) end(id int, name, done string, t *taken) (string, error) {
@@ -2688,7 +2682,9 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 	// Taken after the drop, so it has the output that came during the wait. A
 	// pending run takes from the same buffer, so only one result shows it.
 	block := output.take()
-	t.session, t.output = c.id, block != ""
+	// The end hides a late report of the session, so then this result alone
+	// tells the end.
+	t.session, t.whole = c.id, block != "" || s.hasReport(c)
 	return withStdout(done, nil, block)
 }
 

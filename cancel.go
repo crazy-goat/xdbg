@@ -39,8 +39,8 @@ var waitingTools = map[string]bool{
 // taken is the data that a call took for its result and that no later result
 // shows again. The code that takes the data fills it in.
 type taken struct {
-	session int          // the session of output and lastRun
-	output  bool         // the result has script output, so all of it is kept
+	session int          // the session of the result and of lastRun
+	whole   bool         // all of the result is kept: it has script output, or it hides a late report
 	lastRun string       // of status
 	reports []lateReport // of status, with their text in shown
 	dropped int          // of status: reports_dropped
@@ -58,7 +58,7 @@ func (s *session) keepCancelled(tool, result string, err error, t *taken) {
 	s.reportsDropped += t.dropped
 	s.trimReportsLocked()
 	switch {
-	case t.output:
+	case t.whole:
 		if err != nil {
 			result = err.Error()
 		}

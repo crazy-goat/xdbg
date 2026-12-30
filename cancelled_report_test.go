@@ -20,8 +20,8 @@ func (c *mcpClient) cancelled(id string, run func()) {
 	c.waitDone(0)
 }
 
-// cancelledStatus cancels a status or session_select call before it reads.
-func (c *mcpClient) cancelledStatus(s *session, tool, args string) {
+// cancelledEarly cancels a call before it reads the session.
+func (c *mcpClient) cancelledEarly(s *session, tool, args string) {
 	c.t.Helper()
 	s.mu.Lock()
 	c.call("90", tool, args)
@@ -100,6 +100,25 @@ func TestCancelledEndKeepsItsResult(t *testing.T) {
 	}
 }
 
+// The script ended after its call without output, so only the late report
+// tells the end, and a stop or detach hides that report.
+func TestCancelledEndOfReportedSessionKeepsItsResult(t *testing.T) {
+	for tool, done := range map[string]string{"stop": "stopped", "detach": "detached"} {
+		t.Run(tool, func(t *testing.T) {
+			s, e, run := outlasted(t)
+			c := newClient(t, s)
+			e.finishScript(run)
+			waitFor(t, "the report", func() bool {
+				s.repMu.Lock()
+				defer s.repMu.Unlock()
+				return len(s.reports) == 1
+			})
+			c.cancelledEarly(s, tool, "{}")
+			wantOnce(t, c, idleStatus+"\ncancelled_call: "+tool+" (session 1)\n> "+done)
+		})
+	}
+}
+
 // Only last_run is kept of the lines of a status, and a later cancelled status
 // does not nest it.
 func TestCancelledStatusKeepsLastRun(t *testing.T) {
@@ -110,9 +129,9 @@ func TestCancelledStatusKeepsLastRun(t *testing.T) {
 			conn.mu.Lock()
 			conn.lastRun = "unread\nnote: x"
 			conn.mu.Unlock()
-			c.cancelledStatus(s, tool, args)
-			c.cancelledStatus(s, "status", "{}")
-			c.cancelledStatus(s, "status", "{}")
+			c.cancelledEarly(s, tool, args)
+			c.cancelledEarly(s, "status", "{}")
+			c.cancelledEarly(s, "status", "{}")
 			wantOnce(t, c, "breakpoints=1\ncancelled_call: "+tool+" (session 1)\n> last_run: unread\n> note: x")
 		})
 	}
@@ -129,8 +148,8 @@ func TestCancelledStatusKeepsLateReports(t *testing.T) {
 		defer s.repMu.Unlock()
 		return len(s.reports) == 1
 	})
-	c.cancelledStatus(s, "status", "{}")
-	c.cancelledStatus(s, "status", "{}")
+	c.cancelledEarly(s, "status", "{}")
+	c.cancelledEarly(s, "status", "{}")
 	wantOnce(t, c, idleStatus+"\n"+completedReport+"\n--- stdout (10 bytes) ---\n| own words\n--- end of stdout ---")
 }
 
@@ -140,7 +159,7 @@ func TestCancelledStatusAfterCancelledEval(t *testing.T) {
 	c.call("2", "eval", `{"expression":"1"}`)
 	cmd := e.next("eval")
 	c.cancelled("2", func() { e.reply(cmd, noReply) })
-	c.cancelledStatus(s, "status", "{}")
+	c.cancelledEarly(s, "status", "{}")
 	wantOnce(t, c, "breakpoints=1\ncancelled_call: eval (session 1)\n> (no result)"+keptOutput)
 }
 
@@ -150,8 +169,8 @@ func TestCancelledCallWithoutOneTimeDataLeavesNothing(t *testing.T) {
 	c.call("2", "eval", `{"expression":"1"}`)
 	cmd := e.next("eval")
 	c.cancelled("2", func() { e.reply(cmd, noReply) })
-	c.cancelledStatus(s, "status", "{}")
-	c.cancelledStatus(s, "session_select", `{"session":1}`)
+	c.cancelledEarly(s, "status", "{}")
+	c.cancelledEarly(s, "session_select", `{"session":1}`)
 	if got := c.status(); got != want {
 		t.Fatalf("status = %q; want %q", got, want)
 	}
@@ -164,12 +183,13 @@ func TestCancelledCallWithoutOneTimeDataLeavesNothing(t *testing.T) {
 }
 
 // The reports that go back are older than a report that came in the meantime,
-// and a command report stays the last one to drop.
+// a command report stays the last one to drop, and reports_dropped stays.
 func TestCancelledStatusPutsReportsBackInOrder(t *testing.T) {
 	s := newSession("/l", "/d")
 	out := &commandOutput{}
 	_, _ = out.Write([]byte("own words\n"))
 	s.addReport(lateReport{cmd: &lateCommand{name: "job", out: out}})
+	s.reportsDropped = 2
 	var data taken
 	before, err := s.status(0, true, &data)
 	if err != nil {
@@ -181,7 +201,19 @@ func TestCancelledStatusPutsReportsBackInOrder(t *testing.T) {
 	s.reports[0].awaited = false
 	s.keepCancelled("status", before, nil, &data)
 	want := "\ncommand_ended: job: completed\n--- command output (10 bytes) ---\n| own words\n--- end of command output ---"
-	if len(s.reports) != maxReports || s.reportsDropped != 1 || s.reports[0].text() != want || s.reports[1].conn.id != 2 {
+	if len(s.reports) != maxReports || s.reportsDropped != 3 || s.reports[0].text() != want || s.reports[1].conn.id != 2 {
 		t.Fatalf("reports = %+v, dropped %d", s.reports, s.reportsDropped)
+	}
+}
+
+// A cancelled_call report counts as awaited.
+func TestCancelledCallReportOutlivesAnUnawaitedOne(t *testing.T) {
+	s := newSession("/l", "/d")
+	s.keepCancelled("eval", "(int) 1", nil, &taken{session: 1, whole: true})
+	for id := range maxReports {
+		s.addReport(lateReport{conn: &engineConn{id: id + 1}, awaited: id != 1})
+	}
+	if len(s.reports) != maxReports || s.reports[0].shown != "\ncancelled_call: eval (session 1)\n> (int) 1" || s.reports[2].conn.id != 3 {
+		t.Fatalf("reports = %+v", s.reports)
 	}
 }

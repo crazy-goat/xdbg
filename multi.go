@@ -136,10 +136,8 @@ func (s *session) SessionsList() string {
 }
 
 // SessionSelect makes session id the active one and returns its status.
-func (s *session) SessionSelect(id int) (string, error) { return s.sessionSelect(id, &taken{}) }
-
-// sessionSelect is SessionSelect; t gets what the status takes.
-func (s *session) sessionSelect(id int, t *taken) (string, error) {
+// t gets what the status takes.
+func (s *session) SessionSelect(id int, t *taken) (string, error) {
 	if id == 0 {
 		return "", errors.New("session is required (see sessions_list)")
 	}
