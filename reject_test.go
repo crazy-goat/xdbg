@@ -65,7 +65,7 @@ func holdEngine(t *testing.T, timeout time.Duration) *heldEngine {
 	s := newSession("/l", "/d")
 	s.dbgAddr = "127.0.0.1:0"
 	ready := s.ready
-	if _, _, err := s.openOnce(timeout, 0); err != nil {
+	if _, _, err := s.openOnce(s.ctx, timeout, 0); err != nil {
 		t.Fatalf("openOnce = %v", err)
 	}
 	t.Cleanup(s.closeLn)

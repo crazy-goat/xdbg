@@ -538,7 +538,7 @@ type session struct {
 	acceptAttempt *acceptAttempt              // the last call that waited for an engine of its own
 	waiting       map[*acceptAttempt]struct{} // every waiting call
 	joining       map[net.Conn]struct{}       // accepted, not yet published
-	openMu        sync.Mutex                  // serializes opening the listener
+	openMu        writeLock                   // serializes opening the listener
 	portBusy      bool                        // run or step could not open it last time; guarded by openMu
 	rejecting     atomic.Int64                // rejections that wait for <init>
 	// setupMu keeps pending as it is while a connection is set up: the setup
@@ -604,6 +604,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		dockerRoot = path.Clean(dockerRoot)
 	}
 	s := &session{
+		openMu:      make(writeLock, 1),
 		ready:       make(chan struct{}),
 		localRoot:   localRoot,
 		dockerRoot:  dockerRoot,
@@ -732,7 +733,7 @@ func (s *session) busyReasonLocked() string {
 // finish or stop the existing session. If another
 // process holds the port, it polls every 200ms for up to portWait, then reports
 // who is holding it (via lsof when available).
-func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) {
+func (s *session) acquireListener(ctx context.Context, portWait time.Duration) (net.Listener, error) {
 	s.mu.Lock()
 	if s.maxSessions <= 1 && (s.ln != nil || s.cur.live()) {
 		reason := s.busyReasonLocked()
@@ -747,8 +748,8 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 	_, port, portErr := net.SplitHostPort(s.dbgAddr)
 	probe := portErr != nil || port != "0"
 	for {
-		if s.ctx.Err() != nil {
-			return nil, errShutdown
+		if ctx.Err() != nil {
+			return nil, s.waitError()
 		}
 		// On macOS Go sets SO_REUSEADDR, so net.Listen succeeds even when
 		// another process is listening on an overlapping address (specific vs
@@ -757,7 +758,7 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 		// port to actually be free. lsof is slow, so it runs only when the
 		// cheap check finds something to confirm and name.
 		if probe && mayBeHeld(s.dbgAddr) {
-			holder, namedPort, err := s.findHolder(s.dbgAddr, deadline)
+			holder, namedPort, err := s.findHolder(ctx, s.dbgAddr, deadline)
 			// A stalled lsof, or an lsof with no line for the port, cannot clear
 			// the suspicion, so the port stays busy. A line for the port that
 			// does not conflict clears it: the holder is on another address.
@@ -777,7 +778,7 @@ func (s *session) acquireListener(portWait time.Duration) (net.Listener, error) 
 			return nil, fmt.Errorf("listen %s: %w", s.dbgAddr, err)
 		}
 		if time.Now().After(deadline) {
-			holder, _, _ := s.findHolder(s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
+			holder, _, _ := s.findHolder(ctx, s.dbgAddr, deadline) //nolint:errcheck // the port is busy with or without a name
 			return nil, busyError(s.dbgAddr, holder)
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -934,9 +935,9 @@ func lsofCommand(ctx context.Context, args ...string) *exec.Cmd {
 
 // findHolder runs portHolder with a time limit that keeps acquireListener from
 // running more than s.lsofGrace past deadline.
-func (s *session) findHolder(addr string, deadline time.Time) (string, bool, error) {
+func (s *session) findHolder(ctx context.Context, addr string, deadline time.Time) (string, bool, error) {
 	limit := min(lsofTimeout, max(time.Until(deadline), s.lsofGrace))
-	ctx, cancel := context.WithTimeout(s.ctx, limit)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	return s.portHolder(ctx, addr)
 }
@@ -2023,10 +2024,10 @@ type watch struct {
 // When withLocals is true and the session pauses at a break, it also lists the
 // top-level local variables of frame 0.
 func (s *session) step(cmd string, withLocals bool) (string, error) {
-	return s.stepOf(0, cmd, withLocals)
+	return s.stepOf(s.ctx, 0, cmd, withLocals)
 }
 
-func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err error) {
+func (s *session) stepOf(ctx context.Context, id int, cmd string, withLocals bool) (out string, err error) {
 	if cmd == "break" {
 		c, err := s.pick(id)
 		if err != nil {
@@ -2083,17 +2084,26 @@ func (s *session) stepOf(id int, cmd string, withLocals bool) (out string, err e
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", cmd, err)
 	}
+	// Before continuation, which drops an unread last_run.
+	if s.callCancelled(ctx) {
+		unlock()
+		return "", errCancelled
+	}
 	output := c.output()
 	early := false
 	defer func() {
-		if !early {
+		if !early && !errors.Is(err, errCancelled) {
 			out, err = withStdout(out, err, output.take())
 		}
 	}()
-	out, early, err = s.continuation(c, unlock, since, func() (string, error) {
+	out, early, err = s.continuation(ctx, c, unlock, since, func(cancelled func() bool) (string, error) {
 		// A stop that no run or step reported, such as a late reply, can have
 		// left a breakpoint queued.
 		notes := s.applyQueued(c)
+		// After the send, the command cannot be taken back.
+		if cancelled() {
+			return "", errCancelled
+		}
 		r, _, err := c.send(cmd, "", 0)
 		if err != nil {
 			return "", err
@@ -2228,10 +2238,10 @@ func (c *engineConn) stepOutputLocked(r *xResp, several ...bool) string {
 // RunToLine continues a paused session until line in file or another
 // breakpoint, using a temporary DBGp breakpoint that is always removed.
 func (s *session) RunToLine(file string, line int) (string, error) {
-	return s.runToLineOf(0, file, line)
+	return s.runToLineOf(s.ctx, 0, file, line)
 }
 
-func (s *session) runToLineOf(sessionID int, file string, line int) (out string, err error) {
+func (s *session) runToLineOf(ctx context.Context, sessionID int, file string, line int) (out string, err error) {
 	if file == "" || line <= 0 {
 		return "", fmt.Errorf("file and line>0 required")
 	}
@@ -2254,21 +2264,26 @@ func (s *session) runToLineOf(sessionID int, file string, line int) (out string,
 	cpath := s.toContainer(file)
 	output := c.stdout
 	c.mu.Unlock()
+	// Before continuation, which drops an unread last_run.
+	if s.callCancelled(ctx) {
+		unlock()
+		return "", errCancelled
+	}
 	early := false
 	defer func() {
-		if !early {
+		if !early && !errors.Is(err, errCancelled) {
 			out, err = withStdout(out, err, output.take())
 		}
 	}()
-	out, early, err = s.continuation(c, unlock, since, func() (string, error) {
-		return s.runToLineBody(c, cpath, line)
+	out, early, err = s.continuation(ctx, c, unlock, since, func(cancelled func() bool) (string, error) {
+		return s.runToLineBody(cancelled, c, cpath, line)
 	})
 	return out, err
 }
 
 // runToLineBody sends the commands of run_to_line. The caller holds c.seqMu for
 // writing.
-func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, error) {
+func (s *session) runToLineBody(cancelled func() bool, c *engineConn, cpath string, line int) (string, error) {
 	notes := s.applyQueued(c)
 	b := bp{file: cpath, line: line, temporary: true}
 	r, _, err := c.send("breakpoint_set", b.setArgs(), 0)
@@ -2276,7 +2291,12 @@ func (s *session) runToLineBody(c *engineConn, cpath string, line int) (string, 
 		return "", err
 	}
 	id := r.ID
-	r, _, err = c.send("run", "", 0)
+	// A cancelled call does not resume the script, but it removes the breakpoint.
+	if cancelled() {
+		err = errCancelled
+	} else {
+		r, _, err = c.send("run", "", 0)
+	}
 	// Remove the temporary breakpoint whenever the session is still paused,
 	// also when run returned an error: Xdebug leaves it disabled after a hit
 	// and still armed when another breakpoint stopped first.
@@ -2674,11 +2694,12 @@ func (s *session) end(id int, name, done string) (string, error) {
 
 // XdebugEnable/Disable/ContainerStatus run the user-supplied shell commands.
 
-func (s *session) XdebugEnable() (string, error)          { return s.runShell(s.enableCmd) }
-func (s *session) XdebugDisable() (string, error)         { return s.runShell(s.disableCmd) }
-func (s *session) XdebugContainerStatus() (string, error) { return s.runShell(s.statusCmd) }
+func (s *session) XdebugEnable() (string, error)          { return s.runShell(s.ctx, s.enableCmd) }
+func (s *session) XdebugDisable() (string, error)         { return s.runShell(s.ctx, s.disableCmd) }
+func (s *session) XdebugContainerStatus() (string, error) { return s.runShell(s.ctx, s.statusCmd) }
 
-func (s *session) runShell(cmd string) (string, error) {
+// runShell runs a container_* command. The end of callCtx stops it.
+func (s *session) runShell(callCtx context.Context, cmd string) (string, error) {
 	if cmd == "" {
 		return "", fmt.Errorf("command not configured (pass the relevant --xdebug-*-cmd flag)")
 	}
@@ -2686,7 +2707,7 @@ func (s *session) runShell(cmd string) (string, error) {
 		return "", err
 	}
 	defer s.cmds.Done()
-	ctx, cancel := context.WithTimeout(s.ctx, s.containerTimeout)
+	ctx, cancel := context.WithTimeout(callCtx, s.containerTimeout)
 	defer cancel()
 	c, out, killed := s.shellCommand(ctx, s.containerExec+" "+cmd)
 	err := runCommandProcess(ctx, c)
@@ -2695,6 +2716,9 @@ func (s *session) runShell(cmd string) (string, error) {
 		return out.String(), nil
 	case s.ctx.Err() != nil:
 		return "", errShutdown
+	// The cancel stopped the command, or came before its start.
+	case s.callCancelled(callCtx) && (killed() || errors.Is(err, context.Canceled)):
+		return "", errCancelled
 	case killed():
 		return "", fmt.Errorf("the command did not finish within %s, so xdbg stopped it: %s\noutput so far: %s", s.containerTimeout, killedCommandNote, out)
 	default:
@@ -2752,8 +2776,8 @@ func runCommandProcess(ctx context.Context, c *exec.Cmd) error {
 // nil; otherwise it returns the handshake, request or no-connection error. It
 // always releases the listener before returning, so a later listen never sees a
 // stale listener, and it never leaves an orphan paused session behind.
-func (s *session) waitForSession(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
-	err := s.awaitOutcome(attempt, ready, acceptResult, reqDone, timeout, noEngineFmt)
+func (s *session) waitForSession(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
+	err := s.awaitOutcome(ctx, attempt, ready, acceptResult, reqDone, timeout, noEngineFmt)
 	s.release(attempt)
 	return err
 }
@@ -2765,7 +2789,7 @@ func (s *session) attemptError(attempt *acceptAttempt) error {
 	return attempt.err
 }
 
-func (s *session) awaitOutcome(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
+func (s *session) awaitOutcome(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, reqDone <-chan requestResult, timeout time.Duration, noEngineFmt string) error {
 	select {
 	case <-ready:
 		return s.attemptError(attempt)
@@ -2773,14 +2797,14 @@ func (s *session) awaitOutcome(attempt *acceptAttempt, ready <-chan struct{}, ac
 		if err != nil {
 			return fmt.Errorf(noEngineFmt, timeout)
 		}
-		return s.awaitHandshake(attempt, ready)
+		return s.awaitHandshake(ctx, attempt, ready)
 	case res := <-reqDone:
 		if res.err != nil {
-			return s.requestErrorUnlessReady(attempt, ready, acceptResult, res.err)
+			return s.requestErrorUnlessReady(ctx, attempt, ready, acceptResult, res.err)
 		}
-		return s.awaitExit(attempt, ready, acceptResult, fmt.Errorf("no Xdebug connection: the request finished (%s) without one — is Xdebug enabled in the container? (check with container_status, enable with container_enable)", res.status))
-	case <-s.ctx.Done():
-		return errShutdown
+		return s.awaitExit(ctx, attempt, ready, acceptResult, fmt.Errorf("no Xdebug connection: the request finished (%s) without one — is Xdebug enabled in the container? (check with container_status, enable with container_enable)", res.status))
+	case <-ctx.Done():
+		return s.waitError()
 	}
 }
 
@@ -2788,13 +2812,13 @@ func (s *session) awaitOutcome(attempt *acceptAttempt, ready <-chan struct{}, ac
 // the container command. When the command exits before Xdebug connects, it
 // returns promptly with the command output and exit status instead of waiting
 // for the whole timeout, and it always releases the listener before returning.
-func (s *session) waitForCommand(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
-	err := s.awaitCommand(attempt, ready, acceptResult, resultCh, timeout, noEngineFmt)
+func (s *session) waitForCommand(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
+	err := s.awaitCommand(ctx, attempt, ready, acceptResult, resultCh, timeout, noEngineFmt)
 	s.release(attempt)
 	return err
 }
 
-func (s *session) awaitCommand(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
+func (s *session) awaitCommand(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, resultCh <-chan commandResult, timeout time.Duration, noEngineFmt string) error {
 	select {
 	case <-ready:
 		return s.attemptError(attempt)
@@ -2802,41 +2826,43 @@ func (s *session) awaitCommand(attempt *acceptAttempt, ready <-chan struct{}, ac
 		if err != nil {
 			return fmt.Errorf(noEngineFmt, timeout)
 		}
-		return s.awaitHandshake(attempt, ready)
+		return s.awaitHandshake(ctx, attempt, ready)
 	case res := <-resultCh:
-		return s.awaitCommandExit(attempt, ready, acceptResult, res)
-	case <-s.ctx.Done():
-		return errShutdown
+		return s.awaitCommandExit(ctx, attempt, ready, acceptResult, res)
+	case <-ctx.Done():
+		return s.waitError()
 	}
 }
 
 // awaitCommandExit is called when the container command exits before an engine
 // connected. It reports the command's own outcome: a command failure with its
 // output and exit status, or a success without Xdebug with the output.
-func (s *session) awaitCommandExit(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, res commandResult) error {
-	return s.awaitExit(attempt, ready, acceptResult, commandOutcomeError(res))
+func (s *session) awaitCommandExit(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, res commandResult) error {
+	return s.awaitExit(ctx, attempt, ready, acceptResult, commandOutcomeError(res))
 }
 
 // awaitExit is called when the triggering command or request ends before the
 // session is ready. It grants commandExitGrace for an engine that connected just
 // before the end, then returns noEngine.
-func (s *session) awaitExit(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, noEngine error) error {
+func (s *session) awaitExit(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error, noEngine error) error {
 	select {
 	case <-ready:
 		return s.attemptError(attempt)
 	case err := <-acceptResult:
 		if err == nil {
-			return s.awaitHandshake(attempt, ready)
+			return s.awaitHandshake(ctx, attempt, ready)
 		}
 		// Accept failed (deadline or listener close): no engine connected.
 		return noEngine
+	case <-ctx.Done():
+		return s.waitError()
 	case <-time.After(commandExitGrace):
 	}
 	// The grace expired, but a connection accepted right at the boundary may
 	// still be adopted after this returns — the orphan-session failure #27
 	// fixed for the other paths. Settle the accept goroutine first so no path
 	// reports noEngine while a live session remains.
-	connected, err := s.settleAccepted(attempt, ready, acceptResult)
+	connected, err := s.settleAccepted(ctx, attempt, ready, acceptResult)
 	if err != nil {
 		return err
 	}
@@ -2855,7 +2881,7 @@ func (s *session) awaitExit(attempt *acceptAttempt, ready <-chan struct{}, accep
 // already-completed session the caller must report instead of the command
 // error), err is the handshake error when adopt failed, and both false/nil mean
 // no engine connected.
-func (s *session) settleAccepted(attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error) (connected bool, err error) {
+func (s *session) settleAccepted(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}, acceptResult <-chan error) (connected bool, err error) {
 	// Close the listener if no handshake is in progress, so a pending Accept
 	// reports instead of returning a connection after we have decided. Do not
 	// block on s.mu: adopt may hold it for the whole handshake, and a stuck
@@ -2867,7 +2893,7 @@ func (s *session) settleAccepted(attempt *acceptAttempt, ready <-chan struct{}, 
 		return s.adoptedSession(attempt)
 	case err := <-acceptResult:
 		if err == nil {
-			if herr := s.awaitHandshake(attempt, ready); herr != nil {
+			if herr := s.awaitHandshake(ctx, attempt, ready); herr != nil {
 				return false, herr
 			}
 			return true, nil
@@ -2912,13 +2938,13 @@ func commandOutcomeError(res commandResult) error {
 // the accepted connection is dropped so no orphan paused session remains. A
 // published connection whose script still runs stays: the call waits for it
 // until its own timeout (see autoRun), and then reports it as running.
-func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) error {
+func (s *session) awaitHandshake(ctx context.Context, attempt *acceptAttempt, ready <-chan struct{}) error {
 	select {
 	case <-ready:
 		return s.attemptError(attempt)
 	case <-time.After(s.handshakeTimeout + s.handshakeGrace):
-	case <-s.ctx.Done():
-		return errShutdown
+	case <-ctx.Done():
+		return s.waitError()
 	}
 	s.mu.Lock()
 	published := attempt.first != nil
@@ -2928,8 +2954,8 @@ func (s *session) awaitHandshake(attempt *acceptAttempt, ready <-chan struct{}) 
 		select {
 		case <-ready:
 			return s.attemptError(attempt)
-		case <-s.ctx.Done():
-			return errShutdown
+		case <-ctx.Done():
+			return s.waitError()
 		}
 	}
 	s.dropOrphan(attempt, ready)
@@ -2975,11 +3001,19 @@ func (s *session) dropOrphan(attempt *acceptAttempt, ready <-chan struct{}) {
 // separately. It also returns when another session pauses at a breakpoint after
 // its engine connected (see acceptAttempt.ready).
 func (s *session) ListenWait(timeout time.Duration) (string, error) {
-	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
+	return s.listenWait(s.ctx, timeout)
+}
+
+// listenWait is ListenWait for the call of ctx.
+func (s *session) listenWait(ctx context.Context, timeout time.Duration) (string, error) {
+	attempt, acceptResult, err := s.openOnce(ctx, timeout, 10*time.Second)
 	if err != nil {
 		return "", err
 	}
-	if err := s.waitForSession(attempt, attempt.ready, acceptResult, nil, timeout, "no engine connected within %s"); err != nil {
+	if err := s.waitForSession(ctx, attempt, attempt.ready, acceptResult, nil, timeout, "no engine connected within %s"); err != nil {
+		if errors.Is(err, errCancelled) {
+			s.leave(attempt, false)
+		}
 		return "", err
 	}
 	// outcome takes the output first, so that the status does not report it as
@@ -3019,6 +3053,11 @@ func (s *session) ListenWait(timeout time.Duration) (string, error) {
 // ends. A kill of the local docker client does not stop the process inside the
 // container. See shellCommand for what the kill stops.
 func (s *session) RunCommand(command string, timeout time.Duration) (string, error) {
+	return s.runCommand(s.ctx, command, timeout)
+}
+
+// runCommand is RunCommand for the call of callCtx.
+func (s *session) runCommand(callCtx context.Context, command string, timeout time.Duration) (string, error) {
 	if command == "" {
 		return "", fmt.Errorf("command required")
 	}
@@ -3029,7 +3068,7 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		timeout = 30 * time.Second
 	}
 
-	attempt, acceptResult, err := s.openOnce(timeout, 10*time.Second)
+	attempt, acceptResult, err := s.openOnce(callCtx, timeout, 10*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -3063,7 +3102,18 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		}
 	}()
 
-	if err := s.waitForCommand(attempt, attempt.ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
+	// keep arranges the report of a command that this call leaves behind.
+	keep := func() {
+		if !s.keepCommand(late) && s.ctx.Err() == nil {
+			s.addReport(lateReport{cmd: late})
+		}
+	}
+	if err := s.waitForCommand(callCtx, attempt, attempt.ready, acceptResult, resultCh, timeout, "no Xdebug connection within %s — is Xdebug enabled in the container? (check with container_status, enable with container_enable)"); err != nil {
+		// With a session, the command goes on.
+		if errors.Is(err, errCancelled) && s.leave(attempt, true) {
+			keep()
+			return "", err
+		}
 		cancel()
 		<-done
 		var exited commandExitError
@@ -3077,12 +3127,6 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		}
 	}
 	c2, state, block := s.outcome(attempt, true)
-	// keep arranges the report of a command that this result leaves behind.
-	keep := func() {
-		if !s.keepCommand(late) && s.ctx.Err() == nil {
-			s.addReport(lateReport{cmd: late})
-		}
-	}
 	if state == "running" {
 		res := s.waitText("command", c2, state)
 		if shown := late.out.show(); shown != "" {
@@ -3099,6 +3143,23 @@ func (s *session) RunCommand(command string, timeout time.Duration) (string, err
 		select {
 		case <-done:
 		case <-time.After(s.commandDoneWait):
+		case <-callCtx.Done():
+			select {
+			case <-done: // finished before the cancel: the result has it all
+			default:
+				if !s.callCancelled(callCtx) {
+					<-done // the end of the server stops the command
+					break
+				}
+				s.mu.Lock()
+				// outcome has done it already when first != c2.
+				if first := attempt.first; first != nil && first == c2 {
+					s.expectLocked(first)
+				}
+				s.mu.Unlock()
+				keep()
+				return "", errCancelled
+			}
 		}
 		// keepCommand alone says whether the command still runs: it can end
 		// at the limit.

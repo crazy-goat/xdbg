@@ -629,7 +629,7 @@ func TestRequestErrorUnlessReady(t *testing.T) {
 			// Both results exist before this error-selected path runs.
 			attempt := &acceptAttempt{ln: ln}
 			s.acceptAttempt = attempt
-			err = s.requestErrorUnlessReady(attempt, ready, nil, <-reqErr)
+			err = s.requestErrorUnlessReady(s.ctx, attempt, ready, nil, <-reqErr)
 			if isReady {
 				if err != nil {
 					t.Fatalf("a ready DBGp result must win over the client error: %v", err)
@@ -671,7 +671,7 @@ func TestRequestErrorClosesAcceptedConnectionBeforeItIsReported(t *testing.T) {
 	s.mu.Unlock()
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(attempt, make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(s.ctx, attempt, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
@@ -702,7 +702,7 @@ func TestRequestErrorBeforeAcceptPublicationDropsLateConnection(t *testing.T) {
 	t.Cleanup(s.closeLn)
 
 	acceptResult := make(chan error, 1)
-	err = s.requestErrorUnlessReady(attempt, make(chan struct{}), acceptResult, io.EOF)
+	err = s.requestErrorUnlessReady(s.ctx, attempt, make(chan struct{}), acceptResult, io.EOF)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("requestErrorUnlessReady = %v; want wrapped client error", err)
 	}
@@ -1090,7 +1090,7 @@ func TestRequest_BadHeadersSendNothing(t *testing.T) {
 				}
 				tool, args = "request_from_files", map[string]any{"url": server.URL, "headers_file": file, "timeoutMs": 1000.0}
 			}
-			if _, err := newMCP(s).call(tool, args); err == nil || err.Error() != tc.want {
+			if _, err := newMCP(s).call(context.Background(), tool, args); err == nil || err.Error() != tc.want {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 			if listenerAddr(s) != "" || s.ready != ready {

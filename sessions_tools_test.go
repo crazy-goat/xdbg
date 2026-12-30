@@ -1,12 +1,13 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
 
 func callTool(m *mcpServer, name string, args map[string]any) <-chan string {
-	return callAsync(func() (string, error) { return m.call(name, args) })
+	return callAsync(func() (string, error) { return m.call(context.Background(), name, args) })
 }
 
 func TestToolsListHasSessionParam(t *testing.T) {
@@ -47,7 +48,7 @@ func TestSessionArgumentErrors(t *testing.T) {
 	m := newMCP(s)
 	for _, value := range []any{float64(-1), 1.5, "x", true, []any{}} {
 		for _, tool := range []string{"stack", "stop", "run", "session_select"} {
-			_, err := m.call(tool, map[string]any{"session": value})
+			_, err := m.call(context.Background(), tool, map[string]any{"session": value})
 			if err == nil || !strings.HasPrefix(err.Error(), "session must be a positive integer") {
 				t.Errorf("%s session=%#v: %v", tool, value, err)
 			}
@@ -70,11 +71,11 @@ func TestSessionArgumentErrors(t *testing.T) {
 				args[k] = argValue(p)
 			}
 		}
-		if _, err := m.call(tool, args); err == nil || err.Error() != "no session 5 (live: 1, 2)" {
+		if _, err := m.call(context.Background(), tool, args); err == nil || err.Error() != "no session 5 (live: 1, 2)" {
 			t.Errorf("%s: %v", tool, err)
 		}
 	}
-	if _, err := m.call("session_select", nil); err == nil || !strings.HasPrefix(err.Error(), "session is required") {
+	if _, err := m.call(context.Background(), "session_select", nil); err == nil || !strings.HasPrefix(err.Error(), "session is required") {
 		t.Errorf("select without session: %v", err)
 	}
 	// None of these calls reached an engine.
@@ -86,13 +87,13 @@ func TestSessionArgumentErrors(t *testing.T) {
 		}
 	}
 	empty := newMCP(newSession("/l", "/d"))
-	if _, err := empty.call("stack", map[string]any{"session": float64(1)}); err == nil || err.Error() != "no session 1 (no live sessions)" {
+	if _, err := empty.call(context.Background(), "stack", map[string]any{"session": float64(1)}); err == nil || err.Error() != "no session 1 (no live sessions)" {
 		t.Errorf("no sessions: %v", err)
 	}
 }
 
 func TestSessionsListAndSelect(t *testing.T) {
-	if got, err := newMCP(newSession("/l", "/d")).call("sessions_list", nil); err != nil || got != "(no live sessions)" {
+	if got, err := newMCP(newSession("/l", "/d")).call(context.Background(), "sessions_list", nil); err != nil || got != "(no live sessions)" {
 		t.Errorf("zero sessions = %q, %v", got, err)
 	}
 	one, _ := pausedA(t, 3)
@@ -103,10 +104,10 @@ func TestSessionsListAndSelect(t *testing.T) {
 	s, a, b := twoSessions(t)
 	m := newMCP(s)
 	want := "* 1 state=started location=- fileuri=/l/a.php appid=7\n  2 state=break location=/l/b.php:4 fileuri=/l/b.php appid=7"
-	if got, err := m.call("sessions_list", nil); err != nil || got != want {
+	if got, err := m.call(context.Background(), "sessions_list", nil); err != nil || got != want {
 		t.Errorf("two sessions = %q, %v", got, err)
 	}
-	got, err := m.call("session_select", map[string]any{"session": float64(2)})
+	got, err := m.call(context.Background(), "session_select", map[string]any{"session": float64(2)})
 	if err != nil || !strings.HasPrefix(got, "session=2\nstate=break\nlocation=/l/b.php:4\n") || !strings.Contains(got, "\n* 2 ") {
 		t.Errorf("select = %q, %v", got, err)
 	}
@@ -125,7 +126,7 @@ func TestSessionsListAndSelect(t *testing.T) {
 func TestBreakpointToolsWithSession(t *testing.T) {
 	s, _, b := twoSessions(t)
 	m := newMCP(s)
-	_, err := m.call("breakpoint_remove", map[string]any{"session": float64(2), "id": "q1"})
+	_, err := m.call(context.Background(), "breakpoint_remove", map[string]any{"session": float64(2), "id": "q1"})
 	if err == nil || !strings.HasPrefix(err.Error(), "breakpoints are global") {
 		t.Errorf("remove with session = %v", err)
 	}
@@ -147,14 +148,14 @@ func TestBreakpointToolsWithSession(t *testing.T) {
 		case "watch_add":
 			args["expression"] = "$a"
 		}
-		if _, err := m.call(tool, args); err == nil || err.Error() != want {
+		if _, err := m.call(context.Background(), tool, args); err == nil || err.Error() != want {
 			t.Errorf("%s = %v", tool, err)
 		}
 	}
-	if got, err := m.call("breakpoint_list", nil); err != nil || !strings.HasPrefix(got, "id=q1 /l/b.php:4\n(all") {
+	if got, err := m.call(context.Background(), "breakpoint_list", nil); err != nil || !strings.HasPrefix(got, "id=q1 /l/b.php:4\n(all") {
 		t.Errorf("list after refused calls = %q, %v", got, err)
 	}
-	if got, err := m.call("watch_list", nil); err != nil || got != "(no watches)" {
+	if got, err := m.call(context.Background(), "watch_list", nil); err != nil || got != "(no watches)" {
 		t.Errorf("watches after refused calls = %q, %v", got, err)
 	}
 	select {
@@ -180,7 +181,7 @@ func TestOneSessionResultsUnchanged(t *testing.T) {
 		if got := await(t, stack); got != "(no stack — not paused?)" {
 			t.Errorf("%v: stack = %q", args, got)
 		}
-		if got, err := m.call("status", args); err != nil || got != "state=break\nlocation=/l/a.php:3\nbreakpoints=1" {
+		if got, err := m.call(context.Background(), "status", args); err != nil || got != "state=break\nlocation=/l/a.php:3\nbreakpoints=1" {
 			t.Errorf("%v: status = %q, %v", args, got, err)
 		}
 	}
@@ -246,7 +247,7 @@ func TestRefusalNamesTheSession(t *testing.T) {
 	b := dialMulti(t, listenerAddr(s), "b.php")
 	b.breakAt(b.next("run"), "b.php", "4")
 	await(t, run)
-	_, err := newMCP(s).call("step_over", map[string]any{"session": float64(1)})
+	_, err := newMCP(s).call(context.Background(), "step_over", map[string]any{"session": float64(1)})
 	if err == nil || err.Error() != "step_over: session 1: "+runningErr {
 		t.Errorf("step_over = %v", err)
 	}

@@ -214,7 +214,9 @@ func TestPickDefaultsToActive(t *testing.T) {
 		t.Errorf("pick(5) = %v", err)
 	}
 	m := newMCP(s)
-	got := callAsync(func() (string, error) { return m.call("stack", map[string]any{"session": float64(2)}) })
+	got := callAsync(func() (string, error) {
+		return m.call(context.Background(), "stack", map[string]any{"session": float64(2)})
+	})
 	b.reply(b.next("stack_get"), `<response command="stack_get"><stack where="{main}" level="0" filename="file:///d/b.php" lineno="4"/></response>`)
 	if out := await(t, got); out != "session=2\n#0 {main}  /l/b.php:4\n" {
 		t.Errorf("stack = %q", out)
@@ -385,7 +387,7 @@ func TestContinuationReturnsWhenOtherSessionPauses(t *testing.T) {
 			if listenerAddr(s) != "" {
 				t.Error("the listener is open after the early return")
 			}
-			if _, err := s.stepOf(1, "run", false); err == nil || err.Error() != "run: session 1: "+runningErr {
+			if _, err := s.stepOf(s.ctx, 1, "run", false); err == nil || err.Error() != "run: session 1: "+runningErr {
 				t.Errorf("run on session 1 = %v", err)
 			}
 

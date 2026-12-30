@@ -178,9 +178,9 @@ func TestQueuedBreakpointWithTwoSessions(t *testing.T) {
 	s, a, b := twoSessions(t)
 	a.wantSets("4")
 	b.wantSets("4")
-	runA := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+	runA := callAsync(func() (string, error) { return s.stepOf(s.ctx, 1, "run", false) })
 	cmdA := a.next("run")
-	runB := callAsync(func() (string, error) { return s.stepOf(2, "run", false) })
+	runB := callAsync(func() (string, error) { return s.stepOf(s.ctx, 2, "run", false) })
 	cmdB := b.next("run")
 	b.breakAt(cmdB, "b.php", "4")
 	await(t, runB)
@@ -366,7 +366,7 @@ func TestRemovalDuringRunIsSentAtTheNextStop(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s, a, b := twoSessions(t)
 			a.wantSets("4")
-			run := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+			run := callAsync(func() (string, error) { return s.stepOf(s.ctx, 1, "run", false) })
 			cmd := a.next("run")
 			removed := callAsync(func() (string, error) { return tt.remove(s) })
 			b.reply(b.next("breakpoint_remove"), bpRemoved)
@@ -387,7 +387,7 @@ func TestRemovalDuringRunIsSentAtTheNextStop(t *testing.T) {
 			}
 			a.wantSets("9")
 			// It is sent one time.
-			next := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+			next := callAsync(func() (string, error) { return s.stepOf(s.ctx, 1, "run", false) })
 			a.breakAt(a.next("run"), "a.php", "9")
 			await(t, next)
 		})
@@ -396,7 +396,7 @@ func TestRemovalDuringRunIsSentAtTheNextStop(t *testing.T) {
 
 func TestRefusedLateRemovalIsReported(t *testing.T) {
 	s, a, b := twoSessions(t)
-	run := callAsync(func() (string, error) { return s.stepOf(1, "run", false) })
+	run := callAsync(func() (string, error) { return s.stepOf(s.ctx, 1, "run", false) })
 	cmd := a.next("run")
 	removed := callAsync(func() (string, error) { return s.BreakpointRemove("q1") })
 	b.reply(b.next("breakpoint_remove"), bpRemoved)

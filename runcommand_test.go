@@ -89,7 +89,7 @@ func TestAwaitCommandExitDropsBoundaryConnection(t *testing.T) {
 
 	res := commandResult{out: "boom", err: errors.New("exit status 1")}
 
-	err := s.awaitCommandExit(attempt, ready, acceptResult, res)
+	err := s.awaitCommandExit(s.ctx, attempt, ready, acceptResult, res)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("awaitCommandExit = %v; want the command error with the output", err)
 	}
@@ -140,7 +140,7 @@ func TestAwaitCommandExitReportsBoundarySession(t *testing.T) {
 
 	res := commandResult{out: "boom", err: errors.New("exit status 1")}
 
-	err := s.awaitCommandExit(&acceptAttempt{}, ready, acceptResult, res)
+	err := s.awaitCommandExit(s.ctx, &acceptAttempt{}, ready, acceptResult, res)
 	if err != nil {
 		t.Fatalf("awaitCommandExit = %v; want the adopted session reported, not the command error", err)
 	}
@@ -156,7 +156,7 @@ func TestAcquireListenerPortZeroSkipsProbe(t *testing.T) {
 	s.dbgAddr = "127.0.0.1:0"
 
 	start := time.Now()
-	ln, err := s.acquireListener(10 * time.Second)
+	ln, err := s.acquireListener(s.ctx, 10*time.Second)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("acquireListener = %v", err)

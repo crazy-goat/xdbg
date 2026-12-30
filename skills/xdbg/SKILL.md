@@ -507,6 +507,16 @@ apart). Only expressions are allowed.
 
 ---
 
+## Cancelled Calls
+
+The client can cancel a pending call. xdbg then sends no response for it. Call `status` to see what remains:
+
+- `listen`, `request` or `run_command` without a connection: nothing remains. The request is cancelled and the local command is killed.
+- The same calls after the connection: the session and the command go on. `status` shows their end later.
+- `run`, `run_to_line` or a step: the script continues (`state=running`). `status` shows the result one time as `last_run:`. With several sessions, the cancelled call also closes the port for sub-requests. `listen` opens it again.
+
+---
+
 ## Ending Every Session
 
 Always clean up to leave port 9003 free and container performance restored:

@@ -126,10 +126,10 @@ func TestCommandOutputHasNoControlCharacters(t *testing.T) {
 
 	s := newSession(t.TempDir(), "/d")
 	s.containerExec = "printf"
-	if got, err := s.runShell(`'\033[31ma\007\tb\n'`); err != nil || got != "[31ma\tb" {
+	if got, err := s.runShell(s.ctx, `'\033[31ma\007\tb\n'`); err != nil || got != "[31ma\tb" {
 		t.Errorf("runShell = %q, %v", got, err)
 	}
-	if _, err := s.runShell(`'\033bad'; exit 1`); err == nil || err.Error() != "bad: exit status 1" {
+	if _, err := s.runShell(s.ctx, `'\033bad'; exit 1`); err == nil || err.Error() != "bad: exit status 1" {
 		t.Errorf("runShell error = %v", err)
 	}
 }

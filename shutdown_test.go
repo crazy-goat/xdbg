@@ -211,7 +211,7 @@ func TestEOFKillsCommandTree(t *testing.T) {
 func TestContainerTimeoutKillsCommandTree(t *testing.T) {
 	s := shutdownSession(t, 1, false)
 	s.containerTimeout = time.Second
-	if _, err := s.runShell(`sh -c '` + pidCommand + `'`); err == nil {
+	if _, err := s.runShell(s.ctx, `sh -c '`+pidCommand+`'`); err == nil {
 		t.Fatal("want a timeout error")
 	}
 	wantNoProcess(t, readPIDs(t, filepath.Join(s.projectDir, "pids")))
@@ -222,7 +222,7 @@ func TestContainerTimeoutKillsCommandTree(t *testing.T) {
 func TestCancelKillsJobOfExitedShell(t *testing.T) {
 	s := shutdownSession(t, 1, false)
 	done := callAsync(func() (string, error) {
-		return s.runShell(`true; sleep 30 & echo $$ $! >pids.tmp; mv pids.tmp pids; exit 3`)
+		return s.runShell(s.ctx, `true; sleep 30 & echo $$ $! >pids.tmp; mv pids.tmp pids; exit 3`)
 	})
 	pids := readPIDs(t, filepath.Join(s.projectDir, "pids"))
 	wantNoProcess(t, pids[:1]) // sh is reaped
@@ -235,7 +235,7 @@ func TestCancelKillsJobOfExitedShell(t *testing.T) {
 func TestCommandEndKeepsBackgroundJob(t *testing.T) {
 	s := shutdownSession(t, 1, false)
 	s.commandWaitDelay = 50 * time.Millisecond
-	if _, err := s.runShell(`true; sleep 30 & echo $! >pids`); err != nil {
+	if _, err := s.runShell(s.ctx, `true; sleep 30 & echo $! >pids`); err != nil {
 		t.Fatal(err)
 	}
 	pid := readPIDs(t, filepath.Join(s.projectDir, "pids"))[0]
