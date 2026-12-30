@@ -924,7 +924,7 @@ Removes all watch expressions and returns `cleared <N> watch(es)`.
 string→string. A `headers` argument that is not an object is an error. A value
 that is not a string is an error. If `headers` is absent or `null`, xdbg adds no
 headers.
-`body` is a raw string; `timeoutMs` defaults to 15000. Fires an HTTP request at the app with full control over method, headers, and body.
+`body` is a raw string; `timeoutMs` defaults to 15000. A `timeoutMs` of 0 or less uses the default, and a value too large for the timer (above 9223372036854) returns an error. Fires an HTTP request at the app with full control over method, headers, and body.
 Because the container has `xdebug.start_with_request=yes`, the request makes
 php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
 breakpoints. When no breakpoints are set, the script runs to completion and
@@ -961,7 +961,7 @@ The line format ignores blank lines and lines that start with `#`.
 Header names must use RFC 7230 token characters. In the line format, an empty or invalid name, or a line without a colon, returns an error with the line number. The error does not show the text of the line. In a JSON file, an invalid name returns an error that shows the start of the name, cut as for `xdbg_request`. xdbg ignores a UTF-8 BOM at the start of the file.
 An error in a JSON file shows the byte offset or the header name, not the values.
 As in `xdbg_request`, names that differ only in case are an error. When the same spelling occurs more than once in the file, the last value wins.
-`method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000.
+`method` defaults to `GET`. `body_file` is a path to raw body bytes; `timeoutMs` defaults to 15000. A `timeoutMs` of 0 or less uses the default, and a value too large for the timer (above 9223372036854) returns an error.
 Like `xdbg_request`, this tool supports a `Host` override and returns HTTP client errors immediately.
 It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`, or one of the other results in [Scripts without breakpoints](#scripts-without-breakpoints).
@@ -971,7 +971,7 @@ xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give f
 Keep these files in a private directory below your home directory (mode 700, files 600), and delete them after the call.
 
 ### `xdbg_listen(int? timeoutMs)`
-`timeoutMs` defaults to 30000. Arms the DBGp listener and blocks until the
+`timeoutMs` defaults to 30000. A `timeoutMs` of 0 or less uses the default, and a value too large for the timer (above 9223372036854) returns an error. Arms the DBGp listener and blocks until the
 next engine connection is adopted or the timeout ends. Use it for CLI / Symfony
 command debugging: call `xdbg_listen` and, while it waits, launch the command
 separately (e.g. `docker compose exec -T php php bin/console app:cmd`) in
@@ -990,7 +990,7 @@ failing with "debug session already active".
 
 ### `xdbg_run_command(string command, int? timeoutMs)`
 `command` is required (e.g. `"bin/console app:my-command --option=value"`);
-`timeoutMs` defaults to 30000. Runs the command inside the container (prefixed
+`timeoutMs` defaults to 30000. A `timeoutMs` of 0 or less uses the default, and a value too large for the timer (above 9223372036854) returns an error. Runs the command inside the container (prefixed
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
 is returned (see [Scripts without breakpoints](#scripts-without-breakpoints)
@@ -1307,7 +1307,7 @@ how you got to the current location. Safe to call any time, but only
 meaningful while paused.
 
 ### `xdbg_context(int? stackDepth, int? context, int? session)`
-`stackDepth` defaults to 0 (the top frame). `context` defaults to 0 and selects
+`stackDepth` defaults to 0, the top frame (at least 0). A negative `stackDepth` returns an error without sending an engine command. `context` defaults to 0 and selects
 what to list (at least 0, at most 2): 0 = locals, 1 = superglobals (`$_SERVER`, `$_GET`, `$_POST`,
 `$_COOKIE`, `$_FILES`, `$_ENV`, `$_REQUEST`, `$argv`, `$argc`), 2 = user-defined
 constants. `$GLOBALS` is not in any context. Context 2 lists only user
@@ -1357,7 +1357,7 @@ names are not usable.
 
 ### `xdbg_property_get(string name, int? stackDepth, int? page, int? depth, int? maxData, int? context, int? session)`
 `name` is a variable name or a full name as xdbg prints it (e.g. `$foo` or
-`$order->items[0]["sku"]`); `stackDepth` defaults to 0. `page` defaults to
+`$order->items[0]["sku"]`); `stackDepth` defaults to 0, the top frame (at least 0). A negative `stackDepth` returns an error without sending an engine command. `page` defaults to
 0 and shows one page of 100 children. `depth` defaults to 1 and sets the
 number of child levels to show (at least 0, at most 5). `maxData` defaults to 4096 and sets
 the maximum bytes of a string value; 0 means no limit. `maxData` is a byte count
