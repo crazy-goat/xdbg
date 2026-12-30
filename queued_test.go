@@ -288,6 +288,43 @@ func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
 	}
 }
 
+// A breakpoint that arrives exactly when a script without breakpoints stops
+// waits for the gate that autoRun holds. autoRun then drops the session, so
+// the set finds no active session. The breakpoint is queued for the next
+// session instead of being lost with that error (#239).
+func TestBreakpointQueuedWhenSessionEndsDuringSet(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	// The gate as autoRun holds it between the stop and the drop.
+	s.cur.seqMu.Lock()
+	set := callAsync(func() (string, error) { return s.SetBreakpoint(bp{file: "a.php", line: 9}) })
+	time.Sleep(50 * time.Millisecond) // let the set reach the gate
+	s.dropConn(s.cur)
+	s.cur.seqMu.Unlock()
+	want := "breakpoint queued q1 /l/a.php:9 (applied on next session)"
+	if got := await(t, set); got != want {
+		t.Fatalf("SetBreakpoint = %q; want %q", got, want)
+	}
+	if len(s.pending) != 1 || s.pending[0].qid != "q1" {
+		t.Fatalf("pending = %+v; want q1 queued", s.pending)
+	}
+}
+
+// The reader of a connection ends a moment before the connection leaves the
+// registry. A set in between is queued too (#239).
+func TestBreakpointQueuedWhenReaderEndedBeforeDrop(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	s.cur.rmu.Lock()
+	s.cur.reading = false
+	s.cur.rmu.Unlock()
+	out, err := s.SetBreakpoint(bp{file: "a.php", line: 9})
+	if err != nil || !strings.HasPrefix(out, "breakpoint queued q1 ") {
+		t.Fatalf("SetBreakpoint = %q, %v; want a queued breakpoint", out, err)
+	}
+	if len(s.pending) != 1 {
+		t.Fatalf("pending = %+v; want q1 queued", s.pending)
+	}
+}
+
 // Nobody gets the gate of a session that runs on its own between its stop and
 // its queued breakpoints.
 func TestAutoRunHoldsTheGateForQueuedBreakpoints(t *testing.T) {

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `timeoutMs` too large for the timer now returns an error. Before, the duration overflowed and could become negative (#212)
 - `stop` and `detach` now show the error of the engine on a second line when the engine answers with one. Before, xdbg only wrote the error to its log. xdbg ends the session in both cases. The first line stays `stopped` or `detached` (#223)
 - xdbg now keeps the session of a script that started without breakpoints at a stop when a breakpoint was set during the run, for example when the script stops at `xdebug_break()`, and when `pause` caused the stop. The breakpoint is set in that session. Before, xdbg dropped the session at that stop and the breakpoint waited for the next session. The `note:` text of the set reply changed (#227)
+- A breakpoint that is set exactly when a script without breakpoints stops is now queued for the next session. Before, `set_breakpoint` returned `no active session` and the breakpoint was lost, so you had to set it again (#239)
 
 ## [0.6.0] - 2026-12-29
 
