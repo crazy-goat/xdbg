@@ -6,7 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- A script that started without breakpoints now stays paused when it stops, for example at `xdebug_break()`. `request`, `request_from_files`, `listen`, `run_command` and `status` report the location. **The request or command now stays open until `run`, `stop` or `detach`.** Before, xdbg dropped the session at that stop (#208)
+
 ### Fixed
+- A `request` or `run_command` whose time limit ends just after a stop no longer reports `paused at script start` for that stop. The reply now has the location of the stop (#208)
 - A command without its own time limit, for example `eval` or `run`, now returns an error when the engine does not read it for 30 s, and xdbg drops the connection. Before, the call waited until `stop`, `detach` or the end of the connection. The wait for the reply still has no limit (#222)
 - A late reply to a `pause` that timed out no longer counts as a skipped packet of the pending run (#222)
 - With an empty `--container-exec`, the `container_*` tools now return `container-exec not configured`, as `run_command` does. Before, they ran the command on the host (#210)

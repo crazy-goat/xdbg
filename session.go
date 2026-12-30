@@ -1314,9 +1314,8 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		registered := c.live() && slices.Contains(s.liveConnsLocked(), c)
 		switch {
 		case errors.Is(err, errNoSession):
-			// The connection ended during the attempt, for example when
-			// autoRun dropped a script without breakpoints at its stop
-			// while this set waited for the gate. Nothing was sent, so
+			// The connection ended during the attempt, for example while
+			// this set waited for the gate. Nothing was sent, so
 			// b stays queued for the next session (#239).
 		case err != nil && (registered || s.liveLocked() == nil):
 			engineErr = err
@@ -2041,16 +2040,9 @@ func (s *session) stepOf(ctx context.Context, id int, cmd string, withLocals boo
 		}
 		// Pause is a control command that bypasses seqMu, so it is sent also
 		// while a run is pending. It takes no output: it would steal it from
-		// that run. The call counts before the command goes out, so that
-		// autoRun keeps the session at the stop that pause causes, also when
-		// the script started without breakpoints.
-		c.pauseCalls.Add(1)
+		// that run.
 		r, _, err := c.send("break", "", controlTimeout)
 		if err != nil {
-			// r is set when the engine answered with an error.
-			if r != nil || errors.Is(err, errNotSent) {
-				c.pauseCalls.Add(-1)
-			}
 			return "", err
 		}
 		multi := s.multi()
@@ -2058,7 +2050,6 @@ func (s *session) stepOf(ctx context.Context, id int, cmd string, withLocals boo
 		// call reports the stop.
 		if r.Status == "" {
 			if r.Success == "0" {
-				c.pauseCalls.Add(-1)
 				return "", errors.New(`the engine did not accept break (success="0")`)
 			}
 			out = "pause sent; if a run or step is pending, that call reports where the script stops"
@@ -3048,10 +3039,11 @@ func (s *session) listenWait(ctx context.Context, timeout time.Duration) (string
 
 // RunCommand executes a command inside the container (e.g. a Symfony console
 // command) and waits for the resulting Xdebug connection. Like doAndWait but
-// for CLI commands instead of HTTP requests. When no breakpoints are set, the
-// script runs to completion and the command output is returned. When
-// breakpoints are set, the session pauses and the caller drives it with
-// run/step — the command output is not available until the script finishes.
+// for CLI commands instead of HTTP requests. When no breakpoints are set and the
+// script does not stop, it runs to completion and the command output is
+// returned. When breakpoints are set, the session pauses and the caller drives
+// it with run/step — the command output is not available until the script
+// finishes.
 //
 // When no session is established (no engine connected, or the handshake failed)
 // the local command tree is killed and the error carries its output so far.

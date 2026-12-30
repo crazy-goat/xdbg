@@ -411,7 +411,8 @@ Cost and limits:
 
 ## Scripts without breakpoints
 
-With no breakpoints set, xdbg runs the script of a new connection to its end.
+With no breakpoints set, xdbg runs the script of a new connection. The script
+runs to its end, unless it [stops](#stops-without-breakpoints).
 This run has no time limit of its own. The 10 s handshake limit does not apply
 to it. `xdbg_request`, `xdbg_request_from_files`, `xdbg_listen` and
 `xdbg_run_command` wait for the script until their `timeoutMs` ends. If the
@@ -421,7 +422,7 @@ does not wait.
 | The script at the end of the call | `request` and `run_command` result (`… fired;`) | `listen` result |
 |---|---|---|
 | Ended | `request fired; script ran to completion`, or the command output | `state=no session` |
-| Stopped, and xdbg keeps the session (see below) | `… fired; session paused at <file>:<line> — call run/step to drive` | `state=break` and the location |
+| [Stopped](#stops-without-breakpoints) | `… fired; session paused at <file>:<line> — call run/step to drive` | `state=break` and the location |
 | Still runs | `… fired; session still running — check status` | `state=running` |
 | The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 | `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
@@ -438,13 +439,20 @@ connection, and `xdbg_status` shows `state=no session` and, one time, the
 `xdbg_stop` or `xdbg_detach` ends the session earlier. Use one of them also for
 an engine that stays silent and does not close the connection.
 
-At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
-session when a breakpoint was set during the run, so that the breakpoint takes
-effect in this session, or when `xdbg_pause` caused the stop. Without a
-breakpoint and without pause, xdbg drops the session at the stop, so that the
-request is not left blocked. A kept session blocks its request or command until
-you continue or end the session. If no xdbg call waits at that time, `xdbg_status`
-shows the stop. Then use `xdbg_run`, `xdbg_stop` or `xdbg_detach`.
+### Stops without breakpoints
+
+A script that started without breakpoints can stop, for example at
+`xdebug_break()`. `xdbg_pause` can stop it too, if the engine supports it.
+xdbg then keeps the session paused. A
+[breakpoint set during the run](#breakpoints-set-during-a-run) does not stop the
+script by itself. xdbg sets it at this stop. The call that waits reports the
+location.
+The request or the command stays blocked until you continue or end the session.
+Use `xdbg_run` or a step to continue, or `xdbg_stop` or `xdbg_detach` to end
+the session. If no xdbg call waits at that time, `xdbg_status` shows the stop.
+
+A driven session stays open after the end of the script. Use `xdbg_stop` or
+`xdbg_detach` to let the request finish.
 
 ### Late results
 
@@ -509,8 +517,9 @@ note: the engine rejected breakpoint q4 /home/me/app/src/a.php:9: breakpoint_set
 `breakpoint_list` shows the rejected breakpoint as `rejected`. With several sessions, each session gets the breakpoint
 at its own next stop. A paused session gets it at once. When the script ends
 and does not stop again, xdbg sends nothing, and the breakpoint waits for the
-next session. A script that started without breakpoints keeps its session at
-the stop, so the breakpoint takes effect there.
+next session. A script that started without breakpoints
+[keeps its session at the stop](#stops-without-breakpoints), so the breakpoint
+takes effect there.
 If the engine refuses a removal at the next stop, the result has a
 `note: removed breakpoint <id> is still set in the engine: …` line.
 
@@ -957,8 +966,10 @@ headers.
 Because the container has `xdebug.start_with_request=yes`, the request makes
 php-fpm dial the DBGp port; xdbg adopts the connection and applies queued
 breakpoints. When no breakpoints are set, the script runs to completion and
-the tool returns `request fired; script ran to completion`. A script that still
-runs at `timeoutMs`, or a lost connection, gives a different result (see
+the tool returns `request fired; script ran to completion`. A script that
+[stops](#stops-without-breakpoints), for example at `xdebug_break()`, gives
+`request fired; session paused at <file>:<line> — call run/step to drive`. A
+script that still runs at `timeoutMs`, or a lost connection, gives a different result (see
 [Scripts without breakpoints](#scripts-without-breakpoints)). When breakpoints
 are set, the tool returns `request fired; session paused at script start —
 call run/step to drive`: the engine waits at the first line of the script.
@@ -1009,9 +1020,10 @@ returns with `state=started`: the script is paused at its start with
 breakpoints applied, not at the first breakpoint. Call `xdbg_run` to continue
 to the first breakpoint, then drive it with `xdbg_run` / `xdbg_step_*` / etc.
 With no breakpoints set, the script runs to completion and the tool returns
-`state=no session`, or one of the other results in
-[Scripts without breakpoints](#scripts-without-breakpoints). The reply ends with the [script output](#script-output), if
-there is any. If no engine connects within the timeout, it returns the
+`state=no session`. A script that [stops](#stops-without-breakpoints) gives
+`state=break`. See also the other results in
+[Scripts without breakpoints](#scripts-without-breakpoints). The reply ends
+with the [script output](#script-output), if there is any. If no engine connects within the timeout, it returns the
 error `no engine connected within <timeout>`. Once Xdebug connects, the DBGp handshake has its
 own 10s deadline; if it does not finish, the connection is dropped and the
 session is left with no session, so a later `xdbg_listen` works instead of
@@ -1022,7 +1034,8 @@ failing with "debug session already active".
 `timeoutMs` defaults to 30000. A `timeoutMs` of 0 or less uses the default, and a value too large for the timer (above 9223372036854) returns an error. Runs the command inside the container (prefixed
 with `--container-exec`) and waits for the resulting Xdebug connection. When
 no breakpoints are set, the script runs to completion and the command output
-is returned (see [Scripts without breakpoints](#scripts-without-breakpoints)
+is returned. A script that [stops](#stops-without-breakpoints) keeps the
+session paused (see [Scripts without breakpoints](#scripts-without-breakpoints)
 for a script that did not report its end). When the command still runs after the
 call, `xdbg_status` shows its [late result](#late-results). When breakpoints are set, the tool returns `command fired; session
 paused at script start — call run/step to drive`. Call `xdbg_run` to go to the

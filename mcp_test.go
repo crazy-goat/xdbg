@@ -247,7 +247,7 @@ func TestToolDescriptions_RequestMentionsBreakpoints(t *testing.T) {
 		if strings.Contains(desc, "Does NOT pause") {
 			t.Fatalf("request description still says it never pauses: %q", desc)
 		}
-		for _, want := range []string{"no breakpoints", "runs to completion", "breakpoints are set", "pauses at script start", "run/step", "stop/detach", "a breakpoint was set during the run", "pause stopped it"} {
+		for _, want := range []string{"no breakpoints", "runs to completion", "breakpoints are set", "pauses at script start", "run/step", "stop/detach", "xdebug_break()", "the session stays paused"} {
 			if !strings.Contains(desc, want) {
 				t.Errorf("request description missing %q: %q", want, desc)
 			}
@@ -257,15 +257,15 @@ func TestToolDescriptions_RequestMentionsBreakpoints(t *testing.T) {
 	t.Fatal("tools/list has no request tool")
 }
 
-// A script that started without breakpoints can stop, and xdbg can keep its
+// A script that started without breakpoints can stop, and xdbg keeps its
 // session. Both calls that wait for a run say so (#240).
-func TestToolDescriptions_RunCommandMentionsPause(t *testing.T) {
+func TestToolDescriptions_RunCommandMentionsStop(t *testing.T) {
 	m := newMCP(newSession("/l", "/d"))
 	for _, tool := range m.tools {
 		if tool.Name != "run_command" {
 			continue
 		}
-		for _, want := range []string{"no breakpoints", "runs to completion", "breakpoints are set", "a breakpoint was set during the run", "pause stopped it"} {
+		for _, want := range []string{"no breakpoints", "runs to completion", "breakpoints are set", "xdebug_break()", "the session stays paused"} {
 			if !strings.Contains(tool.Description, want) {
 				t.Errorf("run_command description missing %q: %q", want, tool.Description)
 			}

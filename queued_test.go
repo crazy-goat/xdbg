@@ -260,8 +260,8 @@ func TestQueuedBreakpointWithMaxSessionsOne(t *testing.T) {
 }
 
 // A breakpoint that is set during the run of a script that started without
-// breakpoints keeps the session at the next stop, for example at
-// xdebug_break(), and the breakpoint is set in that session.
+// breakpoints is set in that session at its next stop, for example at
+// xdebug_break().
 func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
 	s := newMultiSession(t, 1, false)
 	addr, result := listen(t, s)
@@ -288,10 +288,10 @@ func TestBreakpointForScriptWithoutBreakpoints(t *testing.T) {
 	}
 }
 
-// A breakpoint that arrives exactly when a script without breakpoints stops
-// waits for the gate that autoRun holds. autoRun then drops the session, so
-// the set finds no active session. The breakpoint is queued for the next
-// session instead of being lost with that error (#239).
+// A breakpoint that arrives exactly when a session ends waits for the gate that
+// autoRun holds. autoRun then drops the session, so the set finds no active
+// session. The breakpoint is queued for the next session instead of being lost
+// with that error (#239).
 func TestBreakpointQueuedWhenSessionEndsDuringSet(t *testing.T) {
 	s, _ := newActiveSession(t, "break")
 	// The gate as autoRun holds it between the stop and the drop.

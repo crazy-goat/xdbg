@@ -3,6 +3,8 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -187,156 +189,117 @@ func TestAutoRunLostConnectionOfAnotherSession(t *testing.T) {
 	}
 }
 
-// Pause keeps the session of a script that started without breakpoints at
-// the stop that pause causes. A pause that the engine refuses does not.
-func TestAutoRunPauseKeepsSession(t *testing.T) {
-	for name, tc := range map[string]struct {
-		success string
-		kept    bool
-	}{
-		"accepted": {"1", true},
-		"refused":  {"0", false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := newMultiSession(t, 1, false)
-			addr, result := listen(t, s)
-			a := dialMulti(t, addr, "a.php")
-			cmd := a.next("run")
-			paused := callAsync(func() (string, error) { return s.step("break", false) })
-			a.reply(a.next("break"), `<response command="break" success="`+tc.success+`"/>`)
-			if tc.kept {
-				if got := await(t, paused); got != pauseSent {
-					t.Fatalf("pause = %q; want %q", got, pauseSent)
+// A script without breakpoints that stops, for example at xdebug_break(), stays
+// paused. Every call reports the location, and run goes to the next stop.
+func TestAutoRunBreakKeepsSession(t *testing.T) {
+	want := map[string]string{
+		"request":     "request fired; session paused at /l/a.php:5 — call run/step to drive",
+		"run_command": "command fired; session paused at /l/a.php:5 — call run/step to drive",
+		"listen":      "state=break\nlocation=/l/a.php:5\nbreakpoints=0",
+	}
+	for call := range autoRunCalls {
+		for name, sessions := range map[string]int{"one": 1, "several": 3} {
+			t.Run(call+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				s, e, run, result := startAutoRun(t, sessions, call, 5*time.Second)
+				e.breakAt(run, "a.php", "5")
+				got := await(t, result)
+				// With --max-sessions > 1 listen also names the paused session.
+				if call == "listen" && sessions > 1 {
+					got, _, _ = strings.Cut(got, "\nsession")
 				}
-			} else if got, want := await(t, paused), `error: the engine did not accept break (success="0")`; got != want {
-				t.Fatalf("pause = %q; want %q", got, want)
-			}
-			a.breakAt(cmd, "a.php", "5")
-			got := await(t, result)
-			if !tc.kept {
-				if !strings.HasPrefix(got, "state=no session\n") {
-					t.Errorf("listen = %q; want no session", got)
+				if got != want[call] {
+					t.Fatalf("%s = %q; want %q", call, got, want[call])
 				}
-				a.wantGone()
-				return
-			}
-			if want := "state=break\nlocation=/l/a.php:5\nbreakpoints=0"; got != want {
-				t.Fatalf("listen = %q; want %q", got, want)
-			}
-			// The kept session can be driven and ended as usual.
-			stopped := callAsync(s.Stop)
-			a.reply(a.next("stop"), `<response command="stop" status="stopped"/>`)
-			if got := await(t, stopped); got != "stopped" {
-				t.Errorf("stop = %q; want stopped", got)
+				next := callAsync(func() (string, error) { return s.step("run", false) })
+				e.breakAt(e.next("run"), "a.php", "9")
+				if got := await(t, next); !strings.HasPrefix(got, "state=break reason=ok\nlocation=/l/a.php:9") {
+					t.Fatalf("run = %q; want the second stop", got)
+				}
+				last := callAsync(func() (string, error) { return s.step("run", false) })
+				e.finishRun(e.next("run"))
+				if got := await(t, last); !strings.HasPrefix(got, "state=stopping") {
+					t.Fatalf("run = %q; want the end of the script", got)
+				}
+				stopped := callAsync(s.Stop)
+				e.reply(e.next("stop"), `<response command="stop" status="stopped"/>`)
+				if got := await(t, stopped); got != "stopped" {
+					t.Errorf("stop = %q; want stopped", got)
+				}
+			})
+		}
+	}
+}
+
+// A stop after the end of the call shows in status.
+func TestAutoRunBreakAfterTheCall(t *testing.T) {
+	for call := range autoRunCalls {
+		t.Run(call, func(t *testing.T) {
+			t.Parallel()
+			s, e, run, result := startAutoRun(t, 1, call, time.Second)
+			await(t, result)
+			e.breakAt(run, "a.php", "5")
+			want := wantStatus(call, "state=break\nlocation=/l/a.php:5\nbreakpoints=0")
+			waitFor(t, "the stop", func() bool { return s.current().currentState() == "break" })
+			if got := s.Status(); got != want {
+				t.Fatalf("status = %q; want %q", got, want)
 			}
 		})
 	}
 }
 
-// A pause that got no reply in time can still stop the script, and a refused
-// pause does not cancel an earlier one: xdbg keeps the session in both cases.
-func TestAutoRunPauseStillCounts(t *testing.T) {
-	for name, tc := range map[string]struct {
-		first, second string // success of the reply; "" = no reply
-	}{
-		"no reply":                  {"", "-"},
-		"refused after an accepted": {"1", "0"},
-		"refused after no reply":    {"", "0"},
-		"no reply after a refused":  {"0", ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := newMultiSession(t, 1, false)
-			addr, result := listen(t, s)
-			a := dialMulti(t, addr, "a.php")
-			cmd := a.next("run")
-			for _, success := range []string{tc.first, tc.second} {
-				if success == "-" {
-					continue
-				}
-				paused := callAsync(func() (string, error) { return s.step("break", false) })
-				tx := a.next("break")
-				want := "error: break: no response within 500ms"
-				if success != "" {
-					a.reply(tx, `<response command="break" success="`+success+`"/>`)
-					want = pauseSent
-				}
-				if success == "0" {
-					want = `error: the engine did not accept break (success="0")`
-				}
-				if got := await(t, paused); got != want {
-					t.Fatalf("pause = %q; want %q", got, want)
-				}
-			}
-			a.breakAt(cmd, "a.php", "5")
-			if got, want := await(t, result), "state=break\nlocation=/l/a.php:5\nbreakpoints=0"; got != want {
-				t.Fatalf("listen = %q; want %q", got, want)
-			}
-		})
+// A call whose limit ends before xdbg has set the queued breakpoints still
+// reports the location of the stop.
+func TestAutoRunLimitEndsAtTheStop(t *testing.T) {
+	s, e, run, result := startAutoRun(t, 1, "request", time.Second)
+	if _, err := s.SetBreakpoint(bp{file: "a.php", line: 9}); err != nil {
+		t.Fatal(err)
 	}
+	e.hold.Store(true)
+	e.breakAt(run, "a.php", "5")
+	set := e.next("breakpoint_set")
+	want := "request fired; session paused at /l/a.php:5 — call run/step to drive"
+	if got := await(t, result); got != want {
+		t.Errorf("request = %q; want %q", got, want)
+	}
+	e.reply(set, `<response command="breakpoint_set" id="70001"/>`)
 }
 
-// A pause that the engine answers with an error does not count, so the stop
-// that follows does not keep the session (#240).
-func TestAutoRunPauseAnsweredWithErrorDropsSession(t *testing.T) {
-	s := newMultiSession(t, 1, false)
+// A script without breakpoints also stays paused when another session is
+// active.
+func TestAutoRunBreakInSecondSession(t *testing.T) {
+	s := newMultiSession(t, 3, false)
 	addr, result := listen(t, s)
 	a := dialMulti(t, addr, "a.php")
-	cmd := a.next("run")
-	paused := callAsync(func() (string, error) { return s.step("break", false) })
-	a.reply(a.next("break"), `<response command="break" status="error"><error code="5"><message>the script is not running</message></error></response>`)
-	if got, want := await(t, paused), "error: break error 5: the script is not running"; got != want {
-		t.Fatalf("pause = %q; want %q", got, want)
+	a.breakAt(a.next("run"), "a.php", "5")
+	await(t, result)
+	addr, result = listen(t, s)
+	b := dialMulti(t, addr, "b.php")
+	b.breakAt(b.next("run"), "b.php", "7")
+	got := await(t, result)
+	want := "\nsession 2 paused at /l/b.php:7\nsession 1 stays the active session"
+	if !strings.HasPrefix(got, "state=break\nlocation=/l/a.php:5\n") || !strings.Contains(got, want) {
+		t.Fatalf("listen = %q; want session 1 and %q", got, want)
 	}
-	a.breakAt(cmd, "a.php", "5")
-	if got := await(t, result); !strings.HasPrefix(got, "state=no session\n") {
-		t.Errorf("listen = %q; want no session", got)
+	if got, err := s.statusOf(2); err != nil || !strings.HasPrefix(got, "session=2\nstate=break\nlocation=/l/b.php:7\n") {
+		t.Errorf("status of session 2 = %q, %v", got, err)
 	}
-	a.wantGone()
-}
-
-// A pause that xdbg did not send does not count either (#240).
-func TestAutoRunPauseNotSentDropsSession(t *testing.T) {
-	s := newMultiSession(t, 1, false)
-	addr, result := listen(t, s)
-	a := dialMulti(t, addr, "a.php")
-	cmd := a.next("run")
-	c := s.current()
-	c.wmu.Lock() // the write of another command is blocked
-	got := await(t, callAsync(func() (string, error) { return s.step("break", false) }))
-	c.wmu.Unlock()
-	if want := "error: break: not sent within 500ms: the write of another command is blocked"; got != want {
-		t.Fatalf("pause = %q; want %q", got, want)
-	}
-	a.breakAt(cmd, "a.php", "5")
-	if got := await(t, result); !strings.HasPrefix(got, "state=no session\n") {
-		t.Errorf("listen = %q; want no session", got)
-	}
-	a.wantGone()
-}
-
-// A stop that no pause asked for does not keep the session either, so a script
-// without breakpoints that stops on its own ends the wait (#240).
-func TestAutoRunStopWithoutPauseDropsSession(t *testing.T) {
-	s := newMultiSession(t, 1, false)
-	addr, result := listen(t, s)
-	a := dialMulti(t, addr, "a.php")
-	cmd := a.next("run")
-	a.breakAt(cmd, "a.php", "5")
-	if got := await(t, result); !strings.HasPrefix(got, "state=no session\n") {
-		t.Errorf("listen = %q; want no session", got)
-	}
-	a.wantGone()
 }
 
 // A command that outlasts its lost connection is not reported as completed.
 func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
 	s := newMultiSession(t, 1, false)
-	s.containerExec = "echo printed; exec sleep 2 #"
+	printed := filepath.Join(t.TempDir(), "printed")
+	s.containerExec = "echo printed; : >'" + printed + "'; exec sleep 2 #"
 	s.commandDoneWait = 500 * time.Millisecond
 	result := callAsync(func() (string, error) { return s.RunCommand("x", 5*time.Second) })
 	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
 	e := dialMulti(t, listenerAddr(s), "a.php")
 	e.next("run")
+	waitFor(t, "the output of the command", func() bool {
+		_, err := os.Stat(printed)
+		return err == nil
+	})
 	_ = e.conn.Close()
 	want := "command fired; the Xdebug connection closed before the script reported its end; the script may still run\nthe command still runs; output so far: printed"
 	if got := await(t, result); got != want {
