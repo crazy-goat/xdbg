@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
 ### Changed
 - A script that started without breakpoints now stays paused when it stops, for example at `xdebug_break()`. `request`, `request_from_files`, `listen`, `run_command` and `status` report the location. **The request or command now stays open until `run`, `stop` or `detach`.** Before, xdbg dropped the session at that stop (#208)
 
