@@ -2426,6 +2426,9 @@ func (s *session) contextOf(id, stackDepth, context int) (string, error) {
 	if err := validateContext(context); err != nil {
 		return "", err
 	}
+	if stackDepth < 0 {
+		return "", fmt.Errorf("stackDepth must be 0 or more")
+	}
 	// Hold the read lock across the shutdown check and context_get, so a
 	// concurrent step cannot reach a Fatal error break in between.
 	c, unlock, err := s.lockConn(id, false)
@@ -2519,6 +2522,9 @@ func (s *session) propertyGetOf(id int, name string, stackDepth, page, depth, ma
 	}
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("name must not contain NUL")
+	}
+	if stackDepth < 0 {
+		return "", fmt.Errorf("stackDepth must be 0 or more")
 	}
 	c, unlock, err := s.lockConn(id, true)
 	if err != nil {
