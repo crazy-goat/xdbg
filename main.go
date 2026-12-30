@@ -137,7 +137,7 @@ func newRootCmd() *cobra.Command {
 	f.StringVar(&xdebugEnableCmd, "xdebug-enable-cmd", "", `command run inside the container (after --container-exec) to enable Xdebug, e.g. "xdebug-on"`)
 	f.StringVar(&xdebugDisableCmd, "xdebug-disable-cmd", "", `command run inside the container (after --container-exec) to disable Xdebug, e.g. "xdebug-off"`)
 	f.StringVar(&xdebugStatusCmd, "xdebug-status-cmd", "", `command run inside the container (after --container-exec) to print the Xdebug status, e.g. "xdebug-status"`)
-	f.StringVar(&containerExec, "container-exec", "docker compose exec -T php", "prefix for run_command and the --xdebug-*-cmd commands (they run in --local-root)")
+	f.StringVar(&containerExec, "container-exec", "docker compose exec -T php", "prefix for run_command and the --xdebug-*-cmd commands (they run in --local-root; with an empty prefix they return an error)")
 	f.BoolVar(&captureStdout, "capture-stdout", true, "return the script output (DBGp stdout copy) in tool results")
 	f.IntVar(&maxSessions, "max-sessions", 3, "how many Xdebug connections to debug at once; more are rejected")
 

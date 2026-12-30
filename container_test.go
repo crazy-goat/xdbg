@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,10 +25,15 @@ func TestRunShellNotConfigured(t *testing.T) {
 	}
 }
 
+// localPrefix is a --container-exec value that runs the command as it is: the
+// shell builtin command starts what follows it.
+const localPrefix = "command"
+
 // TestContainerCommandsRunTheirShellCommand covers successful execution of the
 // configured enable, disable, and status commands.
 func TestContainerCommandsRunTheirShellCommand(t *testing.T) {
 	s := newSession("/l", "/d")
+	s.containerExec = localPrefix
 	s.enableCmd, s.disableCmd, s.statusCmd = "echo on", "echo off", "echo '  status: on  '"
 	for _, c := range []struct {
 		name string
@@ -59,6 +67,7 @@ func TestRunShellRunsInProjectDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSession("/l", "/d")
+	s.containerExec = localPrefix
 	s.projectDir = dir
 	s.statusCmd = "pwd -P"
 	if got, err := s.XdebugContainerStatus(); err != nil || got != dir {
@@ -70,6 +79,7 @@ func TestRunShellRunsInProjectDir(t *testing.T) {
 // and the exit status.
 func TestRunShellFailureReturnsOutputAndExitCode(t *testing.T) {
 	s := newSession("/l", "/d")
+	s.containerExec = localPrefix
 	s.enableCmd = "echo boom >&2; exit 3"
 	_, err := s.XdebugEnable()
 	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "exit status 3") {
@@ -107,6 +117,7 @@ func TestNewMCPContainerTools(t *testing.T) {
 // TestCallContainerStatusTool checks the successful tools/call response.
 func TestCallContainerStatusTool(t *testing.T) {
 	s := newSession("/l", "/d")
+	s.containerExec = localPrefix
 	s.statusCmd = "echo xdebug is on"
 	resp := newMCP(s).handle(context.Background(), rpcReq{ID: json.RawMessage(`1`), Method: "tools/call", Params: json.RawMessage(`{"name":"container_status"}`)})
 	b, _ := json.Marshal(resp.Result)
@@ -123,6 +134,33 @@ func TestRunCommandValidation(t *testing.T) {
 	}
 	if _, err := s.RunCommand("bin/console x", time.Second); err == nil || !strings.Contains(err.Error(), "container-exec not configured") {
 		t.Errorf("no container exec: err = %v", err)
+	}
+}
+
+// TestContainerToolsNeedContainerExec checks that no tool runs its command on
+// the host when the prefix is empty or has only spaces.
+func TestContainerToolsNeedContainerExec(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	s := newSession("/l", "/d")
+	s.dbgAddr = "127.0.0.1:0"
+	touch := "touch '" + marker + "'"
+	s.enableCmd, s.disableCmd, s.statusCmd = touch, touch, touch
+	m := newMCP(s)
+	for _, prefix := range []string{"", "  "} {
+		s.containerExec = prefix
+		for _, tool := range []string{"container_enable", "container_disable", "container_status", "run_command"} {
+			args := map[string]any{}
+			if tool == "run_command" {
+				args["command"] = touch
+			}
+			out, err := m.call(context.Background(), tool, args)
+			if out != "" || !errors.Is(err, errNoContainerExec) {
+				t.Errorf("%s with the prefix %q = %q, %v; want error %q", tool, prefix, out, err, errNoContainerExec)
+			}
+		}
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a command ran on the host: %v", err)
 	}
 }
 
@@ -173,6 +211,7 @@ func TestContainerCommandTimeout(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSession("/l", "/d")
+			s.containerExec = localPrefix
 			s.statusCmd = cmd
 			s.containerTimeout = 2 * time.Second // sh must reach echo, also on a busy computer
 			s.commandWaitDelay = 100 * time.Millisecond
@@ -198,6 +237,7 @@ func TestContainerCommandChildHoldsPipe(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSession("/l", "/d")
+			s.containerExec = localPrefix
 			s.enableCmd = tc.cmd
 			s.commandWaitDelay = 100 * time.Millisecond
 
@@ -221,6 +261,7 @@ func TestContainerCommandLargeOutput(t *testing.T) {
 	const print = "head -c 200000 /dev/zero | tr '\\0' a; echo END"
 	const prefix = "(truncated: earlier output dropped) a"
 	s := newSession("/l", "/d")
+	s.containerExec = localPrefix
 
 	s.statusCmd = print
 	out, err := s.XdebugContainerStatus()

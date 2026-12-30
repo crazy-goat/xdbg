@@ -2692,6 +2692,9 @@ func (s *session) end(id int, name, done string) (string, error) {
 	return withStdout(done, nil, output.take())
 }
 
+// errNoContainerExec refuses a command without the prefix: it would run on the host.
+var errNoContainerExec = errors.New("container-exec not configured (pass --container-exec flag)")
+
 // XdebugEnable/Disable/ContainerStatus run the user-supplied shell commands.
 
 func (s *session) XdebugEnable() (string, error)          { return s.runShell(s.ctx, s.enableCmd) }
@@ -2702,6 +2705,9 @@ func (s *session) XdebugContainerStatus() (string, error) { return s.runShell(s.
 func (s *session) runShell(callCtx context.Context, cmd string) (string, error) {
 	if cmd == "" {
 		return "", fmt.Errorf("command not configured (pass the relevant --xdebug-*-cmd flag)")
+	}
+	if strings.TrimSpace(s.containerExec) == "" {
+		return "", errNoContainerExec
 	}
 	if err := s.startCommand(); err != nil {
 		return "", err
@@ -3061,8 +3067,8 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 	if command == "" {
 		return "", fmt.Errorf("command required")
 	}
-	if s.containerExec == "" {
-		return "", fmt.Errorf("container-exec not configured (pass --container-exec flag)")
+	if strings.TrimSpace(s.containerExec) == "" {
+		return "", errNoContainerExec
 	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
