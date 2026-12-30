@@ -131,13 +131,13 @@ func newMCP(s *session) *mcpServer {
 		{"pause", "Break/pause execution. A running script is interrupted only if the engine supports asynchronous commands. Xdebug 3.3.2 does not: pause returns an error at once and the run stays pending. When pause stops the script, xdbg keeps the session, also when the script started without breakpoints. If a run or step is pending, wait for it. Otherwise check status. Use stop or detach to end the session.", obj(nil)},
 		{"stack", "Call stack (host paths).", obj(nil)},
 		{"context", "Variables in scope. context: 0 = locals (default), 1 = superglobals, 2 = user constants.", obj(map[string]any{
-			"stackDepth": map[string]any{"type": "integer", "default": 0, "description": "stack frame, default 0"},
+			"stackDepth": map[string]any{"type": "integer", "default": 0, "minimum": 0, "description": "stack frame, default 0"},
 			"context":    map[string]any{"type": "integer", "default": 0, "minimum": 0, "maximum": 2, "description": "0 = locals (default), 1 = superglobals ($_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_ENV, $_REQUEST, $argv, $argc), 2 = user-defined constants"},
 		})},
 		{"eval", "Evaluate a PHP expression in the current scope. Runs in the current frame only (frame 0); has side effects ($i++, method calls that change state).", obj(map[string]any{"expression": prop("string", "PHP expression")}, "expression")},
 		{"property_get", "Get one variable/property by name. Children are listed with their full names: pass a full name back to drill in. Large arrays are paged (100 per page). Use context=1 for superglobals ($_SERVER[...]) and context=2 for constants.", obj(map[string]any{
 			"name":       prop("string", "variable name or fullname as xdbg prints it, e.g. $order->items[0][\"sku\"]. xdbg quotes it."),
-			"stackDepth": map[string]any{"type": "integer", "default": 0, "description": "stack frame, default 0 (0 = current function)"},
+			"stackDepth": map[string]any{"type": "integer", "default": 0, "minimum": 0, "description": "stack frame, default 0 (0 = current function)"},
 			"page":       map[string]any{"type": "integer", "default": 0, "minimum": 0, "description": "page of children, default 0. Page size is 100."},
 			"depth":      map[string]any{"type": "integer", "default": 1, "minimum": 0, "maximum": 5, "description": "levels of children to show, default 1, max 5"},
 			"maxData":    map[string]any{"type": "integer", "default": 4096, "minimum": 0, "description": "max bytes of a string value, default 4096, 0 = no limit"},
@@ -516,6 +516,22 @@ func quoteNames(names []string) string {
 	return text
 }
 
+// maxTimeoutMs is the largest number of milliseconds that time.Duration can hold.
+const maxTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
+
+// timeoutArg reads timeoutMs. A value of 0 or less uses def. It refuses a value
+// that overflows time.Duration when xdbg multiplies it by time.Millisecond.
+func timeoutArg(a map[string]any, def int) (time.Duration, error) {
+	t := getInt(a, "timeoutMs")
+	if t <= 0 {
+		t = def
+	}
+	if int64(t) > maxTimeoutMs {
+		return 0, fmt.Errorf("timeoutMs must be at most %d", maxTimeoutMs)
+	}
+	return time.Duration(t) * time.Millisecond, nil
+}
+
 func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 	s := m.sess
 	id := 0
@@ -567,21 +583,29 @@ func (m *mcpServer) call(name string, a map[string]any) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("headers: %w", err)
 		}
-		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), headers, getStr(a, "body"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
+		timeout, err := timeoutArg(a, 15000)
+		if err != nil {
+			return "", err
+		}
+		return s.DoRequest(getStr(a, "url"), getStr(a, "method"), headers, getStr(a, "body"), timeout)
 	case "request_from_files":
-		return s.DoRequestFromFiles(getStr(a, "url"), getStr(a, "method"), getStr(a, "headers_file"), getStr(a, "body_file"), time.Duration(getInt(a, "timeoutMs"))*time.Millisecond)
+		timeout, err := timeoutArg(a, 15000)
+		if err != nil {
+			return "", err
+		}
+		return s.DoRequestFromFiles(getStr(a, "url"), getStr(a, "method"), getStr(a, "headers_file"), getStr(a, "body_file"), timeout)
 	case "listen":
-		t := getInt(a, "timeoutMs")
-		if t == 0 {
-			t = 30000
+		timeout, err := timeoutArg(a, 30000)
+		if err != nil {
+			return "", err
 		}
-		return s.ListenWait(time.Duration(t) * time.Millisecond)
+		return s.ListenWait(timeout)
 	case "run_command":
-		t := getInt(a, "timeoutMs")
-		if t == 0 {
-			t = 30000
+		timeout, err := timeoutArg(a, 30000)
+		if err != nil {
+			return "", err
 		}
-		return s.RunCommand(getStr(a, "command"), time.Duration(t)*time.Millisecond)
+		return s.RunCommand(getStr(a, "command"), timeout)
 	case "run":
 		return s.stepOf(id, "run", getBool(a, "locals"))
 	case "run_to_line":
