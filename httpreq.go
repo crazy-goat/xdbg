@@ -22,7 +22,7 @@ import (
 // Xdebug engine connection on the listener. With several sessions it also
 // returns when a session pauses at a breakpoint after that connection (see
 // acceptAttempt.ready). When no breakpoints are set, the
-// script runs to completion. When breakpoints are set, the session pauses at
+// script runs to completion, unless it stops. When breakpoints are set, the session pauses at
 // script start with breakpoints applied — call run/step to drive, and
 // stop/detach when done so the HTTP request can finish.
 //
@@ -79,8 +79,8 @@ func (s *session) doAndWait(callCtx context.Context, req *http.Request, timeout 
 		return "", err
 	}
 
-	// adopt() already auto-ran when there were no breakpoints; the session
-	// is done. Otherwise the engine is paused at the start of the script
+	// adopt() already auto-ran when there were no breakpoints; the script
+	// ended, still runs, or is paused where it stopped. Otherwise the engine is paused at the start of the script
 	// (state="started") with breakpoints applied — return without detaching
 	// so the caller can drive: run / step_* / eval / …
 	c, state, output := s.outcome(attempt, false)
@@ -194,8 +194,8 @@ func (s *session) requestErrorUnlessReady(ctx context.Context, attempt *acceptAt
 
 // DoRequest fires an arbitrary HTTP request (method/headers/body) at the app,
 // then waits for the resulting Xdebug engine connection and applies breakpoints
-// (done in adopt). With no breakpoints, the script runs to completion. With
-// breakpoints, the session pauses at script start until the caller drives it.
+// (done in adopt). With no breakpoints, the script runs to completion, unless it
+// stops. With breakpoints, the session pauses at script start until the caller drives it.
 //
 // Because the container has xdebug.start_with_request=yes, any request makes
 // php-fpm dial the DBGp port. The request is sent in a goroutine — it blocks at

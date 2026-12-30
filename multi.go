@@ -713,7 +713,7 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 	if c.live() {
 		c.conn.SetDeadline(time.Time{}) //nolint:errcheck // fails only on a closed connection
 		// autoRun reports the stop itself, after it has set the queued
-		// breakpoints. Without breakpoints the run only finishes the script.
+		// breakpoints.
 		c.quiet.Store(noBreakpoints || othersActive)
 		if replace {
 			s.startReader(c, previous)
@@ -726,7 +726,7 @@ func (s *session) publishLocked(p pendingConn, attempt *acceptAttempt) func() {
 			c.state = "running"
 			c.mu.Unlock()
 			c.seqMu.refuse(errScriptRunning)
-			return func() { s.autoRun(c, attempt, noBreakpoints) }
+			return func() { s.autoRun(c, attempt) }
 		}
 		// A new paused session is more useful than a finished one.
 		if !replace && s.cur.currentState() == "stopping" {
@@ -777,20 +777,18 @@ func (s *session) settleAdoptLocked(c *engineConn, attempt *acceptAttempt) {
 	s.signalReadyLocked()
 }
 
-// autoRun runs the script of a new connection. Without breakpoints it runs the
-// script to its end and drops the connection, so the request isn't left
-// blocked, also for external requests (browser, curl) that no one drives
-// explicitly: after `run` the engine reaches "stopping" (script done) and waits
-// for one more command before it releases the connection — `stop` lets the
-// request return. With breakpoints the session stays when it stops at one. A
-// script that started without breakpoints also stays at a stop when a
-// breakpoint was set during the run, so that the breakpoint takes effect in
-// this session, or when pause caused the stop.
+// autoRun runs the script of a new connection: one without breakpoints, or one
+// that joins while other sessions exist. When the script ends, autoRun drops the
+// connection, so the request isn't left blocked, also for external requests
+// (browser, curl) that no one drives explicitly: after `run` the engine reaches
+// "stopping" (script done) and waits for one more command before it releases the
+// connection — `stop` lets the request return. When the script stops, for
+// example at a breakpoint or at xdebug_break(), the session stays.
 //
 // The run has no deadline: the script can take any time, and a connection that
 // xdbg closed would hide its end. The call that waits for the connection ends at
 // its own limit and reports the script as running.
-func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints bool) {
+func (s *session) autoRun(c *engineConn, attempt *acceptAttempt) {
 	if attempt != nil {
 		// A handshake that ended late leaves the script a short time to finish.
 		limit := time.AfterFunc(max(time.Until(attempt.deadline), commandExitGrace), func() {
@@ -809,7 +807,7 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 	case r != nil && r.Status == "stopping":
 		c.send("stop", "", s.handshakeTimeout) //nolint:errcheck // best-effort stop
 		s.dropConn(c)
-	case err != nil || r.Status != "break" || noBreakpoints && !s.keepStop(c):
+	case err != nil || r.Status != "break":
 		if err != nil {
 			log.Printf("session %d: %v", c.id, err)
 		}
@@ -822,19 +820,6 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt, noBreakpoints b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.settleAdoptLocked(c, attempt)
-}
-
-// keepStop reports whether autoRun keeps c at its stop although the script
-// started without breakpoints: a breakpoint waits for the session, or pause
-// caused the stop. A breakpoint that was set during the run is in the pending
-// list, and applyQueued sets it in c before the stop is reported.
-func (s *session) keepStop(c *engineConn) bool {
-	if c.pauseCalls.Load() > 0 {
-		return true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.pending) > 0
 }
 
 // --- pause events -----------------------------------------------------------

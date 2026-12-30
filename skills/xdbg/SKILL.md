@@ -218,7 +218,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
    ```json
    {"timeoutMs": 60000}
    ```
-   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), `state=break` (no breakpoints were set at the start; the script stopped and xdbg keeps the session), or the error `no engine connected within <timeout>`.
+   The tool returns when the engine connects, with one of these results: `state=started` (breakpoints are set; the script is paused at its first line), `state=no session` (no breakpoints were set; the script ran to completion, unless a line after the status says otherwise), `state=running` (no breakpoints were set; the script still runs), `state=break` (no breakpoints were set at the start; the script stopped, for example at `xdebug_break()`, and the session stays paused), or the error `no engine connected within <timeout>`.
 5. **Start the command while `listen` waits** — the user starts it in another terminal, or you start it from a separate, parallel shell tool call if your client supports concurrent calls. An MCP client may serialize calls, so do not rely on another xdbg tool answering while `listen` waits:
    ```bash
    docker compose exec -T worker php bin/console messenger:consume async --limit=1
@@ -231,7 +231,7 @@ User says: *"The `worker` container runs `php bin/console messenger:consume asyn
 ### `listen` blocks until the engine connects
 
 `listen` returns only when Xdebug connects or when `timeoutMs` ends.
-If no breakpoints are queued, the script runs to completion and `listen` returns `state=no session`. See [Scripts without breakpoints](#scripts-without-breakpoints).
+If no breakpoints are queued and the script does not stop, it runs to completion and `listen` returns `state=no session`. See [Scripts without breakpoints](#scripts-without-breakpoints).
 
 If `listen` returns `no engine connected`, or `run` ends with `state=stopping` without a break:
 - The command ran to completion without hitting the breakpoint (wrong line, wrong file).
@@ -267,10 +267,12 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
   reply of `stop` or `detach` is not an error. The session has ended. Check the
   effects of the script before you run it again.
 - At a stop of such a script, for example at `xdebug_break()`, xdbg keeps the
-  session when a breakpoint was set during the run or when `pause` caused the
-  stop. The request or command stays blocked until you continue or end the
-  session. Drive it with `run` or a step, and end it with `stop` or `detach`.
-  Without a breakpoint and without pause, xdbg drops the session at the stop.
+  session paused. The reply has the location
+  (`session paused at <file>:<line>`, or `state=break`). `pause` and a
+  breakpoint set during the run stop the script in the same way. The request or
+  command stays blocked until you continue or end the session. Drive it with
+  `run` or a step, and end it with `stop` or `detach`. If no call waits,
+  `status` shows the stop.
 
 ## Sub-requests and parallel processes (several sessions)
 
