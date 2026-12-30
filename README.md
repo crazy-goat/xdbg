@@ -1037,6 +1037,9 @@ Like `xdbg_request`, this tool supports a `Host` override and returns HTTP clien
 It handles a finished or failed request in the same way as `xdbg_request`.
 With breakpoints set, it returns `request fired; session paused at script start — call run/step to drive` (call `xdbg_run` to reach the first breakpoint); without breakpoints it returns `request fired; script ran to completion`, or one of the other results in [Scripts without breakpoints](#scripts-without-breakpoints).
 It reads headers and body from disk once, at call time.
+Each file must be a regular file, or a symlink to one. A FIFO, a directory or a device returns an error. Do not use process substitution such as `<(...)` or `/dev/stdin`. They do not give xdbg a regular file with your data, so the call returns an error.
+The limit is 1 MiB (1048576 bytes) for `headers_file` and 100 MiB (104857600 bytes) for `body_file`. The error names the argument, for example `body_file: not a regular file`.
+xdbg checks both files before it opens the DBGp port and before it sends the request.
 Use files to keep sensitive header values (JWT tokens, cookies, API keys) out of the chat and tool arguments.
 xdbg uses the two paths as written and does not expand `~` or `$HOME`, so give full paths.
 Keep these files in a private directory below your home directory (mode 700, files 600), and delete them after the call.
