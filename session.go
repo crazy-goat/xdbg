@@ -2706,7 +2706,7 @@ func (s *session) runShell(callCtx context.Context, cmd string) (string, error) 
 	if cmd == "" {
 		return "", fmt.Errorf("command not configured (pass the relevant --xdebug-*-cmd flag)")
 	}
-	if s.containerExec == "" {
+	if strings.TrimSpace(s.containerExec) == "" {
 		return "", errNoContainerExec
 	}
 	if err := s.startCommand(); err != nil {
@@ -3067,7 +3067,7 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 	if command == "" {
 		return "", fmt.Errorf("command required")
 	}
-	if s.containerExec == "" {
+	if strings.TrimSpace(s.containerExec) == "" {
 		return "", errNoContainerExec
 	}
 	if timeout <= 0 {

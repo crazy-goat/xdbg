@@ -138,7 +138,7 @@ func TestRunCommandValidation(t *testing.T) {
 }
 
 // TestContainerToolsNeedContainerExec checks that no tool runs its command on
-// the host when the prefix is empty.
+// the host when the prefix is empty or has only spaces.
 func TestContainerToolsNeedContainerExec(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	s := newSession("/l", "/d")
@@ -146,14 +146,17 @@ func TestContainerToolsNeedContainerExec(t *testing.T) {
 	touch := "touch '" + marker + "'"
 	s.enableCmd, s.disableCmd, s.statusCmd = touch, touch, touch
 	m := newMCP(s)
-	for _, tool := range []string{"container_enable", "container_disable", "container_status", "run_command"} {
-		args := map[string]any{}
-		if tool == "run_command" {
-			args["command"] = touch
-		}
-		out, err := m.call(context.Background(), tool, args)
-		if out != "" || !errors.Is(err, errNoContainerExec) {
-			t.Errorf("%s = %q, %v; want error %q", tool, out, err, errNoContainerExec)
+	for _, prefix := range []string{"", "  "} {
+		s.containerExec = prefix
+		for _, tool := range []string{"container_enable", "container_disable", "container_status", "run_command"} {
+			args := map[string]any{}
+			if tool == "run_command" {
+				args["command"] = touch
+			}
+			out, err := m.call(context.Background(), tool, args)
+			if out != "" || !errors.Is(err, errNoContainerExec) {
+				t.Errorf("%s with the prefix %q = %q, %v; want error %q", tool, prefix, out, err, errNoContainerExec)
+			}
 		}
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
