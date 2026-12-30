@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- When `stop` or `detach` ends a session, a pending `run` or step call now says so. Before, it returned a raw network error, for example `use of closed network connection` (#207)
+
 ## [0.8.0] - 2026-12-30
 
 ### Changed

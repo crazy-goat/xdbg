@@ -683,3 +683,40 @@ func TestStdoutOfEarlyReturnInStopAndDetach(t *testing.T) {
 		}
 	}
 }
+
+// The caller ended the session, so the pending call must not report a network
+// failure (#207).
+func TestPendingCallSaysThatTheSessionWasEnded(t *testing.T) {
+	for _, tc := range endCommands {
+		for _, cmd := range []string{"run", "step_over"} {
+			for _, answered := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s %s answered=%t", tc.name, cmd, answered), func(t *testing.T) {
+					s, eng := newCaptureSession(t)
+					pending := make(chan error, 1)
+					go func() {
+						_, err := s.step(cmd, false)
+						pending <- err
+					}()
+					eng.readCmd()
+					ended := callAsync(func() (string, error) { return tc.end(s, 0) })
+					_, tx := eng.readCmd()
+					if answered {
+						eng.send(xmlProlog + withTx(`<response command="`+tc.name+`" status="stopped"/>`, tx))
+					}
+					if got := await(t, ended); !strings.HasPrefix(got, tc.done) {
+						t.Fatalf("%s = %q; want %q first", tc.name, got, tc.done)
+					}
+					select {
+					case err := <-pending:
+						if err == nil || !strings.Contains(err.Error(), "stop or detach ended the session") ||
+							strings.Contains(err.Error(), "closed network connection") {
+							t.Fatalf("pending %s = %v; want that stop or detach ended the session", cmd, err)
+						}
+					case <-time.After(10 * time.Second):
+						t.Fatalf("pending %s did not return", cmd)
+					}
+				})
+			}
+		}
+	}
+}
