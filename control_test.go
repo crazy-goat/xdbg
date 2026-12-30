@@ -37,6 +37,28 @@ func within(t *testing.T, ch <-chan string) string {
 	}
 }
 
+// A command that has no limit of its own still ends when the engine stops
+// reading: the write has a limit, and the failed write drops the connection
+// (#222).
+func TestCommandWriteHasALimit(t *testing.T) {
+	s, _ := newActivePipe(t)
+	s.cur.state = "break"
+	old := writeTimeout
+	writeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = old })
+	start := time.Now()
+	out, err := s.Eval("1")
+	if err == nil || !strings.Contains(err.Error(), "the engine did not read it") {
+		t.Fatalf("eval = %q, %v; want an error that the engine did not read it", out, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("eval waited %s; want it to end near the write limit", d)
+	}
+	if s.current().live() {
+		t.Error("the connection is still live, so the next command waits again")
+	}
+}
+
 // TestStopAndDetachShowTheEngineError covers an engine that answers the
 // control command with an error: the caller sees the reason on a second line,
 // and the first line stays the same (#223).
@@ -221,6 +243,7 @@ func TestLateLockKeepsConnection(t *testing.T) {
 		_, _, err := c.send("break", "", timeout)
 		return "", err
 	})
+	start := time.Now()
 	time.Sleep(timeout - 10*time.Millisecond)
 	// Read the rest of the eval only.
 	for b := []byte{1}; b[0] != 0; {
@@ -231,8 +254,29 @@ func TestLateLockKeepsConnection(t *testing.T) {
 	if got, want := within(t, sent), "error: break: not sent within 400ms"; !strings.HasPrefix(got, want) {
 		t.Errorf("pause = %q; want the prefix %q", got, want)
 	}
+	// The wait for the lock and the write share one limit.
+	if d := time.Since(start); d > timeout+250*time.Millisecond {
+		t.Errorf("pause took %s; want about %s", d, timeout)
+	}
 	if !c.live() {
 		t.Error("the connection was dropped")
+	}
+}
+
+// The late reply to a pause that timed out does not count as a skipped packet
+// of the pending run (#222).
+func TestLatePauseReplyIsNotSkipped(t *testing.T) {
+	s, eng, runTx, run := startRun(t)
+	paused := callAsync(func() (string, error) { return s.step("break", false) })
+	_, tx := eng.readCmd()
+	if got, want := within(t, paused), "error: break: no response within 500ms"; got != want {
+		t.Fatalf("pause = %q; want %q", got, want)
+	}
+	eng.send(xmlProlog + withTx(`<response command="break" success="1"/>`, tx))
+	eng.flood(maxSkippedPackets - 1)
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, runTx))
+	if got := within(t, run); !strings.HasPrefix(got, "state=stopping") {
+		t.Errorf("run = %q; want its own reply", got)
 	}
 }
 
