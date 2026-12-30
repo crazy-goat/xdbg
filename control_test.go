@@ -37,6 +37,25 @@ func within(t *testing.T, ch <-chan string) string {
 	}
 }
 
+// A command that has no limit of its own still ends when the engine stops
+// reading: the write has a limit, and the failed write drops the connection
+// (#222).
+func TestCommandWriteHasALimit(t *testing.T) {
+	s, _ := newActivePipe(t)
+	s.cur.state = "break"
+	old := writeTimeout
+	writeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = old })
+	start := time.Now()
+	out, err := s.Eval("1")
+	if err == nil || !strings.Contains(err.Error(), "the engine did not read it") {
+		t.Fatalf("eval = %q, %v; want an error that the engine did not read it", out, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("eval waited %s; want it to end near the write limit", d)
+	}
+}
+
 // TestStopAndDetachShowTheEngineError covers an engine that answers the
 // control command with an error: the caller sees the reason on a second line,
 // and the first line stays the same (#223).

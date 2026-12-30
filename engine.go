@@ -111,6 +111,10 @@ type engineConn struct {
 	rmu     sync.Mutex
 	reading bool            // the reader goroutine serves this connection
 	waiters map[int]*waiter // transaction_id -> waiting command
+	// timedOut holds the ids of control commands that timed out without a
+	// reply: one can still arrive, and it must not count as a skipped packet
+	// of the pending run (#222). Guarded by rmu.
+	timedOut map[int]struct{}
 	// contTx is the continuation command that has no reply yet, 0 if none. The
 	// state is "running" while its waiter is registered, and "unknown" after the
 	// command failed without its reply (skipped-packet limit or malformed
@@ -662,13 +666,13 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 	if args != "" {
 		line += " " + args
 	}
+	limit := writeTimeout
 	if timeout > 0 {
-		_ = c.conn.SetWriteDeadline(deadline)
+		limit = timeout
 	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(limit))
 	n, werr := c.conn.Write([]byte(line + "\x00"))
-	if timeout > 0 {
-		_ = c.conn.SetWriteDeadline(time.Time{})
-	}
+	_ = c.conn.SetWriteDeadline(time.Time{})
 	c.wmu.Unlock()
 	if werr != nil {
 		c.removeWaiter(tx, w)
@@ -676,8 +680,8 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 			c.endContinuation() // never sent
 		}
 		close(w.done)
-		if timeout > 0 && n == 0 && errors.Is(werr, os.ErrDeadlineExceeded) {
-			return nil, "", fmt.Errorf("%s: %w within %s: the engine did not read it", name, errNotSent, timeout)
+		if n == 0 && errors.Is(werr, os.ErrDeadlineExceeded) {
+			return nil, "", fmt.Errorf("%s: %w within %s: the engine did not read it", name, errNotSent, limit)
 		}
 		c.s.dropConn(c)
 		return nil, "", werr
@@ -702,6 +706,9 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 		}
 		return c.finishRead(name, strconv.Itoa(tx), res)
 	case <-timeoutCh:
+		// The reply can still arrive: keep the id, so it is dropped instead of
+		// counting against the pending run (#222).
+		c.forgetReply(tx)
 		return nil, "", fmt.Errorf("%s: no response within %s", name, timeout)
 	}
 }
@@ -800,10 +807,18 @@ func (c *engineConn) startReader() {
 // returns without failing the waiting commands, so fail them here with a
 // connection-closed error: a command such as a timeout-less run must not block
 // forever.
+//
+// writeTimeout limits one write when the command has no limit of its own: an
+// engine that stopped reading must not hold the call until stop, detach or the
+// end of the connection (#222). A failed write drops the connection, so the
+// limit only decides when that happens.
+var writeTimeout = 30 * time.Second
+
 func (c *engineConn) abandonReader() {
 	c.rmu.Lock()
 	previous := c.waiters
 	c.waiters = nil
+	c.timedOut = nil
 	c.reading = false
 	c.setContLocked(0, nil)
 	c.rmu.Unlock()
@@ -844,6 +859,12 @@ func (c *engineConn) readLoop(r *bufio.Reader, out *stdoutBuffer) {
 				continue
 			}
 		}
+		if resp.XMLName.Local == "response" && c.takeLateReply(resp.TransactionID) {
+			// The reply to a control command that timed out: the pending run
+			// skipped nothing (#222).
+			log.Printf("dropping the late reply to %s, which timed out", resp.TransactionID)
+			continue
+		}
 		log.Printf("dropping DBGp packet while waiting: <%s transaction_id=%q>", resp.XMLName.Local, resp.TransactionID)
 		// A delivered response does not reach this line; every dropped packet counts.
 		c.countSkipped()
@@ -871,6 +892,33 @@ func (c *engineConn) deliverResponse(txStr, xmlStr string) bool {
 	}
 	deliver(w, readResult{xml: xmlStr})
 	return true
+}
+
+// forgetReply records tx as a reply that is no longer wanted, so that a late
+// one is dropped without counting against the pending commands (#222).
+func (c *engineConn) forgetReply(tx int) {
+	c.rmu.Lock()
+	if c.reading {
+		if c.timedOut == nil {
+			c.timedOut = make(map[int]struct{})
+		}
+		c.timedOut[tx] = struct{}{}
+	}
+	c.rmu.Unlock()
+}
+
+// takeLateReply reports whether tx belongs to a command that timed out, and
+// removes it: the reply it waited for is here at last.
+func (c *engineConn) takeLateReply(txStr string) bool {
+	tx, err := strconv.Atoi(txStr)
+	if err != nil {
+		return false
+	}
+	c.rmu.Lock()
+	_, ok := c.timedOut[tx]
+	delete(c.timedOut, tx)
+	c.rmu.Unlock()
+	return ok
 }
 
 // countSkipped counts one dropped packet against every pending command and
