@@ -309,6 +309,22 @@ func TestBreakpointQueuedWhenSessionEndsDuringSet(t *testing.T) {
 	}
 }
 
+// The reader of a connection ends a moment before the connection leaves the
+// registry. A set in between is queued too (#239).
+func TestBreakpointQueuedWhenReaderEndedBeforeDrop(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	s.cur.rmu.Lock()
+	s.cur.reading = false
+	s.cur.rmu.Unlock()
+	out, err := s.SetBreakpoint(bp{file: "a.php", line: 9})
+	if err != nil || !strings.HasPrefix(out, "breakpoint queued q1 ") {
+		t.Fatalf("SetBreakpoint = %q, %v; want a queued breakpoint", out, err)
+	}
+	if len(s.pending) != 1 {
+		t.Fatalf("pending = %+v; want q1 queued", s.pending)
+	}
+}
+
 // Nobody gets the gate of a session that runs on its own between its stop and
 // its queued breakpoints.
 func TestAutoRunHoldsTheGateForQueuedBreakpoints(t *testing.T) {

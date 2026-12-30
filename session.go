@@ -1312,7 +1312,7 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		tried[c] = true
 		registered := c.live() && slices.Contains(s.liveConnsLocked(), c)
 		switch {
-		case errors.Is(err, errNoSession) && !registered:
+		case errors.Is(err, errNoSession):
 			// The connection ended during the attempt, for example when
 			// autoRun dropped a script without breakpoints at its stop
 			// while this set waited for the gate. Nothing was sent, so
