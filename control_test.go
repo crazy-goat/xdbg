@@ -240,6 +240,7 @@ func TestLateLockKeepsConnection(t *testing.T) {
 		_, _, err := c.send("break", "", timeout)
 		return "", err
 	})
+	start := time.Now()
 	time.Sleep(timeout - 10*time.Millisecond)
 	// Read the rest of the eval only.
 	for b := []byte{1}; b[0] != 0; {
@@ -250,8 +251,29 @@ func TestLateLockKeepsConnection(t *testing.T) {
 	if got, want := within(t, sent), "error: break: not sent within 400ms"; !strings.HasPrefix(got, want) {
 		t.Errorf("pause = %q; want the prefix %q", got, want)
 	}
+	// The wait for the lock and the write share one limit.
+	if d := time.Since(start); d > timeout+250*time.Millisecond {
+		t.Errorf("pause took %s; want about %s", d, timeout)
+	}
 	if !c.live() {
 		t.Error("the connection was dropped")
+	}
+}
+
+// The late reply to a pause that timed out does not count as a skipped packet
+// of the pending run (#222).
+func TestLatePauseReplyIsNotSkipped(t *testing.T) {
+	s, eng, runTx, run := startRun(t)
+	paused := callAsync(func() (string, error) { return s.step("break", false) })
+	_, tx := eng.readCmd()
+	if got, want := within(t, paused), "error: break: no response within 500ms"; got != want {
+		t.Fatalf("pause = %q; want %q", got, want)
+	}
+	eng.send(xmlProlog + withTx(`<response command="break" success="1"/>`, tx))
+	eng.flood(maxSkippedPackets - 1)
+	eng.send(xmlProlog + withTx(`<response command="run" status="stopping"/>`, runTx))
+	if got := within(t, run); !strings.HasPrefix(got, "state=stopping") {
+		t.Errorf("run = %q; want its own reply", got)
 	}
 }
 

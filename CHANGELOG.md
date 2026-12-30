@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- A command without its own time limit, for example `eval` or `run`, now returns an error when the engine does not read it for 30 s. Before, the call waited until `stop`, `detach` or the end of the connection. The wait for the reply still has no limit (#222)
+- A late reply to a `pause` that timed out no longer counts as a skipped packet of the pending run (#222)
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
@@ -19,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A tool now returns an error when a required argument is missing or `null`, and the tool does nothing. Before, xdbg read a missing argument as an empty value: `property_set` without `value` set the variable to an empty string (#242)
 
 ### Fixed
-- A command that has no limit of its own now ends when the engine stops reading: the write has a limit of 30 s, and a late reply to a control command that timed out no longer counts as a skipped packet of the pending run (#222)
 - `listen` with a `timeoutMs` of 0 or less now uses the default 30000 ms, as `request`, `request_from_files` and `run_command` do. Before, a negative value ended the call at once (#212)
 - `context` and `property_get` now return an error for a negative `stackDepth`, and their schema has `minimum: 0`. Before, xdbg sent the value to the engine (#212)
 - A `timeoutMs` too large for the timer now returns an error. Before, the duration overflowed and could become negative (#212)

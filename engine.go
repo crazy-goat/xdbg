@@ -625,13 +625,19 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 	return &r, xmlStr, r.err(name)
 }
 
+// writeTimeout limits one write of a command that has no limit of its own: an
+// engine that stopped reading must not hold the call until stop, detach or the
+// end of the connection. It does not limit the wait for the reply.
+var writeTimeout = 30 * time.Second
+
 // send sends one DBGp command on this connection and waits for its reply,
 // without taking seqMu: the caller holds it, or sends a control command. The
 // check that the connection still reads is atomic with the waiter registration.
 // A non-zero timeout (a control command) is one limit for the wait for the write
-// lock, the write and the wait for the reply together. A write of such a command
-// that timed out without a byte leaves the stream intact. Any other failed write
-// can leave a part of the command in it, so it drops the connection.
+// lock, the write and the wait for the reply together. Without a timeout, only
+// the write has a limit, writeTimeout. A write that timed out without a byte
+// leaves the stream intact. Any other failed write can leave a part of the
+// command in it, so it drops the connection.
 func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, string, error) {
 	if !c.live() {
 		return nil, "", errNoSession
@@ -666,11 +672,12 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 	if args != "" {
 		line += " " + args
 	}
-	limit := writeTimeout
-	if timeout > 0 {
-		limit = timeout
+	// deadline includes the wait for the write lock.
+	limit, writeEnd := timeout, deadline
+	if timeout <= 0 {
+		limit, writeEnd = writeTimeout, time.Now().Add(writeTimeout)
 	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(limit))
+	_ = c.conn.SetWriteDeadline(writeEnd)
 	n, werr := c.conn.Write([]byte(line + "\x00"))
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	c.wmu.Unlock()
@@ -807,13 +814,6 @@ func (c *engineConn) startReader() {
 // returns without failing the waiting commands, so fail them here with a
 // connection-closed error: a command such as a timeout-less run must not block
 // forever.
-//
-// writeTimeout limits one write when the command has no limit of its own: an
-// engine that stopped reading must not hold the call until stop, detach or the
-// end of the connection (#222). A failed write drops the connection, so the
-// limit only decides when that happens.
-var writeTimeout = 30 * time.Second
-
 func (c *engineConn) abandonReader() {
 	c.rmu.Lock()
 	previous := c.waiters
