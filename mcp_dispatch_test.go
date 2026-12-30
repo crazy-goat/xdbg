@@ -442,3 +442,63 @@ func TestArgumentTypeOwnTexts(t *testing.T) {
 		}
 	}
 }
+
+func TestTimeoutMsUsesDefaultAndRefusesOverflow(t *testing.T) {
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"listen", map[string]any{"timeoutMs": 1e16}},
+		{"request", map[string]any{"url": "http://127.0.0.1:1", "timeoutMs": 1e16}},
+		{"request_from_files", map[string]any{"url": "http://127.0.0.1:1", "timeoutMs": "9223372036854775807"}},
+		{"run_command", map[string]any{"command": "x", "timeoutMs": 1e16}},
+	} {
+		t.Run(c.tool, func(t *testing.T) {
+			s := newSession("/l", "/d")
+			s.dbgAddr = "127.0.0.1:0"
+			_, err := newMCP(s).call(c.tool, c.args)
+			if err == nil || !strings.Contains(err.Error(), "timeoutMs must be at most 9223372036854") {
+				t.Fatalf("err = %v, want a timeoutMs range error", err)
+			}
+			if addr := listenerAddr(s); addr != "" {
+				t.Fatalf("a refused call opened listener %s", addr)
+			}
+		})
+	}
+
+	// A negative timeoutMs in listen must use the default, not end at once.
+	t.Run("listen negative", func(t *testing.T) {
+		s := newSession("/l", "/d")
+		s.dbgAddr = "127.0.0.1:0"
+		if _, err := s.SetBreakpoint(bp{file: "a.php", line: 3}); err != nil {
+			t.Fatal(err)
+		}
+		requireConnected := slowEngine(t, s, 0, 1)
+		out, err := newMCP(s).call("listen", map[string]any{"timeoutMs": -1.0})
+		requireConnected()
+		if err != nil {
+			t.Fatalf("listen = %v; a negative timeoutMs must use the default", err)
+		}
+		if !strings.Contains(out, "state=started") {
+			t.Fatalf("listen = %q, want an adopted paused session", out)
+		}
+	})
+}
+
+func TestCallRejectsNegativeStackDepth(t *testing.T) {
+	s, _ := newActiveSession(t, "break")
+	m := newMCP(s)
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"context", map[string]any{"stackDepth": -1.0}},
+		{"context", map[string]any{"stackDepth": "-1"}},
+		{"property_get", map[string]any{"name": "$x", "stackDepth": -1.0}},
+	} {
+		_, err := m.call(c.tool, c.args)
+		if err == nil || err.Error() != "stackDepth must be 0 or more" {
+			t.Errorf("%s %v: err = %v, want stackDepth must be 0 or more", c.tool, c.args, err)
+		}
+	}
+}

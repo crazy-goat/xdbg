@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A tool now returns an error when a required argument is missing or `null`, and the tool does nothing. Before, xdbg read a missing argument as an empty value: `property_set` without `value` set the variable to an empty string (#242)
 
 ### Fixed
+- `listen` with a `timeoutMs` of 0 or less now uses the default 30000 ms, as `request`, `request_from_files` and `run_command` do. Before, a negative value ended the call at once (#212)
+- `context` and `property_get` now return an error for a negative `stackDepth`, and their schema has `minimum: 0`. Before, xdbg sent the value to the engine (#212)
+- A `timeoutMs` too large for the timer now returns an error. Before, the duration overflowed and could become negative (#212)
 - `stop` and `detach` now show the error of the engine on a second line when the engine answers with one. Before, xdbg only wrote the error to its log. xdbg ends the session in both cases. The first line stays `stopped` or `detached` (#223)
 - xdbg now keeps the session of a script that started without breakpoints at a stop when a breakpoint was set during the run, for example when the script stops at `xdebug_break()`, and when `pause` caused the stop. The breakpoint is set in that session. Before, xdbg dropped the session at that stop and the breakpoint waited for the next session. The `note:` text of the set reply changed (#227)
 - A breakpoint that is set exactly when a script without breakpoints stops is now queued for the next session. Before, `set_breakpoint` returned `no active session` and the breakpoint was lost, so you had to set it again (#239)
