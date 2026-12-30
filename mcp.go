@@ -51,7 +51,7 @@ type mcpServer struct {
 
 	// calls cancels a live tool call, by the key of its request id.
 	callMu sync.Mutex
-	calls  map[string]context.CancelFunc
+	calls  map[string]context.CancelCauseFunc
 }
 
 func obj(props map[string]any, required ...string) map[string]any {

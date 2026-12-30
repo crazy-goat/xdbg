@@ -230,14 +230,16 @@ func (s *session) attach(ctx context.Context, a *acceptAttempt, portWait time.Du
 		if ctx.Err() != nil {
 			return s.waitError()
 		}
-		// Not Lock: the holder can wait long for the port, and a cancel must
-		// end this call meanwhile.
-		if !s.openMu.TryLock() {
-			if !first {
-				return errors.New("another call is opening it")
+		if first {
+			// The holder can wait long for the port, and a cancel must end
+			// this call meanwhile.
+			select {
+			case s.openMu <- struct{}{}:
+			case <-ctx.Done():
+				return s.waitError()
 			}
-			time.Sleep(20 * time.Millisecond)
-			continue
+		} else if !s.openMu.LockWithin(0) {
+			return errors.New("another call is opening it")
 		}
 		s.mu.Lock()
 		if first && s.maxSessions > 1 {
@@ -907,8 +909,9 @@ func (s *session) watchPauses(c *engineConn, since int) *acceptAttempt {
 // goroutine that runs body owns the gate; after an early return it keeps the
 // result in c.lastRun for status. early reports that case: the output of the
 // script then stays buffered for the next result of c. The cancel of the call
-// of ctx returns early too, with errCancelled.
-func (s *session) continuation(ctx context.Context, c *engineConn, unlock func(), since int, body func() (string, error)) (out string, early bool, err error) {
+// of ctx returns early too, with errCancelled. body asks cancelled before it
+// sends a command that moves the script.
+func (s *session) continuation(ctx context.Context, c *engineConn, unlock func(), since int, body func(cancelled func() bool) (string, error)) (out string, early bool, err error) {
 	type result struct {
 		out string
 		err error
@@ -924,10 +927,17 @@ func (s *session) continuation(ctx context.Context, c *engineConn, unlock func()
 	defer s.release(w)
 	answered := c.answered.Load()
 	done := make(chan result, 1)
-	abandoned := false // guarded by s.mu
+	abandoned := false    // guarded by s.mu
+	stillRunning := false // a result said that the script runs; guarded by s.mu
+	// After such a result, body sends its command also when a cancel comes.
+	cancelled := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !stillRunning && s.callCancelled(ctx)
+	}
 	go func() {
 		defer close(settled)
-		out, err := body()
+		out, err := body(cancelled)
 		unlock()
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -984,6 +994,11 @@ func (s *session) continuation(ctx context.Context, c *engineConn, unlock func()
 				c.claims--
 				c.awaited = true // the result says that it still runs
 				defer s.mu.Unlock()
+				// body may have seen the cancel already and sent nothing.
+				if s.callCancelled(ctx) {
+					return "", true, errCancelled
+				}
+				stillRunning = true
 				return fmt.Sprintf("session %d still running; %s\nsession %d can wait for session %d: run session %d until its script finishes, then call stop with session=%d",
 					c.id, s.pausedNoteLocked(w.conn), c.id, w.conn.id, w.conn.id, w.conn.id), true, nil
 			}

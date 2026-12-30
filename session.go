@@ -538,7 +538,7 @@ type session struct {
 	acceptAttempt *acceptAttempt              // the last call that waited for an engine of its own
 	waiting       map[*acceptAttempt]struct{} // every waiting call
 	joining       map[net.Conn]struct{}       // accepted, not yet published
-	openMu        sync.Mutex                  // serializes opening the listener
+	openMu        writeLock                   // serializes opening the listener
 	portBusy      bool                        // run or step could not open it last time; guarded by openMu
 	rejecting     atomic.Int64                // rejections that wait for <init>
 	// setupMu keeps pending as it is while a connection is set up: the setup
@@ -604,6 +604,7 @@ func newSession(localRoot, dockerRoot string) *session {
 		dockerRoot = path.Clean(dockerRoot)
 	}
 	s := &session{
+		openMu:      make(writeLock, 1),
 		ready:       make(chan struct{}),
 		localRoot:   localRoot,
 		dockerRoot:  dockerRoot,
@@ -2095,12 +2096,12 @@ func (s *session) stepOf(ctx context.Context, id int, cmd string, withLocals boo
 			out, err = withStdout(out, err, output.take())
 		}
 	}()
-	out, early, err = s.continuation(ctx, c, unlock, since, func() (string, error) {
+	out, early, err = s.continuation(ctx, c, unlock, since, func(cancelled func() bool) (string, error) {
 		// A stop that no run or step reported, such as a late reply, can have
 		// left a breakpoint queued.
 		notes := s.applyQueued(c)
 		// After the send, the command cannot be taken back.
-		if s.callCancelled(ctx) {
+		if cancelled() {
 			return "", errCancelled
 		}
 		r, _, err := c.send(cmd, "", 0)
@@ -2274,15 +2275,15 @@ func (s *session) runToLineOf(ctx context.Context, sessionID int, file string, l
 			out, err = withStdout(out, err, output.take())
 		}
 	}()
-	out, early, err = s.continuation(ctx, c, unlock, since, func() (string, error) {
-		return s.runToLineBody(ctx, c, cpath, line)
+	out, early, err = s.continuation(ctx, c, unlock, since, func(cancelled func() bool) (string, error) {
+		return s.runToLineBody(cancelled, c, cpath, line)
 	})
 	return out, err
 }
 
 // runToLineBody sends the commands of run_to_line. The caller holds c.seqMu for
 // writing.
-func (s *session) runToLineBody(ctx context.Context, c *engineConn, cpath string, line int) (string, error) {
+func (s *session) runToLineBody(cancelled func() bool, c *engineConn, cpath string, line int) (string, error) {
 	notes := s.applyQueued(c)
 	b := bp{file: cpath, line: line, temporary: true}
 	r, _, err := c.send("breakpoint_set", b.setArgs(), 0)
@@ -2291,7 +2292,7 @@ func (s *session) runToLineBody(ctx context.Context, c *engineConn, cpath string
 	}
 	id := r.ID
 	// A cancelled call does not resume the script, but it removes the breakpoint.
-	if s.callCancelled(ctx) {
+	if cancelled() {
 		err = errCancelled
 	} else {
 		r, _, err = c.send("run", "", 0)
@@ -3151,7 +3152,8 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 					break
 				}
 				s.mu.Lock()
-				if first := attempt.first; first != nil {
+				// outcome has done it already when first != c2.
+				if first := attempt.first; first != nil && first == c2 {
 					s.expectLocked(first)
 				}
 				s.mu.Unlock()

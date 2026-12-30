@@ -145,8 +145,9 @@ func newEngineConn(s *session, conn net.Conn) *engineConn {
 	return c
 }
 
-// writeLock is a mutex that can be waited for with a limit. A write can block
-// for as long as the engine does not read, and a control command must not.
+// writeLock is a mutex that can be waited for with a limit or with a channel,
+// such as the end of a context. A write can block for as long as the engine
+// does not read, and a control command must not. session.openMu is one too.
 type writeLock chan struct{}
 
 func (l writeLock) Lock() { l <- struct{}{} }

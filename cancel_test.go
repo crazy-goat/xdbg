@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -198,6 +199,8 @@ func TestCancelRightAfterTheCall(t *testing.T) {
 
 func TestCancelDuringHandshake(t *testing.T) {
 	s := newMultiSession(t, 1, false)
+	// The setup must not end by itself and close the connection.
+	s.handshakeTimeout, s.setupStepTimeout = time.Minute, time.Minute
 	c := newClient(t, s)
 	c.call("1", "listen", `{"timeoutMs":60000}`)
 	engine := initOnly(t, waitListener(t, s))
@@ -335,6 +338,8 @@ func TestCancelRunCommandAfterConnection(t *testing.T) {
 			waitFor(t, "the command", started)
 			e := dialMulti(t, addr, "a.php")
 			run := e.next("run")
+			e.output("script words\n")
+			waitFor(t, "the output", func() bool { return s.current().stdout.size() > 0 })
 			if scriptEnds {
 				// The call now waits for the end of the command.
 				e.finishScript(run)
@@ -351,6 +356,9 @@ func TestCancelRunCommandAfterConnection(t *testing.T) {
 			release()
 			waitCommand(s)
 			got := s.Status()
+			if strings.Contains(got, "--- stdout") {
+				t.Errorf("status = %q; want the output of the command only", got)
+			}
 			for _, want := range []string{"command_ended: job: completed", "| before", "| after"} {
 				if !strings.Contains(got, want) {
 					t.Errorf("status = %q; want %q", got, want)
@@ -503,4 +511,283 @@ func TestCancelWithReusedID(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.want("5")
+}
+
+// An early return is no cancel: the run of run_to_line must still go out.
+func TestEarlyReturnStillSendsRun(t *testing.T) {
+	s, a, b := twoSessions(t)
+	c := newClient(t, s)
+	c.call("1", "run", `{"session":2}`)
+	runB := b.next("run")
+	a.hold.Store(true)
+	c.call("2", "run_to_line", `{"session":1,"file":"c.php","line":9}`)
+	set := a.next("breakpoint_set")
+	b.breakAt(runB, "b.php", "4")
+	// Session 2 has paused: both calls return, in any order.
+	await(t, c.responses)
+	await(t, c.responses)
+	c.waitDone(0)
+	a.reply(set, `<response command="breakpoint_set" id="70002"/>`)
+	a.next("run")
+}
+
+// A cancel while the call waits for a late connection of an ended command.
+func TestCancelAfterCommandEnd(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	s.containerExec = "true #"
+	c := newClient(t, s)
+	c.call("1", "run_command", `{"command":"x","timeoutMs":60000}`)
+	waitBlocked(t, "select", "awaitExit")
+	c.cancel("1")
+	c.waitDone(0)
+	wantPortFree(t, s, "")
+}
+
+// The same after the end of an HTTP request.
+func TestCancelAfterRequestEnd(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+	c := newClient(t, s)
+	c.call("1", "request", `{"url":"`+server.URL+`","timeoutMs":60000}`)
+	waitBlocked(t, "select", "awaitExit")
+	c.cancel("1")
+	c.waitDone(0)
+	wantPortFree(t, s, "")
+}
+
+// Another session ended the wait of run_command, so outcome has arranged the
+// report of the first one already. The cancel must not add a second report.
+func TestCancelReportsAScriptEndOnce(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	release, started := gatedCommand(t, s, 0)
+	c := newClient(t, s)
+	c.call("1", "run_command", `{"command":"job","timeoutMs":60000}`)
+	addr := waitListener(t, s)
+	waitFor(t, "the command", started)
+	e := dialMulti(t, addr, "a.php")
+	e.next("run")
+	s.mu.Lock()
+	attempt := s.acceptAttempt
+	first := attempt.first
+	s.dropConnLocked(first)
+	s.settleLocked(attempt, newEngineConn(s, nil), nil) // as another session
+	s.mu.Unlock()
+	waitFor(t, "the outcome", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return first.claims == 0
+	})
+	c.cancel("1")
+	c.waitDone(0)
+	release()
+	waitCommand(s)
+	if got := s.Status(); strings.Count(got, "ended: session 1") != 1 {
+		t.Fatalf("status = %q; want one report of session 1", got)
+	}
+}
+
+func TestCancelRunWithSeveralSessions(t *testing.T) {
+	s, a := pausedA(t, 3)
+	c := newClient(t, s)
+	c.call("1", "run", "{}")
+	run := a.next("run")
+	addr := waitListener(t, s)
+	c.cancel("1")
+	c.waitDone(0)
+	wantPortFree(t, s, addr)
+	// A listen call opens the port again for a sub-request.
+	c.call("2", "listen", `{"timeoutMs":60000}`)
+	b := dialMulti(t, waitListener(t, s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	if got := c.want("2"); !strings.Contains(got, "session 2 paused at /l/b.php:4") {
+		t.Fatalf("listen = %q", got)
+	}
+	a.breakAt(run, "a.php", "7")
+	// Session 2 is the active one now.
+	waitFor(t, "last_run of session 1", func() bool {
+		got, err := s.statusOf(1)
+		return err == nil && strings.Contains(got, "last_run: state=break location=/l/a.php:7")
+	})
+}
+
+// A cancel ends a call that waits for a busy port, and one that waits for that
+// call.
+func TestCancelAtBusyPort(t *testing.T) {
+	for _, limit := range []int{1, 3} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			holder, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = holder.Close() })
+			s := newMultiSession(t, limit, false)
+			s.dbgAddr = holder.Addr().String()
+			c := newClient(t, s)
+			c.call("1", "listen", `{"timeoutMs":60000}`)
+			waitFor(t, "the first call", func() bool { return len(s.openMu) == 1 })
+			c.call("2", "listen", `{"timeoutMs":60000}`)
+			waitBlocked(t, "select", "attach")
+			c.cancel("2")
+			c.waitDone(1)
+			c.cancel("1")
+			c.waitDone(0)
+			_ = holder.Close()
+			c.call("3", "listen", `{"timeoutMs":60000}`)
+			runScript(t, s, c, "3")
+		})
+	}
+}
+
+// A cancel before the command is sent keeps the unread last_run.
+func TestCancelKeepsLastRun(t *testing.T) {
+	s, c, _ := pausedClient(t)
+	conn := s.current()
+	conn.mu.Lock()
+	conn.lastRun = "unread"
+	conn.mu.Unlock()
+	conn.seqMu.Lock()
+	c.call("2", "run", "{}")
+	c.cancel("2")
+	c.send(`{"jsonrpc":"2.0","id":4,"method":"ping"}`)
+	c.want("4")
+	conn.seqMu.Unlock()
+	c.waitDone(0)
+	statusWith(t, s, "last_run: unread")
+}
+
+// listen with a session: a later status reports the end of the script.
+func TestCancelListenAfterConnection(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	c := newClient(t, s)
+	c.call("1", "listen", `{"timeoutMs":60000}`)
+	addr := waitListener(t, s)
+	e := dialMulti(t, addr, "a.php")
+	run := e.next("run")
+	c.cancel("1")
+	c.waitDone(0)
+	wantPortFree(t, s, addr)
+	e.finishScript(run)
+	statusWith(t, s, completedReport)
+}
+
+// A session that no call waited for: the cancelled run must still arrange the
+// report of its end.
+func TestCancelRunOfUnownedSessionReportsTheEnd(t *testing.T) {
+	s := newMultiSession(t, 1, true)
+	engine, server := net.Pipe()
+	e := playMulti(t, engine, "a.php")
+	s.adopt(server)
+	c := newClient(t, s)
+	c.call("1", "run", "{}")
+	e.next("run")
+	c.cancel("1")
+	c.waitDone(0)
+	_ = engine.Close()
+	statusWith(t, s, lostReport)
+}
+
+// The engine has answered run: the stop is in the result of this call only, so
+// the call ends as usual and sends it.
+func TestCancelAfterTheReplyOfRun(t *testing.T) {
+	s, c, e := pausedClient(t)
+	if _, err := s.WatchAdd("$a"); err != nil {
+		t.Fatal(err)
+	}
+	c.call("2", "run", "{}")
+	e.breakAt(e.next("run"), "b.php", "4")
+	eval := e.next("eval")
+	c.cancel("2")
+	c.send(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	c.want("3")
+	e.reply(eval, `<response command="eval"/>`)
+	if got := c.want("2"); !strings.Contains(got, "location=/l/b.php:4") || !strings.Contains(got, "watches:") {
+		t.Fatalf("run = %q", got)
+	}
+}
+
+// A cancel while the call prepares its command: the command is not sent, and
+// there is no last_run.
+func TestCancelWhileTheRunIsPrepared(t *testing.T) {
+	for name, args := range map[string]string{"run": "{}", "run_to_line": `{"file":"c.php","line":9}`} {
+		t.Run(name, func(t *testing.T) {
+			s, c, e := pausedClient(t)
+			conn := s.current()
+			conn.mu.Lock()
+			conn.removeIDs = []string{"5"} // sent before the run
+			conn.mu.Unlock()
+			c.call("2", name, args)
+			remove := e.next("breakpoint_remove")
+			c.cancel("2")
+			c.waitDone(0)
+			conn.mu.Lock()
+			settled := conn.settled
+			conn.mu.Unlock()
+			e.reply(remove, `<response command="breakpoint_remove"/>`)
+			if name == "run_to_line" {
+				temporary := e.next("breakpoint_remove")
+				e.reply(temporary, `<response command="breakpoint_remove"/>`)
+			}
+			await(t, settled)
+			if got := s.Status(); !strings.HasPrefix(got, "state=started\n") || strings.Contains(got, "last_run") {
+				t.Fatalf("status = %q", got)
+			}
+			c.call("3", "stack", "{}")
+			e.reply(e.next("stack_get"), `<response command="stack_get"/>`)
+			c.want("3")
+		})
+	}
+}
+
+// A connection that was accepted before the cancel and is adopted after it gets
+// no session.
+func TestCancelledAttemptAdoptsNothing(t *testing.T) {
+	s := newMultiSession(t, 1, true)
+	attempt, _, err := s.openOnce(s.ctx, time.Minute, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.leave(attempt, false) {
+		t.Fatal("leave = true without a session")
+	}
+	engine, server := net.Pipe()
+	e := playMulti(t, engine, "a.php")
+	s.adoptAccepted(attempt, server)
+	e.wantGone()
+	if s.current().live() {
+		t.Fatal("the connection became a session")
+	}
+}
+
+// The end of a call releases its context. That is no cancel of the client.
+func TestEndOfCallIsNoCancel(t *testing.T) {
+	m := newMCP(newSession("/l", "/d"))
+	for _, id := range []string{"1", "null"} {
+		ctx, end := m.register(json.RawMessage(id))
+		end()
+		if ctx.Err() == nil || m.sess.callCancelled(ctx) {
+			t.Fatalf("id %s: err = %v, cancelled = %v", id, ctx.Err(), m.sess.callCancelled(ctx))
+		}
+	}
+}
+
+// A cancel that comes after "still running" and before the end of the call: the
+// result promises the run, so it goes out.
+func TestCancelAfterEarlyReturnStillSendsRun(t *testing.T) {
+	s, a, b := twoSessions(t)
+	runB := callAsync(func() (string, error) { return s.stepOf(s.ctx, 2, "run", false) })
+	cmdB := b.next("run")
+	a.hold.Store(true)
+	ctx, cancel := context.WithCancelCause(s.ctx)
+	defer cancel(nil)
+	runA := callAsync(func() (string, error) { return s.runToLineOf(ctx, 1, "c.php", 9) })
+	set := a.next("breakpoint_set")
+	b.breakAt(cmdB, "b.php", "4")
+	if got := await(t, runA); !strings.Contains(got, "session 1 still running") {
+		t.Fatalf("run_to_line = %q", got)
+	}
+	await(t, runB)
+	cancel(errCancelled)
+	a.reply(set, `<response command="breakpoint_set" id="70002"/>`)
+	a.next("run")
 }

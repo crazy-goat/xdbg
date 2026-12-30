@@ -32,10 +32,11 @@ var waitingTools = map[string]bool{
 	"container_status": true, "container_enable": true, "container_disable": true,
 }
 
-// callCancelled reports whether the client cancelled the call of ctx. The end
-// of the server also ends ctx, and it is not a cancel of the client.
+// callCancelled reports whether the client cancelled the call of ctx. ctx also
+// ends with the server and at the end of its call, which a run that returned
+// early outlives. Neither is a cancel of the client, so only the cause counts.
 func (s *session) callCancelled(ctx context.Context) bool {
-	return ctx.Err() != nil && s.ctx.Err() == nil
+	return errors.Is(context.Cause(ctx), errCancelled) && s.ctx.Err() == nil
 }
 
 // waitError is why a wait ended with the end of the context of its call.
@@ -70,22 +71,23 @@ func requestKey(id json.RawMessage) string {
 // it does, a cancel of that id means the first call, and the second one cannot
 // be cancelled.
 func (m *mcpServer) register(id json.RawMessage) (ctx context.Context, end func()) {
-	ctx, cancel := context.WithCancel(m.sess.ctx)
+	ctx, cancel := context.WithCancelCause(m.sess.ctx)
+	release := func() { cancel(nil) }
 	key := requestKey(id)
 	m.callMu.Lock()
 	defer m.callMu.Unlock()
 	if _, live := m.calls[key]; live || key == "" {
-		return ctx, cancel
+		return ctx, release
 	}
 	if m.calls == nil {
-		m.calls = make(map[string]context.CancelFunc)
+		m.calls = make(map[string]context.CancelCauseFunc)
 	}
 	m.calls[key] = cancel
 	return ctx, func() {
 		m.callMu.Lock()
 		defer m.callMu.Unlock()
 		delete(m.calls, key)
-		cancel()
+		release()
 	}
 }
 
@@ -106,7 +108,7 @@ func (m *mcpServer) cancelCall(params json.RawMessage) {
 	if !ok {
 		return
 	}
-	cancel()
+	cancel(errCancelled)
 	log.Printf("call %s cancelled: %s", cleanClientText(key[1:], maxCancelLog), cleanClientText(p.Reason, maxCancelLog))
 }
 
