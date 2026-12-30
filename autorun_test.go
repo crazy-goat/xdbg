@@ -294,6 +294,26 @@ func TestAutoRunPauseAnsweredWithErrorDropsSession(t *testing.T) {
 	a.wantGone()
 }
 
+// A pause that xdbg did not send does not count either (#240).
+func TestAutoRunPauseNotSentDropsSession(t *testing.T) {
+	s := newMultiSession(t, 1, false)
+	addr, result := listen(t, s)
+	a := dialMulti(t, addr, "a.php")
+	cmd := a.next("run")
+	c := s.current()
+	c.wmu.Lock() // the write of another command is blocked
+	got := await(t, callAsync(func() (string, error) { return s.step("break", false) }))
+	c.wmu.Unlock()
+	if want := "error: break: not sent within 500ms: the write of another command is blocked"; got != want {
+		t.Fatalf("pause = %q; want %q", got, want)
+	}
+	a.breakAt(cmd, "a.php", "5")
+	if got := await(t, result); !strings.HasPrefix(got, "state=no session\n") {
+		t.Errorf("listen = %q; want no session", got)
+	}
+	a.wantGone()
+}
+
 // A stop that no pause asked for does not keep the session either, so a script
 // without breakpoints that stops on its own ends the wait (#240).
 func TestAutoRunStopWithoutPauseDropsSession(t *testing.T) {
