@@ -590,7 +590,7 @@ cancel takes effect, xdbg can send its response.
 |---|---|
 | `listen` that waits for a connection | Nothing. xdbg releases the DBGp port, as at the time limit |
 | `request`, `request_from_files`, `run_command` that wait for a connection | Nothing. xdbg cancels the HTTP request, or kills the local command with its child processes. The process inside the container can still run |
-| The same calls during the DBGp handshake | Nothing. xdbg closes the connection, no session remains, and the script runs without the debugger |
+| The same calls, and `listen`, during the DBGp handshake | Nothing. xdbg closes the connection, no session remains, and the script runs without the debugger |
 | The same calls, and `listen`, after the session exists | The session, as at the time limit. The script, the HTTP request and the command go on. `status` shows their end later (see [Late results](#late-results)) |
 | `run`, `run_to_line`, `step_into`, `step_over`, `step_out` | The script continues, because Xdebug cannot take the command back. `status` shows `state=running`, and later the result one time as `last_run:`. The script output stays for the next result. `run_to_line` removes its temporary breakpoint at that stop |
 | `container_status`, `container_enable`, `container_disable` | Nothing. xdbg kills the local command with its child processes |

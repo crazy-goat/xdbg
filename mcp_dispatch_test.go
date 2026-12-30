@@ -457,7 +457,7 @@ func TestTimeoutMsUsesDefaultAndRefusesOverflow(t *testing.T) {
 		t.Run(c.tool, func(t *testing.T) {
 			s := newSession("/l", "/d")
 			s.dbgAddr = "127.0.0.1:0"
-			_, err := newMCP(s).call(c.tool, c.args)
+			_, err := newMCP(s).call(t.Context(), c.tool, c.args)
 			if err == nil || !strings.Contains(err.Error(), "timeoutMs must be at most 9223372036854") {
 				t.Fatalf("err = %v, want a timeoutMs range error", err)
 			}
@@ -475,7 +475,7 @@ func TestTimeoutMsUsesDefaultAndRefusesOverflow(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireConnected := slowEngine(t, s, 0, 1)
-		out, err := newMCP(s).call("listen", map[string]any{"timeoutMs": -1.0})
+		out, err := newMCP(s).call(t.Context(), "listen", map[string]any{"timeoutMs": -1.0})
 		requireConnected()
 		if err != nil {
 			t.Fatalf("listen = %v; a negative timeoutMs must use the default", err)
@@ -497,7 +497,7 @@ func TestCallRejectsNegativeStackDepth(t *testing.T) {
 		{"context", map[string]any{"stackDepth": "-1"}},
 		{"property_get", map[string]any{"name": "$x", "stackDepth": -1.0}},
 	} {
-		_, err := m.call(c.tool, c.args)
+		_, err := m.call(t.Context(), c.tool, c.args)
 		if err == nil || err.Error() != "stackDepth must be 0 or more" {
 			t.Errorf("%s %v: err = %v, want stackDepth must be 0 or more", c.tool, c.args, err)
 		}
