@@ -15,7 +15,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+)
+
+// Size limits of the files of request_from_files, in bytes.
+const (
+	maxHeadersFile = 1 << 20
+	maxBodyFile    = 100 << 20
 )
 
 // doAndWait fires a pre-built HTTP request in a goroutine, then waits for the
@@ -268,6 +275,7 @@ func applyHeaders(req *http.Request, h map[string]string) error {
 // Host sets the request Host, regardless of case. Names that differ only in case
 // are an error; for a repeat of the same spelling, the last value wins.
 // body_file contains raw request body bytes.
+// Each file must be a regular file, and no larger than its limit.
 func (s *session) DoRequestFromFiles(rawurl, method, headersFile, bodyFile string, timeout time.Duration) (string, error) {
 	return s.doRequestFromFiles(s.ctx, rawurl, method, headersFile, bodyFile, timeout)
 }
@@ -286,7 +294,7 @@ func (s *session) doRequestFromFiles(ctx context.Context, rawurl, method, header
 
 	var bodyReader io.Reader = strings.NewReader("")
 	if bodyFile != "" {
-		data, err := os.ReadFile(bodyFile)
+		data, err := readRegularFile(bodyFile, maxBodyFile)
 		if err != nil {
 			return "", fmt.Errorf("body_file: %w", err)
 		}
@@ -299,7 +307,7 @@ func (s *session) doRequestFromFiles(ctx context.Context, rawurl, method, header
 	}
 
 	if headersFile != "" {
-		data, err := os.ReadFile(headersFile)
+		data, err := readRegularFile(headersFile, maxHeadersFile)
 		if err != nil {
 			return "", fmt.Errorf("headers_file: %w", err)
 		}
@@ -313,6 +321,37 @@ func (s *session) doRequestFromFiles(ctx context.Context, rawurl, method, header
 	}
 
 	return s.doAndWait(ctx, req, timeout)
+}
+
+// readRegularFile reads a regular file, or a symlink to one, of at most limit
+// bytes. O_NONBLOCK keeps the open of a FIFO without a writer from blocking. The
+// type check is on the open file, so the path cannot change in between.
+func readRegularFile(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() //nolint:errcheck // the file is only read
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	tooLarge := fmt.Errorf("larger than the limit of %d bytes", limit)
+	if info.Size() > limit {
+		return nil, tooLarge
+	}
+	// The file can grow, and some file systems report a wrong size.
+	buf := bytes.NewBuffer(make([]byte, 0, info.Size()+bytes.MinRead))
+	if _, err := buf.ReadFrom(io.LimitReader(f, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, tooLarge
+	}
+	return buf.Bytes(), nil
 }
 
 // parseHeadersFile parses a JSON object with string values or HTTP-style

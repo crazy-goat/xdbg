@@ -146,7 +146,9 @@ directory, not in a shared temporary directory.
    {"product_id": 123}
    ```
 4. Call `request_from_files` with the full paths. xdbg does not expand `~` or
-   `$HOME` in these arguments.
+   `$HOME` in these arguments. Each file must be a regular file: do not use a
+   FIFO, `<(...)` or `/dev/stdin`. The limit is 1 MiB for `headers_file` and
+   100 MiB for `body_file`.
    ```json
    {"url": "http://127.0.0.1:8090/api/orders", "method": "POST", "headers_file": "/home/me/tmp/xdbg.a1B2c3/headers.txt", "body_file": "/home/me/tmp/xdbg.a1B2c3/body.json"}
    ```

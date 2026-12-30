@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -398,6 +399,113 @@ func TestDoRequestFromFilesSendsBodyAndHeaders(t *testing.T) {
 	request := <-seen
 	if request.method != "PUT" || request.body != "raw\x00body" || request.header.Get("Authorization") != "Bearer t0k" || request.header.Get("X-A") != "1" {
 		t.Fatalf("app got %+v", request)
+	}
+}
+
+// fromFiles calls DoRequestFromFiles, and fails the test when it blocks.
+func fromFiles(t *testing.T, s *session, url, headersFile, bodyFile string) (string, error) {
+	t.Helper()
+	type result struct {
+		out string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := s.DoRequestFromFiles(url, "", headersFile, bodyFile, 5*time.Second)
+		done <- result{out, err}
+	}()
+	select {
+	case r := <-done:
+		return r.out, r.err
+	case <-time.After(20 * time.Second):
+		t.Fatal("DoRequestFromFiles blocks")
+		return "", nil
+	}
+}
+
+// sparseFile makes a file of size bytes that starts with "#", so that it is one
+// comment line when it is a headers file.
+func sparseFile(t *testing.T, size int64) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sparse")
+	if err := os.WriteFile(path, []byte("#"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDoRequestFromFilesRefusesFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(fifo, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, headersFile, bodyFile, want string
+	}{
+		{"FIFO body", "", fifo, "body_file: not a regular file"},
+		{"FIFO headers", fifo, "", "headers_file: not a regular file"},
+		{"symlink to a FIFO", "", link, "body_file: not a regular file"},
+		{"directory body", "", dir, "body_file: not a regular file"},
+		{"directory headers", dir, "", "headers_file: not a regular file"},
+		{"body above the limit", "", sparseFile(t, 100<<20+1), "body_file: larger than the limit of 104857600 bytes"},
+		{"headers above the limit", sparseFile(t, 1<<20+1), "", "headers_file: larger than the limit of 1048576 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newHTTPSession()
+			// openOnce is the only writer of s.ready.
+			ready := s.ready
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the request must not be sent")
+			}))
+			defer server.Close()
+
+			if _, err := fromFiles(t, s, server.URL, tc.headersFile, tc.bodyFile); err == nil || err.Error() != tc.want {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if listenerAddr(s) != "" || s.ready != ready {
+				t.Fatal("the DBGp listener must not be opened")
+			}
+		})
+	}
+}
+
+func TestDoRequestFromFilesAcceptsFilesAtTheLimit(t *testing.T) {
+	// The body is read before the request is built, so a bad URL shows that
+	// the body passed, and 100 MiB are not sent.
+	_, err := fromFiles(t, newHTTPSession(), "http://[::1", "", sparseFile(t, 100<<20))
+	if err == nil || !strings.HasPrefix(err.Error(), "request build") {
+		t.Fatalf("body at the limit: err = %v", err)
+	}
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(sparseFile(t, 1<<20), link); err != nil {
+		t.Fatal(err)
+	}
+	s := newHTTPSession()
+	server, _ := newAppServer(t, s)
+	out, err := fromFiles(t, s, server.URL, link, "")
+	if err != nil || out != "request fired; script ran to completion" {
+		t.Fatalf("symlink to headers at the limit: %q, %v", out, err)
+	}
+}
+
+// The files of /proc are regular files with a size of 0.
+func TestReadRegularFile_WrongSize(t *testing.T) {
+	const path = "/proc/self/status"
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("no /proc")
+	}
+	if _, err := readRegularFile(path, 1); err == nil || err.Error() != "larger than the limit of 1 bytes" {
+		t.Fatalf("err = %v", err)
 	}
 }
 
