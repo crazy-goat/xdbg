@@ -54,6 +54,9 @@ func TestCommandWriteHasALimit(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("eval waited %s; want it to end near the write limit", d)
 	}
+	if s.current().live() {
+		t.Error("the connection is still live, so the next command waits again")
+	}
 }
 
 // TestStopAndDetachShowTheEngineError covers an engine that answers the

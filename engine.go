@@ -635,9 +635,10 @@ var writeTimeout = 30 * time.Second
 // check that the connection still reads is atomic with the waiter registration.
 // A non-zero timeout (a control command) is one limit for the wait for the write
 // lock, the write and the wait for the reply together. Without a timeout, only
-// the write has a limit, writeTimeout. A write that timed out without a byte
-// leaves the stream intact. Any other failed write can leave a part of the
-// command in it, so it drops the connection.
+// the write has a limit, writeTimeout. A control command that timed out without
+// a byte leaves the stream intact, and the connection stays. Any other failed
+// write drops the connection: it can leave a part of the command in the stream,
+// or the engine did not read for the whole writeTimeout.
 func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, string, error) {
 	if !c.live() {
 		return nil, "", errNoSession
@@ -688,6 +689,9 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 		}
 		close(w.done)
 		if n == 0 && errors.Is(werr, os.ErrDeadlineExceeded) {
+			if timeout <= 0 {
+				c.s.dropConn(c) // the commands that follow must not wait again
+			}
 			return nil, "", fmt.Errorf("%s: %w within %s: the engine did not read it", name, errNotSent, limit)
 		}
 		c.s.dropConn(c)
@@ -1034,6 +1038,7 @@ func (c *engineConn) finishReader(err error) {
 	}
 	ws := c.waiters
 	c.waiters = nil
+	c.timedOut = nil
 	c.reading = false
 	c.setContLocked(0, nil)
 	c.rmu.Unlock()

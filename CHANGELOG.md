@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
-- A command without its own time limit, for example `eval` or `run`, now returns an error when the engine does not read it for 30 s. Before, the call waited until `stop`, `detach` or the end of the connection. The wait for the reply still has no limit (#222)
+- A command without its own time limit, for example `eval` or `run`, now returns an error when the engine does not read it for 30 s, and xdbg drops the connection. Before, the call waited until `stop`, `detach` or the end of the connection. The wait for the reply still has no limit (#222)
 - A late reply to a `pause` that timed out no longer counts as a skipped packet of the pending run (#222)
 
 ## [0.7.0] - 2026-12-30

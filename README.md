@@ -533,7 +533,8 @@ The engine can also stop to read while xdbg writes another command to it.
 `xdbg_stop` and `xdbg_detach` wait 500 ms in total for the write and the reply,
 and then close the connection. The reply has the same second line. Another
 command, for example `eval` or `run`, returns an error when the engine does not
-read it for 30 s. The wait for its reply has no limit.
+read it for 30 s, and xdbg drops the connection. The wait for its reply has no
+limit.
 
 When the engine answers with an error, xdbg closes the connection too. The second
 line then shows that error:
