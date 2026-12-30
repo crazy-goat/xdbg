@@ -395,6 +395,7 @@ func isContinuation(name string) bool {
 // (state=unknown).
 var (
 	errNotSent       = errors.New("not sent") // the engine got no byte of the command
+	errNoSession     = errors.New("no active session")
 	errScriptRunning = errors.New("the script is still running: check status, or use stop or detach")
 	errStateUnknown  = errors.New("state=unknown, the script may be running or paused; check status, and if it stays unknown, use stop or detach to end the session")
 )
@@ -565,7 +566,7 @@ func readLengthLine(r *bufio.Reader) (string, error) {
 // commands go through send, which holds no lock while waiting. Caller holds c.mu.
 func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 	if !c.live() {
-		return nil, "", fmt.Errorf("no active session")
+		return nil, "", errNoSession
 	}
 	if c.stepTimeout > 0 {
 		deadline := time.Now().Add(c.stepTimeout)
@@ -628,7 +629,7 @@ func (c *engineConn) rawLocked(name, args string) (*xResp, string, error) {
 // can leave a part of the command in it, so it drops the connection.
 func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, string, error) {
 	if !c.live() {
-		return nil, "", fmt.Errorf("no active session")
+		return nil, "", errNoSession
 	}
 
 	w := &waiter{ch: make(chan readResult, 1), done: make(chan struct{}), continuation: isContinuation(name)}
@@ -642,7 +643,7 @@ func (c *engineConn) send(name, args string, timeout time.Duration) (*xResp, str
 	if !c.reading {
 		c.rmu.Unlock()
 		c.wmu.Unlock()
-		return nil, "", fmt.Errorf("no active session")
+		return nil, "", errNoSession
 	}
 	// Assign the transaction id only once we know the command will be sent, so
 	// a rejected call does not leave a gap.

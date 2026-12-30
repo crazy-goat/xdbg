@@ -1281,7 +1281,9 @@ func (s *session) unlockList() {
 // with several. An id is recorded only while the connection that issued it is
 // still registered. A connection that joins meanwhile gets b here too, and one
 // that is replaced gets it again or leaves it queued. While a script runs, b is
-// only queued for it, until applyQueued at its next stop, and note says so.
+// only queued for it, until applyQueued at its next stop, and note says so. A
+// connection that ends during the attempt leaves b queued as well, as when
+// there is no session at all (#239).
 func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ error) {
 	s.lockList()
 	defer s.unlockList()
@@ -1310,6 +1312,11 @@ func (s *session) addBreakpoint(b bp) (id string, applied bool, note string, _ e
 		tried[c] = true
 		registered := c.live() && slices.Contains(s.liveConnsLocked(), c)
 		switch {
+		case errors.Is(err, errNoSession):
+			// The connection ended during the attempt, for example when
+			// autoRun dropped a script without breakpoints at its stop
+			// while this set waited for the gate. Nothing was sent, so
+			// b stays queued for the next session (#239).
 		case err != nil && (registered || s.liveLocked() == nil):
 			engineErr = err
 			if registered {
