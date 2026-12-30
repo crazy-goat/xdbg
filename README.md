@@ -458,7 +458,8 @@ A driven session stays open after the end of the script. Use `xdbg_stop` or
 
 A script or a command can end after the call that started it. `xdbg_status`
 (and `xdbg_session_select`, which returns the status) shows such an end one time,
-after its other lines:
+after its other lines. It also shows the data of a
+[cancelled call](#cancelled-calls) there:
 
 ```
 state=no session
@@ -489,9 +490,13 @@ command_ended: bin/console app:import: exit status 1
   command. The report of that session has no `stdout` block, because the command
   output usually has the same text. When an outside request connects first, its
   session is that first connection. Then no report shows its script output.
+- `cancelled_call: <tool> (session N)`: the data of a
+  [cancelled call](#cancelled-calls) of `status`, `session_select`, `eval`,
+  `stop` or `detach`. Each line below it starts with `> `.
 - xdbg keeps 5 unread reports. When there are more, it first drops the oldest
   report that no result announced. Such a report is for a session that no result
-  called running or paused. After that, xdbg drops the oldest report. It then
+  called running or paused. A `cancelled_call` report and a `command_ended`
+  report are not such reports. After that, xdbg drops the oldest report. It then
   shows `reports_dropped=N`.
 - The same text can show two times, because xdbg cannot match the two streams:
   - `run` and the steps show the script output of a paused `run_command`
@@ -606,7 +611,30 @@ cancel takes effect, xdbg can send its response.
 | The same calls, and `listen`, after the session exists | The session, as at the time limit. The script, the HTTP request and the command go on. `status` shows their end later (see [Late results](#late-results)) |
 | `run`, `run_to_line`, `step_into`, `step_over`, `step_out` | The script continues, because Xdebug cannot take the command back. `status` shows `state=running`, and later the result one time as `last_run:`. The script output stays for the next result. `run_to_line` removes its temporary breakpoint at that stop |
 | `container_status`, `container_enable`, `container_disable` | Nothing. xdbg kills the local command with its child processes |
-| All other tools | The tool runs to its end. xdbg drops only the response, with all that it shows. For example, the script output in the response of `eval`, `stop` or `detach` is then lost, and so are the reports of `status` |
+| All other tools | The tool runs to its end. xdbg drops the response, but keeps the data that only that response shows. The next `status` shows it one time (see below) |
+
+xdbg keeps this data of a cancelled call:
+
+- `eval`, `stop` and `detach` with script output: the whole text of the response,
+  or its error.
+- `status` and `session_select`: the `last_run:` line and the
+  [late results](#late-results). The late results stay as they were. The other
+  lines of the status are old, so xdbg does not keep them.
+
+A call without such data leaves nothing. The kept text is one more late result.
+Each of its lines starts with `> `, so it cannot pass for a line of the current
+status:
+
+```
+state=no session
+location=-
+breakpoints=0
+cancelled_call: stop (session 1)
+> stopped
+> --- stdout (6 bytes) ---
+> | words
+> --- end of stdout ---
+```
 
 If the client cancels a `run` or a step before xdbg sends it to the engine, the
 script stays paused. With several sessions, a cancelled `run` or step no longer

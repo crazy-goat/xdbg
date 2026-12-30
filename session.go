@@ -1205,11 +1205,11 @@ func (s *session) Status() string {
 	return out
 }
 
-func (s *session) statusOf(id int) (string, error) { return s.status(id, true) }
+func (s *session) statusOf(id int) (string, error) { return s.status(id, true, &taken{}) }
 
 // status is statusOf. With reports it also shows, and drops, the unread reports
-// of ended scripts and commands.
-func (s *session) status(id int, reports bool) (string, error) {
+// of ended scripts and commands. t gets what no later status shows.
+func (s *session) status(id int, reports bool, t *taken) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, err := s.pickLocked(id)
@@ -1224,6 +1224,7 @@ func (s *session) status(id int, reports bool) (string, error) {
 	}
 	if c.lastRun != "" {
 		out += "\nlast_run: " + c.lastRun
+		t.session, t.lastRun = c.id, c.lastRun
 		c.lastRun = ""
 	}
 	c.mu.Unlock()
@@ -1240,7 +1241,7 @@ func (s *session) status(id int, reports bool) (string, error) {
 		out += fmt.Sprintf("\nrejected=%d\nlast_rejected=%s", s.rejected, s.lastRejected)
 	}
 	if reports {
-		out += s.takeReports()
+		out += s.takeReports(t)
 	}
 	return out, nil
 }
@@ -2497,16 +2498,20 @@ func (c *engineConn) evalPropLocked(expr string) (*xProp, error) {
 	return &r.Props[0], nil
 }
 
-func (s *session) Eval(expr string) (string, error) { return s.evalOf(0, expr) }
+func (s *session) Eval(expr string) (string, error) { return s.evalOf(0, expr, &taken{}) }
 
-func (s *session) evalOf(id int, expr string) (out string, err error) {
+func (s *session) evalOf(id int, expr string, t *taken) (out string, err error) {
 	c, unlock, err := s.lockConn(id, false)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
 	output := c.output()
-	defer func() { out, err = withStdout(out, err, output.take()) }()
+	defer func() {
+		block := output.take()
+		t.session, t.output = c.id, block != ""
+		out, err = withStdout(out, err, block)
+	}()
 	p, err := c.evalPropLocked(expr)
 	if err != nil {
 		return "", err
@@ -2619,12 +2624,14 @@ func (s *session) Detach() (string, error) { return s.detachOf(0) }
 
 func (s *session) Stop() (string, error) { return s.stopOf(0) }
 
-func (s *session) detachOf(id int) (string, error) { return s.end(id, "detach", "detached") }
+func (s *session) detachOf(id int) (string, error) {
+	return s.end(id, "detach", "detached", &taken{})
+}
 
-func (s *session) stopOf(id int) (string, error) { return s.end(id, "stop", "stopped") }
+func (s *session) stopOf(id int) (string, error) { return s.end(id, "stop", "stopped", &taken{}) }
 
 // end sends the control command name to session id and drops that connection.
-func (s *session) end(id int, name, done string) (string, error) {
+func (s *session) end(id int, name, done string, t *taken) (string, error) {
 	c, err := s.pick(id)
 	if err != nil {
 		return "", err
@@ -2680,7 +2687,9 @@ func (s *session) end(id int, name, done string) (string, error) {
 	}
 	// Taken after the drop, so it has the output that came during the wait. A
 	// pending run takes from the same buffer, so only one result shows it.
-	return withStdout(done, nil, output.take())
+	block := output.take()
+	t.session, t.output = c.id, block != ""
+	return withStdout(done, nil, block)
 }
 
 // errNoContainerExec refuses a command without the prefix: it would run on the host.
@@ -3016,7 +3025,7 @@ func (s *session) listenWait(ctx context.Context, timeout time.Duration) (string
 	// outcome takes the output first, so that the status does not report it as
 	// buffered. The output of a script that still runs comes later.
 	c, state, block := s.outcome(attempt, false)
-	out, _ := s.status(0, false) //nolint:errcheck // the active session always exists
+	out, _ := s.status(0, false, &taken{}) //nolint:errcheck // the active session always exists
 	if c.currentState() == "no session" {
 		if note := c.unfinished(); note != "" {
 			if c != s.current() { // the status above is of another session

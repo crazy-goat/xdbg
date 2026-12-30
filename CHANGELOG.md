@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A command without its own time limit, for example `eval` or `run`, now returns an error when the engine does not read it for 30 s, and xdbg drops the connection. Before, the call waited until `stop`, `detach` or the end of the connection. The wait for the reply still has no limit (#222)
 - A late reply to a `pause` that timed out no longer counts as a skipped packet of the pending run (#222)
 - With an empty `--container-exec`, the `container_*` tools now return `container-exec not configured`, as `run_command` does. Before, they ran the command on the host (#210)
+- A cancelled `status`, `session_select`, `eval`, `stop` or `detach` no longer loses data that xdbg shows one time: the script output, the late results and `last_run`. The next `status` shows it, with `cancelled_call:` above the text of the cancelled call (#252)
 
 ## [0.7.0] - 2026-12-30
 

@@ -89,7 +89,7 @@ func (s *session) shutdown(ctx context.Context) {
 			go func() {
 				defer wg.Done()
 				// end waits at most controlTimeout for the reply.
-				if _, err := s.end(c.id, "detach", "detached"); err != nil {
+				if _, err := s.end(c.id, "detach", "detached", &taken{}); err != nil {
 					log.Printf("detach session %d: %v", c.id, err)
 				}
 			}()

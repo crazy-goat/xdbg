@@ -136,7 +136,10 @@ func (s *session) SessionsList() string {
 }
 
 // SessionSelect makes session id the active one and returns its status.
-func (s *session) SessionSelect(id int) (string, error) {
+func (s *session) SessionSelect(id int) (string, error) { return s.sessionSelect(id, &taken{}) }
+
+// sessionSelect is SessionSelect; t gets what the status takes.
+func (s *session) sessionSelect(id int, t *taken) (string, error) {
 	if id == 0 {
 		return "", errors.New("session is required (see sessions_list)")
 	}
@@ -149,7 +152,7 @@ func (s *session) SessionSelect(id int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.statusOf(id)
+	return s.status(id, true, t)
 }
 
 // makeActiveLocked makes the live connection c the active one. s.mu must be
@@ -1142,12 +1145,14 @@ func (s *session) waitText(what string, c *engineConn, state string) string {
 const maxReports = 5
 
 // lateReport is the end of a session or of a run_command command that no
-// result has shown. One of conn and cmd is set.
+// result has shown, or what a cancelled call took. One of conn, cmd and shown
+// is set; a report that goes back after a cancelled status keeps conn.
 type lateReport struct {
 	conn        *engineConn
 	awaited     bool // show the end also without output
 	fromCommand bool // the command report has the output
 	cmd         *lateCommand
+	shown       string // the status lines, when they are made already
 }
 
 // lateCommand is the command of a run_command call. repMu guards late, done and
@@ -1185,12 +1190,16 @@ func (s *session) addReport(r lateReport) {
 // nobody awaits, and only then its oldest one. s.repMu must be held.
 func (s *session) addReportLocked(r lateReport) {
 	s.reports = append(s.reports, r)
-	if len(s.reports) <= maxReports {
-		return
+	s.trimReportsLocked()
+}
+
+// trimReportsLocked drops the reports over maxReports. s.repMu must be held.
+func (s *session) trimReportsLocked() {
+	for len(s.reports) > maxReports {
+		i := max(0, slices.IndexFunc(s.reports, func(r lateReport) bool { return r.cmd == nil && !r.awaited }))
+		s.reports = slices.Delete(s.reports, i, i+1)
+		s.reportsDropped++
 	}
-	i := max(0, slices.IndexFunc(s.reports, func(r lateReport) bool { return r.cmd == nil && !r.awaited }))
-	s.reports = slices.Delete(s.reports, i, i+1)
-	s.reportsDropped++
 }
 
 // hasReport reports whether a report of c waits for status.
@@ -1230,8 +1239,8 @@ func (s *session) commandEnded(cmd *lateCommand, err error, killed bool) {
 }
 
 // takeReports returns the status lines of the unread reports, which are gone
-// after it, and of the commands that still run.
-func (s *session) takeReports() string {
+// after it, and of the commands that still run. t gets the unread reports.
+func (s *session) takeReports(t *taken) string {
 	s.repMu.Lock()
 	reports, dropped, running := s.reports, s.reportsDropped, slices.Clone(s.running)
 	s.reports, s.reportsDropped = nil, 0
@@ -1240,8 +1249,17 @@ func (s *session) takeReports() string {
 	if dropped > 0 {
 		out += fmt.Sprintf("\nreports_dropped=%d", dropped)
 	}
+	t.dropped = dropped
 	for _, r := range reports {
-		out += r.text()
+		text := r.text()
+		if text == "" {
+			continue
+		}
+		out += text
+		// A command report is never the first to drop, also without cmd.
+		r.awaited = r.awaited || r.cmd != nil
+		r.cmd, r.shown = nil, text
+		t.reports = append(t.reports, r)
 	}
 	for _, cmd := range running {
 		out += "\ncommand_running: " + cleanClientText(cmd.name, 200)
@@ -1251,6 +1269,9 @@ func (s *session) takeReports() string {
 
 // text is the status lines of r, or "" when another result has shown all of it.
 func (r lateReport) text() string {
+	if r.shown != "" {
+		return r.shown
+	}
 	if cmd := r.cmd; cmd != nil {
 		how := "completed"
 		if cmd.err != nil {

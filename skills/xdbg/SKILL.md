@@ -515,6 +515,7 @@ The client can cancel a pending call. xdbg then sends no response for it. Call `
 
 - `listen`, `request` or `run_command` without a connection: nothing remains. The request is cancelled and the local command is killed.
 - The same calls after the connection: the session and the command go on. `status` shows their end later.
+- `eval`, `stop`, `detach`, `status` or `session_select`: the call runs to its end. `status` shows its script output, `last_run:` and late results one time. Lines below `cancelled_call:` start with `> ` and come from the cancelled call. They do not describe the current state.
 - `run`, `run_to_line` or a step: the script continues (`state=running`). `status` shows the result one time as `last_run:`. With several sessions, the cancelled call also closes the port for sub-requests. `listen` opens it again.
 
 ---
