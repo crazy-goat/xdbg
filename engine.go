@@ -197,6 +197,13 @@ func (c *engineConn) unfinished() string {
 	}
 }
 
+// wasEnded reports whether stop or detach ended this connection.
+func (c *engineConn) wasEnded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ended
+}
+
 // close closes a live connection.
 func (c *engineConn) close() {
 	if c.live() {
@@ -726,6 +733,11 @@ func (c *engineConn) finishRead(name, wantTx string, res readResult) (*xResp, st
 				hint = "; the state is now unknown: if status stays unknown, use stop or detach to end the session"
 			}
 			return nil, res.xml, fmt.Errorf("parse %s response: %w%s", name, res.err, hint)
+		}
+		// stop and detach close the connection under a pending run or step_*: the
+		// socket error alone would read as a network failure (#207).
+		if isContinuation(name) && c.wasEnded() {
+			return nil, "", fmt.Errorf("%s: %s", name, c.unfinished())
 		}
 		return nil, "", res.err
 	}
