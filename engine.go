@@ -182,6 +182,26 @@ func (l writeLock) LockWithin(d time.Duration) bool {
 // live reports whether the connection is neither dropped nor replaced.
 func (c *engineConn) live() bool { return c.conn != nil && !c.closed.Load() }
 
+// errEnded is what a pending command returns when stop or detach ended its
+// session and the engine confirmed the end of the script.
+var errEnded = errors.New("stop or detach ended the session")
+
+// closeError returns the error for the commands that were pending when the
+// connection ended with err. After stop or detach, the caller ended the session
+// itself, so err must not look like a network failure (#207).
+func (c *engineConn) closeError(err error) error {
+	c.mu.Lock()
+	ended := c.ended
+	c.mu.Unlock()
+	if !ended {
+		return err
+	}
+	if note := c.unfinished(); note != "" {
+		return errors.New(note)
+	}
+	return errEnded
+}
+
 // unfinished says why the end of the script of an ended session is unknown. It
 // returns "" when the engine reported that end.
 func (c *engineConn) unfinished() string {
@@ -1037,6 +1057,7 @@ func (c *engineConn) finishReader(err error) {
 
 	c.s.dropConn(c)
 
+	err = c.closeError(err)
 	for _, w := range ws {
 		deliver(w, readResult{err: err})
 	}
