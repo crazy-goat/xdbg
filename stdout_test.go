@@ -530,8 +530,8 @@ func TestStdoutInRunCommandOnlyOnce(t *testing.T) {
 	if e := <-engine; e != nil {
 		t.Fatal(e)
 	}
-	if err != nil || got != "hello" {
-		t.Fatalf("run_command = %q, %v; want the command output only", got, err)
+	if err != nil || got != "hello\nscript: /l/index.php" {
+		t.Fatalf("run_command = %q, %v; want the command output and the script only", got, err)
 	}
 	if got := s.Status(); strings.Contains(got, "stdout") {
 		t.Fatalf("status = %q; want a cleared buffer", got)

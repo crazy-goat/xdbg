@@ -3042,6 +3042,15 @@ func (s *session) listenWait(ctx context.Context, timeout time.Duration) (string
 	return withStdout(out, nil, block)
 }
 
+// scriptLine is the last line of a run_command result: the script of the session
+// that the result describes. An outside request can connect before the command.
+func (s *session) scriptLine(c *engineConn) string {
+	if c.fileuri == "" {
+		return ""
+	}
+	return "\nscript: " + cleanClientText(s.toHost(c.fileuri), 256)
+}
+
 // RunCommand executes a command inside the container (e.g. a Symfony console
 // command) and waits for the resulting Xdebug connection. Like doAndWait but
 // for CLI commands instead of HTTP requests. When no breakpoints are set and the
@@ -3130,13 +3139,14 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 		}
 	}
 	c2, state, block := s.outcome(attempt, true)
+	script := s.scriptLine(c2)
 	if state == "running" {
 		res := s.waitText("command", c2, state)
 		if shown := late.out.show(); shown != "" {
 			res += "\noutput so far: " + shown
 		}
 		keep()
-		return res, nil
+		return res + script, nil
 	}
 	if state == "stopping" || state == "no session" {
 		// The command output has the script output of block already.
@@ -3168,26 +3178,26 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 		// at the limit.
 		if shown := late.out.show(); s.keepCommand(late) {
 			if note != "" {
-				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s", note, shown), nil
+				return fmt.Sprintf("command fired; %s\nthe command still runs; output so far: %s%s", note, shown, script), nil
 			}
-			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s", shown), nil
+			return fmt.Sprintf("script ran to completion, but the command still runs; output so far: %s%s", shown, script), nil
 		}
 		<-done
 		r := result
 		if note != "" {
 			if r.err != nil {
-				return "", fmt.Errorf("command fired; %s\ncommand output: %s: %w", note, r.out, r.err)
+				return "", fmt.Errorf("command fired; %s\ncommand output: %s: %w%s", note, r.out, r.err, script)
 			}
-			return fmt.Sprintf("command fired; %s\ncommand output: %s", note, r.out), nil
+			return fmt.Sprintf("command fired; %s\ncommand output: %s%s", note, r.out, script), nil
 		}
 		if r.err != nil {
-			return r.out, fmt.Errorf("%s: %w", r.out, r.err)
+			return r.out, fmt.Errorf("%s: %w%s", r.out, r.err, script)
 		}
 		if r.out != "" {
-			return r.out, nil
+			return r.out + script, nil
 		}
-		return "command completed", nil
+		return "command completed" + script, nil
 	}
 	keep()
-	return withStdout(s.waitText("command", c2, state), nil, block)
+	return withStdout(s.waitText("command", c2, state)+script, nil, block)
 }

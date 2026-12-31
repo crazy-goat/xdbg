@@ -44,7 +44,7 @@ func startAutoRun(t *testing.T, sessions int, call string, limit time.Duration) 
 func TestAutoRunLongerThanTheCall(t *testing.T) {
 	want := map[string]string{
 		"request":     "request fired; session still running — check status",
-		"run_command": "command fired; session still running — check status\noutput so far: printed",
+		"run_command": "command fired; session still running — check status\noutput so far: printed\nscript: /l/a.php",
 		"listen":      "state=running\nlocation=-\nbreakpoints=0",
 	}
 	for call := range autoRunCalls {
@@ -91,7 +91,7 @@ func TestAutoRunLostConnection(t *testing.T) {
 	const lost = "the Xdebug connection closed before the script reported its end; the script may still run"
 	want := map[string]string{
 		"request":     "request fired; " + lost,
-		"run_command": "command fired; " + lost + "\ncommand output: printed",
+		"run_command": "command fired; " + lost + "\ncommand output: printed\nscript: /l/a.php",
 		"listen":      "state=no session\nlocation=-\nbreakpoints=0\n" + lost,
 	}
 	for call := range autoRunCalls {
@@ -194,7 +194,7 @@ func TestAutoRunLostConnectionOfAnotherSession(t *testing.T) {
 func TestAutoRunBreakKeepsSession(t *testing.T) {
 	want := map[string]string{
 		"request":     "request fired; session paused at /l/a.php:5 — call run/step to drive",
-		"run_command": "command fired; session paused at /l/a.php:5 — call run/step to drive",
+		"run_command": "command fired; session paused at /l/a.php:5 — call run/step to drive\nscript: /l/a.php",
 		"listen":      "state=break\nlocation=/l/a.php:5\nbreakpoints=0",
 	}
 	for call := range autoRunCalls {
@@ -301,7 +301,7 @@ func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
 		return err == nil
 	})
 	_ = e.conn.Close()
-	want := "command fired; the Xdebug connection closed before the script reported its end; the script may still run\nthe command still runs; output so far: printed"
+	want := "command fired; the Xdebug connection closed before the script reported its end; the script may still run\nthe command still runs; output so far: printed\nscript: /l/a.php"
 	if got := await(t, result); got != want {
 		t.Fatalf("run_command = %q; want %q", got, want)
 	}

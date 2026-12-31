@@ -199,7 +199,7 @@ func TestRunCommandReturnsOutput(t *testing.T) {
 	if engineErr := <-engineDone; engineErr != nil {
 		t.Fatalf("engine: %v", engineErr)
 	}
-	if err != nil || out != "hello world" {
+	if err != nil || out != "hello world\nscript: /l/index.php" {
 		t.Fatalf("RunCommand() = %q, %v", out, err)
 	}
 }

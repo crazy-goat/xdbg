@@ -259,7 +259,7 @@ func TestLateCommandReport(t *testing.T) {
 		t.Run(end, func(t *testing.T) {
 			t.Parallel()
 			s, e, run, result, release := runGated(t, code)
-			if got, want := await(t, result), "command fired; session still running — check status\noutput so far: before"; got != want {
+			if got, want := await(t, result), "command fired; session still running — check status\noutput so far: before\nscript: /l/a.php"; got != want {
 				t.Fatalf("run_command = %q; want %q", got, want)
 			}
 			if got, want := s.Status(), idleRunning+"\ncommand_running: job"; got != want {
@@ -280,6 +280,38 @@ func TestLateCommandReport(t *testing.T) {
 			}
 			if got := s.Status(); got != idleStatus {
 				t.Fatalf("last status = %q; want %q", got, idleStatus)
+			}
+		})
+	}
+}
+
+// An outside request that connects before the command is the session that the
+// result describes. The result names its script, not that of the command.
+func TestRunCommandNamesTheScriptOfAnOutsideRequest(t *testing.T) {
+	for code, want := range map[int]string{
+		0: "before\nafter\nscript: /l/web.php",
+		3: "before\nafter: exit status 3\nscript: /l/web.php",
+	} {
+		t.Run(fmt.Sprintf("exit status %d", code), func(t *testing.T) {
+			t.Parallel()
+			s := newMultiSession(t, 2, false)
+			release, started := gatedCommand(t, s, code)
+			result := callAsync(func() (string, error) {
+				out, err := s.RunCommand("job", 5*time.Second)
+				if err != nil {
+					return err.Error(), nil
+				}
+				return out, nil
+			})
+			waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+			waitFor(t, "the command", started)
+			web := dialMulti(t, listenerAddr(s), "web.php")
+			run := web.next("run")
+			release()
+			waitCommand(s)
+			web.finishScript(run)
+			if got := await(t, result); got != want {
+				t.Fatalf("run_command = %q; want %q", got, want)
 			}
 		})
 	}
@@ -311,7 +343,7 @@ func TestNoLateCommandReport(t *testing.T) {
 		release()
 		waitCommand(s)
 		e.finishScript(run)
-		if got, want := await(t, result), "before\nafter"; got != want {
+		if got, want := await(t, result), "before\nafter\nscript: /l/a.php"; got != want {
 			t.Fatalf("run_command = %q; want %q", got, want)
 		}
 		if got := s.Status(); got != idleStatus {
