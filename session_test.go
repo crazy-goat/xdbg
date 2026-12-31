@@ -2544,6 +2544,9 @@ func TestDetachWhileRunPending(t *testing.T) {
 		if err == nil {
 			t.Fatal("run = nil; want an error after detach")
 		}
+		if want := "stop or detach ended the session"; !strings.Contains(err.Error(), want) {
+			t.Fatalf("run = %v; want an error saying %q", err, want)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("run did not return within 1s after detach")
 	}
@@ -2574,8 +2577,59 @@ func TestStopWhileRunPending(t *testing.T) {
 		if err == nil {
 			t.Fatal("run = nil; want an error after stop")
 		}
+		if want := "stop or detach ended the session"; !strings.Contains(err.Error(), want) {
+			t.Fatalf("run = %v; want an error saying %q", err, want)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("run did not return within 1s after stop")
+	}
+}
+
+// TestEndWhileStepPendingNamesTheEnd is the step_* counterpart of the two tests
+// above: a pending step_* that stop or detach releases says that the session
+// ended, instead of the raw socket error (#207).
+func TestEndWhileStepPendingNamesTheEnd(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		end  func(*session) (string, error)
+	}{
+		{"stop", (*session).Stop},
+		{"detach", (*session).Detach},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, eng := newActivePipe(t)
+			stepErr := make(chan error, 1)
+			go func() {
+				_, err := s.step("step_into", false)
+				stepErr <- err
+			}()
+			eng.readCmd() // the step command is pending in the engine
+
+			ended := make(chan struct{})
+			go func() {
+				_, _ = c.end(s)
+				close(ended)
+			}()
+			select {
+			case <-ended:
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not return within 1s while a step was pending", c.name)
+			}
+			select {
+			case err := <-stepErr:
+				if err == nil {
+					t.Fatalf("step_into = nil; want an error after %s", c.name)
+				}
+				if want := "stop or detach ended the session"; !strings.Contains(err.Error(), want) {
+					t.Fatalf("step_into = %v; want an error saying %q", err, want)
+				}
+				if strings.Contains(err.Error(), "use of closed network connection") {
+					t.Fatalf("step_into = %v; want no raw socket error", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("step_into did not return within 1s after %s", c.name)
+			}
+		})
 	}
 }
 
