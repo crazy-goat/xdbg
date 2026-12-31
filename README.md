@@ -489,7 +489,8 @@ command_ended: bin/console app:import: exit status 1
 - xdbg treats the first connection of `run_command` as the script of the
   command. The report of that session has no `stdout` block, because the command
   output usually has the same text. When an outside request connects first, its
-  session is that first connection. Then no report shows its script output.
+  session is that first connection. Then no report shows its script output. The
+  `script:` line of the `run_command` result names the script that connected.
 - `cancelled_call: <tool> (session N)`: the data of a
   [cancelled call](#cancelled-calls) of `status`, `session_select`, `eval`,
   `stop` or `detach`. Each line below it starts with `> `.
@@ -1086,6 +1087,11 @@ non-printing characters) from the command output. Newlines and tabs stay. CR and
 CRLF become newlines. The visible rest of an escape sequence, such as `[31m`,
 stays. The command output has no `| ` marks, so a command can print text that
 looks like text from xdbg.
+
+When a script connected, the result has the line `script: <path>` after the
+command output. It names the script of the session that the result describes.
+When an outside request connects before the command, this is the script of that
+request, not of your command.
 
 If no engine connects within the timeout, or the DBGp handshake fails, the tool
 cancels the command and returns the error with the output so far. A command
