@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- A `run` or `step_*` call that is pending when `stop` or `detach` ends the session now says that the end of the session left the script unfinished, instead of the raw socket error. Before, it reported for example `read tcp 127.0.0.1:50000->127.0.0.1:9003: use of closed network connection`, which reads as a network failure (#207)
+
 ## [0.8.0] - 2026-12-30
 
 ### Changed
