@@ -254,8 +254,9 @@ until `timeoutMs` ends. Read the result before you report that a script ended.
 - `session still running — check status` (`state=running` from `listen`): the
   script continues. Call `status` until it shows `state=no session`. That reply
   has the end of the script (`ended: session N: …`) and its unread output, one
-  time only. From `run_command`, the reply also has `output so far: …`. To wait for
-  the result in one call, set a larger `timeoutMs` next time.
+  time only. From `run_command`, the reply also has `output so far: …`, also when
+  the script stopped, for example at `xdebug_break()`. To wait for the result in
+  one call, set a larger `timeoutMs` next time.
 - `the Xdebug connection closed before the script reported its end`: the result
   is unknown, and the script may still run. Check its effects before you run it
   again.
@@ -350,7 +351,7 @@ the text that the script printed since the last such result:
 - Only the first 64 KiB of unread output are kept. Binary output shows as its size.
 - **stderr is not captured** (`STDERR`, `error_log()`, PHP messages on stderr).
   `run_command` returns it when the script runs to the end; then the reply is the
-  command output, with no `stdout` block.
+  command output, with no `stdout` block. At a stop it is in `output so far: …`.
 - With `ob_start()` or `output_buffering`, output shows only after PHP flushes it.
 - There is no block when xdbg runs with `--capture-stdout=false`.
 

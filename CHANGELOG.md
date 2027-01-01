@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 - When `stop` or `detach` ends a session, a pending `run` or step call now says so. Before, it returned a raw network error, for example `use of closed network connection` (#207)
 - The `run_command` result now names the script that connected, in the line `script: <path>` after the command output. When an outside request connects before the command, the result describes that request, and before nothing showed it. **This can break a client that compares the whole result.** (#246)
+- At a stop, `run_command` now returns `output so far: …` with the command output until then, for example stderr. Before, only `status` showed it, after the end of the command. The script output is in this text, so the reply has the `stdout` block only when the command output does not have all of it. **This can break a client that compares the whole result.** (#258)
 
 ## [0.8.0] - 2026-12-30
 

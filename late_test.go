@@ -285,6 +285,87 @@ func TestLateCommandReport(t *testing.T) {
 	}
 }
 
+// The reply at a stop shows the command output, for example stderr, and shows
+// the script output one time (#258).
+func TestRunCommandShowsItsOutputAtAStop(t *testing.T) {
+	const paused = "command fired; session paused at /l/a.php:5 — call run/step to drive"
+	const block = "\n--- stdout (13 bytes) ---\n| script words\n--- end of stdout ---"
+	const ended = "\ncommand_ended: x: completed"
+	for name, tc := range map[string]struct {
+		command string // prints, then waits for the gate
+		capture bool
+		script  string // the copy of the engine
+		want    string
+		late    string // the report of the end in status
+	}{
+		"stderr only": {
+			"echo warning >&2; %s", true, "",
+			paused + "\noutput so far: warning\nscript: /l/a.php", ended,
+		},
+		"script output and stderr": {
+			"echo script words; echo warning >&2; %s", true, "script words\n",
+			paused + "\noutput so far: script words\nwarning\nscript: /l/a.php", ended,
+		},
+		"stderr in a line of the script": {
+			"printf 'script '; printf 'warning ' >&2; echo words; %s", true, "script words\n",
+			paused + "\noutput so far: script warning words\nscript: /l/a.php", ended,
+		},
+		"the command output is later than the engine": {
+			"echo warning >&2; sleep 0.2; echo script words; %s", true, "script words\n",
+			paused + "\noutput so far: warning\nscript words\nscript: /l/a.php", ended,
+		},
+		"without capture": {
+			"echo script words; %s", false, "",
+			paused + "\noutput so far: script words\nscript: /l/a.php", ended,
+		},
+		"no output": {
+			"%s", true, "",
+			paused + "\nscript: /l/a.php", ended,
+		},
+		"output after the stop": {
+			"echo warning >&2; %s; echo after", true, "",
+			paused + "\noutput so far: warning\nscript: /l/a.php",
+			ended + "\n--- command output (6 bytes) ---\n| after\n--- end of command output ---",
+		},
+		// The script of an outside request does not print to the command output.
+		"script output of an outside request": {
+			"echo warning >&2; %s", true, "script words\n",
+			paused + "\nscript: /l/a.php" + block,
+			ended + "\n--- command output (8 bytes) ---\n| warning\n--- end of command output ---",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newMultiSession(t, 1, false)
+			s.captureStdout = tc.capture
+			gate := filepath.Join(t.TempDir(), "gate")
+			wait := fmt.Sprintf("while [ ! -e '%s' ]; do sleep 0.01; done", gate)
+			s.containerExec = fmt.Sprintf(tc.command, wait) + " #"
+			t.Cleanup(func() {
+				s.stopWaits(errShutdown)
+				s.cmds.Wait()
+			})
+			result := callAsync(func() (string, error) { return s.RunCommand("x", 5*time.Second) })
+			waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+			e := dialMulti(t, listenerAddr(s), "a.php")
+			run := e.next("run")
+			if tc.script != "" {
+				e.output(tc.script)
+			}
+			e.breakAt(run, "a.php", "5")
+			if got := await(t, result); got != tc.want {
+				t.Fatalf("run_command = %q; want %q", got, tc.want)
+			}
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := statusWith(t, s, "command_ended"); !strings.HasSuffix(got, tc.late) {
+				t.Fatalf("status = %q; want the end %q", got, tc.late)
+			}
+		})
+	}
+}
+
 // An outside request that connects before the command is the session that the
 // result describes. The result names its script, not that of the command.
 func TestRunCommandNamesTheScriptOfAnOutsideRequest(t *testing.T) {

@@ -194,7 +194,7 @@ func TestAutoRunLostConnectionOfAnotherSession(t *testing.T) {
 func TestAutoRunBreakKeepsSession(t *testing.T) {
 	want := map[string]string{
 		"request":     "request fired; session paused at /l/a.php:5 — call run/step to drive",
-		"run_command": "command fired; session paused at /l/a.php:5 — call run/step to drive\nscript: /l/a.php",
+		"run_command": "command fired; session paused at /l/a.php:5 — call run/step to drive\noutput so far: printed\nscript: /l/a.php",
 		"listen":      "state=break\nlocation=/l/a.php:5\nbreakpoints=0",
 	}
 	for call := range autoRunCalls {
