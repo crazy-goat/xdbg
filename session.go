@@ -2640,11 +2640,18 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 	// not come back as last_run. A failed command changes nothing here, because
 	// the connection is dropped in every case.
 	c.mu.Lock()
+	lastRun := c.lastRun
+	if c.finished {
+		lastRun = "" // the script is at its end, which this command ends too
+	}
 	c.ended, c.lastRun = true, ""
 	output := c.stdout
 	c.mu.Unlock()
 	// It does not take seqMu: control commands must not wait behind a hung
 	// multi-command sequence or a pending run.
+	if lastRun != "" {
+		done += "\nlast_run: " + lastRun // no later result shows it
+	}
 	wasLive := c.live() // without a connection, there is none to drop
 	r, _, err := c.send(name, "", controlTimeout)
 	if err != nil {
@@ -2653,12 +2660,14 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 		// refused the command. Without an answer, the note below says so.
 		if r != nil {
 			done += "\n" + truncateBytes(escapeLine(err.Error()), 200)
+			t.whole = true
 		}
 	}
 	// Without a response, nothing confirms what the script does now.
 	c.mu.Lock()
 	if wasLive && r == nil && !c.finished {
 		done += "\nthe engine did not answer, so xdbg dropped the connection; the script may still run"
+		t.whole = true
 	}
 	c.mu.Unlock()
 	s.mu.Lock()
@@ -2684,7 +2693,8 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 	block := output.take()
 	// The end hides a late report of the session, so then this result alone
 	// tells the end.
-	t.session, t.whole = c.id, block != "" || s.hasReport(c)
+	t.session = c.id
+	t.whole = t.whole || lastRun != "" || block != "" || s.hasReport(c)
 	return withStdout(done, nil, block)
 }
 

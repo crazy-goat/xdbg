@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A late reply to a `pause` that timed out no longer counts as a skipped packet of the pending run (#222)
 - With an empty `--container-exec`, the `container_*` tools now return `container-exec not configured`, as `run_command` does. Before, they ran the command on the host (#210)
 - A cancelled `eval`, `stop` or `detach` no longer loses script output, and a cancelled `status` or `session_select` no longer loses `last_run` and the late results. The next `status` shows them (#252)
+- `stop` and `detach` now show a `last_run` that no `status` showed, and `status` shows it with the end of a session that it lost (`last_run: session N: …`). Before, that result was lost (#247)
+- A cancelled `stop` or `detach` no longer loses the engine error or `the engine did not answer …`. The next `status` shows it (#247)
+- The error `no session N` now says when `status` without `session` has the report of that session (#247)
 
 ## [0.7.0] - 2026-12-30
 

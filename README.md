@@ -293,7 +293,8 @@ the call still works, but no process can join; only the log says so.
   which session is active. A string with a number, such as `"2"`, also works.
   Another value that is not a positive integer is an error. The other tools
   return an error when `session` is set. An unknown number returns `no session 5 (live: 1, 2)`, or
-  `no session 5 (no live sessions)`.
+  `no session 5 (no live sessions)`. When `status` still has the
+  [late result](#late-results) of that session, the error says so.
 - With more than one session, the results of `run`, `step_*`, `run_to_line`,
   `pause`, `stack` and `breakpoint_list` have a `session=N` line.
 - `xdbg_run`, `xdbg_step_*` and `xdbg_run_to_line` return early when another
@@ -313,7 +314,8 @@ the call still works, but no process can join; only the log says so.
   exception. Then the next command for it returns `session N ended: …`, and it
   needs no `stop`. When the first session has stopped in the meantime, `xdbg_status` shows
   the result once, as `last_run: …`. Its script output comes with its next
-  result.
+  result. `stop` and `detach` show an unread `last_run` in their reply, and the
+  next `run` or step of that session drops it.
 - `xdbg_request`, `xdbg_listen` and `xdbg_run_command` follow their first
   connection. They also return when a session stops at a breakpoint after that
   connection. Only one of these calls waits for its first connection at a time;
@@ -477,7 +479,8 @@ command_ended: bin/console app:import: exit status 1
 
 - `ended: session N: script completed` or `ended: session N: the connection
   closed before the script reported its end`. The `stdout` block has the
-  [script output](#script-output) that no result showed.
+  [script output](#script-output) that no result showed. When the connection
+  closed at a pause that no result showed, `last_run: session N: …` says where.
 - xdbg makes this report when a result said that the script runs or is paused,
   or when output is unread. A session that `stop` or `detach` ended has no
   report. A call that returns the end of the script leaves no report.
@@ -618,9 +621,11 @@ xdbg keeps this data of a cancelled call:
 
 - `eval`, `stop` and `detach` with script output: the whole text of the response,
   or its error.
-- `stop` and `detach` of a session with an unread [late result](#late-results):
-  the whole text of the response. xdbg does not show that late result, because
-  the session ended with `stop` or `detach`.
+- `stop` and `detach` of a session with an unread [late result](#late-results)
+  or `last_run`: the whole text of the response. xdbg does not show that result
+  again, because the session ended with `stop` or `detach`.
+- `stop` and `detach` that the engine refused or did not answer: the whole text
+  of the response.
 - `status` and `session_select`: the `last_run:` line and the
   [late results](#late-results). The late results stay as they were. The other
   lines of the status are old, so xdbg does not keep them.

@@ -119,6 +119,35 @@ func TestCancelledEndOfReportedSessionKeepsItsResult(t *testing.T) {
 	}
 }
 
+// The reply of a cancelled stop or detach stays when it says more than that the
+// session ended.
+func TestCancelledEndKeepsItsNotes(t *testing.T) {
+	const noAnswer = "\n> the engine did not answer, so xdbg dropped the connection; the script may still run"
+	for name, tc := range map[string]struct {
+		lastRun string
+		end     func(e *multiEngine, cmd string)
+		want    string
+	}{
+		"last_run": {"unread", func(e *multiEngine, cmd string) { e.reply(cmd, `<response command="stop" status="stopped"/>`) }, "\n> last_run: unread"},
+		"error": {"", func(e *multiEngine, cmd string) {
+			e.reply(cmd, `<response command="stop"><error code="5"><message>not now</message></error></response>`)
+		}, "\n> stop error 5: not now"},
+		"no answer": {"", func(*multiEngine, string) {}, noAnswer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, c, e := pausedClient(t)
+			conn := s.current()
+			conn.mu.Lock()
+			conn.lastRun = tc.lastRun
+			conn.mu.Unlock()
+			c.call("2", "stop", "{}")
+			cmd := e.next("stop")
+			c.cancelled("2", func() { tc.end(e, cmd) })
+			wantOnce(t, c, "\ncancelled_call: stop (session 1)\n> stopped"+tc.want)
+		})
+	}
+}
+
 // Only last_run is kept of the lines of a status, and a later cancelled status
 // does not nest it.
 func TestCancelledStatusKeepsLastRun(t *testing.T) {
