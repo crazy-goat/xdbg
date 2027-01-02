@@ -1086,6 +1086,13 @@ func (s *session) sessionLinesLocked() []string {
 	return lines
 }
 
+// unreadOutput is the script output that the result of a has to show, as text.
+func (s *session) unreadOutput(a *acceptAttempt) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return a.stdout.text()
+}
+
 // outcome returns the connection that ended the wait of a, its state, and the
 // unread script output unless the script still runs. It also decides who
 // reports the end of the first connection of the call: the result of this call,

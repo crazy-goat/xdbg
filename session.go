@@ -73,6 +73,10 @@ const commandExitGrace = 500 * time.Millisecond
 // the pipe open cannot block the reply.
 const defaultCommandWaitDelay = time.Second
 
+// commandOutputWait is how long run_command waits at a stop for script output
+// that the engine has sent, but that is not in the command output yet.
+const commandOutputWait = 500 * time.Millisecond
+
 // defaultContainerTimeout limits a container_enable, container_disable or
 // container_status command.
 const defaultContainerTimeout = 30 * time.Second
@@ -118,6 +122,32 @@ func (o *commandOutput) show() string {
 	end := incompleteRune(o.buf)
 	o.seen = o.total - (len(o.buf) - end)
 	return o.textLocked(o.buf[:end])
+}
+
+// has reports whether the output contains each word of text, in this order.
+// Other output, for example stderr, can be between the words. Empty text has
+// no words to find, so it never matches: binary script output has no text.
+func (o *commandOutput) has(text string) bool {
+	o.mu.Lock()
+	rest := cleanOutput(strings.ToValidUTF8(string(o.buf), ""))
+	o.mu.Unlock()
+	words := 0
+	for word := range strings.FieldsSeq(text) {
+		words++
+		_, after, found := strings.Cut(rest, word)
+		if !found {
+			return false
+		}
+		rest = after
+	}
+	return words > 0
+}
+
+// hasOutput reports whether the output has any bytes.
+func (o *commandOutput) hasOutput() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.buf) > 0
 }
 
 // takeUnseen returns the output that no result has shown as a result block, or
@@ -339,6 +369,17 @@ func (b *stdoutBuffer) size() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.total
+}
+
+// text is the unread output without the marks of a result block. It leaves the
+// output unread.
+func (b *stdoutBuffer) text() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return cleanOutput(strings.ToValidUTF8(string(b.data), ""))
 }
 
 // incompleteRune returns where an unfinished UTF-8 sequence at the end of p
@@ -3094,9 +3135,9 @@ func (s *session) scriptLine(c *engineConn) string {
 // command) and waits for the resulting Xdebug connection. Like doAndWait but
 // for CLI commands instead of HTTP requests. When no breakpoints are set and the
 // script does not stop, it runs to completion and the command output is
-// returned. When breakpoints are set, the session pauses and the caller drives
-// it with run/step — the command output is not available until the script
-// finishes.
+// returned. At a stop, the command output until then is returned. When
+// breakpoints are set, the session pauses and the caller drives it with
+// run/step — the command output is not available until the script finishes.
 //
 // When no session is established (no engine connected, or the handshake failed)
 // the local command tree is killed and the error carries its output so far.
@@ -3177,6 +3218,7 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 			return "", fmt.Errorf("%w\ncommand output: %s", err, out)
 		}
 	}
+	printed := s.unreadOutput(attempt)
 	c2, state, block := s.outcome(attempt, true)
 	script := s.scriptLine(c2)
 	if state == "running" {
@@ -3237,6 +3279,48 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 		}
 		return "command completed" + script, nil
 	}
+	res := s.waitText("command", c2, state)
+	// At a stop, show the script output one time. The command output has it
+	// too, with other output, for example stderr. But an outside request can
+	// own the session: then the block stays, and status shows the command
+	// output later. A binary block has no text to find, so it stays too.
+	if state == "break" {
+		switch {
+		case block == "":
+			waitForOutput(callCtx, late.out, "")
+			if shown := late.out.show(); shown != "" {
+				res += "\noutput so far: " + shown
+			}
+		case strings.TrimSpace(printed) != "" && waitForOutput(callCtx, late.out, printed):
+			if shown := late.out.show(); shown != "" {
+				res += "\noutput so far: " + shown
+			}
+			block = ""
+		}
+	}
 	keep()
-	return withStdout(s.waitText("command", c2, state)+script, nil, block)
+	return withStdout(res+script, nil, block)
+}
+
+// waitForOutput waits until out has text, or any output when text is empty,
+// and reports whether it has it. The copy from the engine can be faster than
+// the output pipe of the command.
+func waitForOutput(ctx context.Context, out *commandOutput, text string) bool {
+	match := func() bool {
+		if text == "" {
+			return out.hasOutput()
+		}
+		return out.has(text)
+	}
+	limit := time.After(commandOutputWait)
+	for !match() {
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-limit:
+			return match()
+		case <-ctx.Done():
+			return match()
+		}
+	}
+	return true
 }

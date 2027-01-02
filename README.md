@@ -434,8 +434,14 @@ unexpected status, the sentence is `xdbg closed the connection before the script
 reported its end: <cause>; the script may still run`, with the cause.
 
 When the connection closed first, or `stop` or `detach` ended the session, `run_command` also returns the command output.
-When the session still runs, `run_command` adds `output so far: …` with the
-command output until then.
+When the session still runs or stopped, `run_command` adds `output so far: …`
+with the command output until then, for example stderr. At a stop, this text
+includes the script output, so the reply has no stdout block. If the command
+output does not have all of the script output, the reply has the stdout block
+instead, and `xdbg_status` shows the command output
+[after the end of the command](#late-results). An example is an outside request
+that connects first. Binary script output keeps the `stdout` block, because the
+command output has no text to compare.
 
 xdbg does not close the connection of a script that still runs. The script, the
 HTTP request and the command continue. When the script ends, xdbg closes the
@@ -747,14 +753,15 @@ The size in the header counts the bytes that the script printed.
   instead. Only one of the two results shows it.
 - `xdbg_run_command` adds no block when the script ran to the end: the command
   output that it returns has the same stdout text. stderr is only in the command
-  output.
+  output. At a stop, `output so far: …` replaces the block in the same way (see
+  [Scripts without breakpoints](#scripts-without-breakpoints)).
 
 Limits:
 
 - **stderr cannot be captured.** Xdebug answers the DBGp `stderr` command with
   `success="0"` (checked with 3.3.2). So `STDERR`, `error_log()` and messages
   that PHP writes to stderr are not in the block. `xdbg_run_command` returns
-  them in the command output when the script runs to the end.
+  them in the command output when the script stops or runs to the end.
 - Under php-fpm, Xdebug also sends the **response headers** as output (checked
   with 3.3.2). So the block of a web request starts with them.
 - xdbg masks cookie values **in the stdout block only**. From `Set-Cookie:`
