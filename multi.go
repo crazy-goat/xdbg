@@ -949,8 +949,10 @@ func (s *session) continuation(ctx context.Context, c *engineConn, unlock func()
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		// After stop or detach there is nothing left to report, and neither is
-		// there after a cancel that came before the command was sent.
-		if !c.ended && !errors.Is(err, errCancelled) {
+		// there after a cancel that came before the command was sent. The error
+		// of a lost connection is in the report of the ended session, not in
+		// lastRun; an error that came while the connection lives is kept.
+		if !c.ended && !errors.Is(err, errCancelled) && (err == nil || c.live()) {
 			c.lastRun = c.summaryLocked(err)
 		}
 	}()
@@ -1314,7 +1316,7 @@ func (r lateReport) text() string {
 	out := fmt.Sprintf("\nended: session %d: %s", c.id, how)
 	// Where the script paused. The end itself, or the error of the lost
 	// connection, is in the line above.
-	if lastRun != "" && !finished && !strings.HasPrefix(lastRun, "error: ") {
+	if lastRun != "" && !finished {
 		out += fmt.Sprintf("\nlast_run: session %d: %s", c.id, lastRun)
 	}
 	if block != "" {

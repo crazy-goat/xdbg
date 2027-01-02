@@ -182,13 +182,19 @@ func TestLateReportKeepsLastRun(t *testing.T) {
 
 // A last_run that only repeats the end of the session is not in its report.
 func TestLateReportWithoutLastRun(t *testing.T) {
-	for name, c := range map[string]*engineConn{
-		completedReport: {id: 1, finished: true, lastRun: "state=stopping location=-"},
-		lostReport:      {id: 1, lastRun: "error: run: EOF"},
-	} {
-		if got := (lateReport{conn: c, awaited: true}).text(); got != "\n"+name {
-			t.Errorf("report = %q; want %q", got, "\n"+name)
-		}
+	c := &engineConn{id: 1, finished: true, lastRun: "state=stopping location=-"}
+	if got := (lateReport{conn: c, awaited: true}).text(); got != "\n"+completedReport {
+		t.Errorf("report = %q; want %q", got, "\n"+completedReport)
+	}
+}
+
+// An error that a command returned while the connection lived stays in the
+// report of the lost session.
+func TestLateReportKeepsErrorLastRun(t *testing.T) {
+	c := &engineConn{id: 1, lastRun: "error: run: timed out"}
+	want := "\n" + lostReport + "\nlast_run: session 1: error: run: timed out"
+	if got := (lateReport{conn: c, awaited: true}).text(); got != want {
+		t.Errorf("report = %q; want %q", got, want)
 	}
 }
 
