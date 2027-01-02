@@ -427,6 +427,10 @@ does not wait.
 | The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 | `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 
+When xdbg closes the connection itself because the `run` got an error reply or an
+unexpected status, the sentence is `xdbg closed the connection before the script
+reported its end: <cause>; the script may still run`, with the cause.
+
 When the connection closed first, or `stop` or `detach` ended the session, `run_command` also returns the command output.
 When the session still runs, `run_command` adds `output so far: …` with the
 command output until then.
@@ -528,6 +532,9 @@ next session. A script that started without breakpoints
 takes effect there.
 If the engine refuses a removal at the next stop, the result has a
 `note: removed breakpoint <id> is still set in the engine: …` line.
+When the connection ends before xdbg sets a queued breakpoint, the `run` or step
+that follows returns `no active session` with a note that names the cause:
+`note: the connection ended before breakpoint <qid> <file>:<line> was set: …`.
 
 ### Stop and detach of a running script
 
@@ -958,6 +965,9 @@ the new session stay.
 With one session, if the engine refuses to remove a breakpoint, the reply has a
 note line with its id and the error: `note: the engine did not remove breakpoint
 <id> …`. The script can still stop there.
+If the connection ends during the clear, the reply adds `note: session <id> lost
+the connection during the clear; its breakpoints may stay in the engine`. The
+same note, with `during the removal`, appears when a removal loses the connection.
 
 ### `xdbg_watch_add(string expression)`
 Adds a watch expression and returns `watch <id> added: <expr>`. xdbg evaluates

@@ -409,3 +409,71 @@ func TestRefusedLateRemovalIsReported(t *testing.T) {
 		t.Errorf("run = %q", got)
 	}
 }
+
+// A long engine error in a clear or removal note is cut at 200 bytes, as the
+// note of applyQueued.
+func TestBreakpointClearErrorIsCut(t *testing.T) {
+	s, eng := newActivePipe(t)
+	long := strings.Repeat("e", 300)
+	s.pending = []bp{applied(s, "1001", bp{file: "/d/b.php", line: 4, qid: "q1"})}
+	go eng.respond("<response command=\"breakpoint_remove\"><error code=\"205\"><message>" + long + "</message></error></response>")
+	text, err := s.BreakpointClearAll()
+	const prefix = "cleared 1 breakpoint(s)\nnote: the engine did not remove breakpoint q1 /l/b.php:4: breakpoint_remove error 205: "
+	if err != nil || !strings.HasPrefix(text, prefix) || !strings.HasSuffix(text, "…") || len(text) > len(prefix)+200 {
+		t.Fatalf("BreakpointClearAll = %q, %v; want the error cut at 200 bytes", text, err)
+	}
+}
+
+func TestBreakpointRemoveErrorIsCut(t *testing.T) {
+	s, a, b := twoSessions(t)
+	long := strings.Repeat("e", 300)
+	remove := callAsync(func() (string, error) { return s.BreakpointRemove("q1") })
+	a.reply(a.next("breakpoint_remove"), "<response command=\"breakpoint_remove\"><error code=\"205\"><message>"+long+"</message></error></response>")
+	b.reply(b.next("breakpoint_remove"), bpRemoved)
+	got := await(t, remove)
+	const prefix = "removed q1\nnote: session 1 keeps the breakpoint: breakpoint_remove error 205: "
+	if !strings.HasPrefix(got, prefix) || !strings.HasSuffix(got, "…") || len(got) > len(prefix)+200 {
+		t.Fatalf("BreakpointRemove = %q; want the error cut at 200 bytes", got)
+	}
+}
+
+// A connection that ends during a clear or a removal leaves a note that names
+// the lost connection.
+func TestBreakpointEndLostConnection(t *testing.T) {
+	t.Run("clear", func(t *testing.T) {
+		s, a := pausedA(t, 1)
+		clear := callAsync(s.BreakpointClearAll)
+		a.next("breakpoint_remove")
+		_ = a.conn.Close()
+		want := "cleared 1 breakpoint(s)\nnote: session 1 lost the connection during the clear; its breakpoints may stay in the engine"
+		if got := await(t, clear); got != want {
+			t.Fatalf("breakpoint_clear = %q; want %q", got, want)
+		}
+	})
+	t.Run("remove", func(t *testing.T) {
+		s, a, b := twoSessions(t)
+		remove := callAsync(func() (string, error) { return s.BreakpointRemove("q1") })
+		a.reply(a.next("breakpoint_remove"), bpRemoved)
+		b.next("breakpoint_remove")
+		_ = b.conn.Close()
+		want := "removed q1\nnote: session 2 lost the connection during the removal; its breakpoints may stay in the engine"
+		if got := await(t, remove); got != want {
+			t.Fatalf("breakpoint_remove = %q; want %q", got, want)
+		}
+	})
+}
+
+// When applyQueued loses the connection, the run that follows names the cause
+// instead of only reporting no active session.
+func TestQueuedBreakpointLostConnectionBeforeRun(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 9, qid: "q2"}}
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	eng.readCmd() // the breakpoint_set
+	_ = eng.conn.Close()
+	const want = "error: no active session\nnote: the connection ended before breakpoint q2 /l/a.php:9 was set: "
+	got := await(t, run)
+	if !strings.HasPrefix(got, want) || strings.Count(got, "\n") != 1 {
+		t.Fatalf("run = %q; want %q and the cause", got, want)
+	}
+}
