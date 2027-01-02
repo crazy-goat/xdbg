@@ -132,6 +132,89 @@ func TestLateScriptReportRace(t *testing.T) {
 	}
 }
 
+// unreadLastRun pauses session 1 after its run has returned early, because
+// session 2, the active one now, paused. No status has shown that pause.
+func unreadLastRun(t *testing.T) (s *session, a, b *multiEngine) {
+	t.Helper()
+	s, a = pausedA(t, 3)
+	run := callAsync(func() (string, error) { return s.step("run", false) })
+	cmd := a.next("run")
+	waitFor(t, "the listener", func() bool { return listenerAddr(s) != "" })
+	b = dialMulti(t, listenerAddr(s), "b.php")
+	b.breakAt(b.next("run"), "b.php", "4")
+	await(t, run)
+	c, err := s.pick(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.breakAt(cmd, "a.php", "8")
+	waitFor(t, "the reply of session 1", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.lastRun != ""
+	})
+	return s, a, b
+}
+
+const unreadStop = "last_run: state=break location=/l/a.php:8"
+
+// The report of a lost session has the last_run that no status showed.
+func TestLateReportKeepsLastRun(t *testing.T) {
+	s, a, _ := unreadLastRun(t)
+	_ = a.conn.Close()
+	a.wantGone()
+	waitFor(t, "the report", func() bool { return s.hasReportOf(1) })
+	wantErr := "no session 1 (live: 2); it ended: call status without session for its report"
+	if _, err := s.statusOf(1); err == nil || err.Error() != wantErr {
+		t.Fatalf("status of session 1 = %v; want %q", err, wantErr)
+	}
+	want := lostReport + "\nlast_run: session 1: state=break location=/l/a.php:8"
+	if got := s.Status(); !strings.HasSuffix(got, "\n"+want) {
+		t.Fatalf("status = %q; want suffix %q", got, want)
+	}
+	if got := s.Status(); strings.Contains(got, "last_run") || strings.Contains(got, "ended:") {
+		t.Fatalf("second status = %q", got)
+	}
+	if _, err := s.statusOf(1); err == nil || err.Error() != "no session 1 (live: 2)" {
+		t.Fatalf("status of session 1 = %v", err)
+	}
+}
+
+// A last_run that only repeats the end of the session is not in its report.
+func TestLateReportWithoutLastRun(t *testing.T) {
+	c := &engineConn{id: 1, finished: true, lastRun: "state=stopping location=-"}
+	if got := (lateReport{conn: c, awaited: true}).text(); got != "\n"+completedReport {
+		t.Errorf("report = %q; want %q", got, "\n"+completedReport)
+	}
+}
+
+// An error that a command returned while the connection lived stays in the
+// report of the lost session.
+func TestLateReportKeepsErrorLastRun(t *testing.T) {
+	c := &engineConn{id: 1, lastRun: "error: run: timed out"}
+	want := "\n" + lostReport + "\nlast_run: session 1: error: run: timed out"
+	if got := (lateReport{conn: c, awaited: true}).text(); got != want {
+		t.Errorf("report = %q; want %q", got, want)
+	}
+}
+
+// Nothing shows an unread last_run after stop or detach, so their reply does.
+func TestEndShowsUnreadLastRun(t *testing.T) {
+	for tool, done := range map[string]string{"stop": "stopped", "detach": "detached"} {
+		t.Run(tool, func(t *testing.T) {
+			s, a, _ := unreadLastRun(t)
+			end := callAsync(func() (string, error) { return s.end(1, tool, done, &taken{}) })
+			a.reply(a.next(tool), `<response command="`+tool+`" status="stopped"/>`)
+			if got, want := await(t, end), done+"\n"+unreadStop; got != want {
+				t.Fatalf("%s = %q; want %q", tool, got, want)
+			}
+			if got := s.Status(); strings.Contains(got, "last_run") {
+				t.Fatalf("status = %q", got)
+			}
+		})
+	}
+}
+
 // A call that sees the end of its script leaves no report.
 func TestNoReportForSeenEnd(t *testing.T) {
 	s := newMultiSession(t, 1, false)
@@ -333,6 +416,13 @@ func TestRunCommandShowsItsOutputAtAStop(t *testing.T) {
 			paused + "\nscript: /l/a.php" + block,
 			ended + "\n--- command output (8 bytes) ---\n| warning\n--- end of command output ---",
 		},
+		// Binary script output has no text to find in the command output, so
+		// the stdout block stays.
+		"binary script output": {
+			"printf '\\377\\376' >&2; %s", true, "\xff\xfe",
+			paused + "\nscript: /l/a.php\n--- stdout (2 bytes) ---\n[2 bytes of binary output]\n--- end of stdout ---",
+			ended + "\n--- command output (2 bytes) ---\n--- end of command output ---",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -363,6 +453,33 @@ func TestRunCommandShowsItsOutputAtAStop(t *testing.T) {
 				t.Fatalf("status = %q; want the end %q", got, tc.late)
 			}
 		})
+	}
+}
+
+// Empty text has no words to find, also when the output is still empty.
+func TestCommandOutputHasNeedsWords(t *testing.T) {
+	var out commandOutput
+	if out.has("") || out.has("   \n") {
+		t.Error("has(empty) = true; want false")
+	}
+	_, _ = out.Write([]byte("warning"))
+	if !out.has("warning") || out.has("other") {
+		t.Error("has did not compare the words of the output")
+	}
+}
+
+// waitForOutput with empty text waits for output that arrives later.
+func TestWaitForOutputWaitsForAnyOutput(t *testing.T) {
+	var out commandOutput
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = out.Write([]byte("warning"))
+	}()
+	if !waitForOutput(t.Context(), &out, "") {
+		t.Fatal("waitForOutput = false; want true")
+	}
+	if got := out.show(); got != "warning" {
+		t.Errorf("show = %q; want warning", got)
 	}
 }
 

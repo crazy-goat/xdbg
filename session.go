@@ -125,19 +125,29 @@ func (o *commandOutput) show() string {
 }
 
 // has reports whether the output contains each word of text, in this order.
-// Other output, for example stderr, can be between the words.
+// Other output, for example stderr, can be between the words. Empty text has
+// no words to find, so it never matches: binary script output has no text.
 func (o *commandOutput) has(text string) bool {
 	o.mu.Lock()
 	rest := cleanOutput(strings.ToValidUTF8(string(o.buf), ""))
 	o.mu.Unlock()
+	words := 0
 	for word := range strings.FieldsSeq(text) {
+		words++
 		_, after, found := strings.Cut(rest, word)
 		if !found {
 			return false
 		}
 		rest = after
 	}
-	return true
+	return words > 0
+}
+
+// hasOutput reports whether the output has any bytes.
+func (o *commandOutput) hasOutput() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.buf) > 0
 }
 
 // takeUnseen returns the output that no result has shown as a result block, or
@@ -1429,6 +1439,8 @@ func (s *session) applyQueued(c *engineConn) string {
 		r, _, err := c.send("breakpoint_set", p.setArgs(), 0)
 		if r == nil {
 			log.Printf("session %d: breakpoint %s stays queued: %v", c.id, p.qid, err)
+			fmt.Fprintf(&kept, "\nnote: the connection ended before breakpoint %s %s was set: %s",
+				p.qid, p.describe(s.toHost), truncateBytes(escapeLine(err.Error()), 200))
 			break
 		}
 		answer := engineBP{id: r.ID}
@@ -1459,6 +1471,15 @@ func (s *session) applyQueued(c *engineConn) string {
 		return kept.String() + rejected.String()
 	}
 	return kept.String() + "\nnote: queued breakpoints are active now: " + strings.Join(active, ", ") + rejected.String()
+}
+
+// withNotes adds the notes of applyQueued to err, so that the caller of a
+// command that could not be sent sees why the connection ended.
+func withNotes(err error, notes string) error {
+	if notes == "" {
+		return err
+	}
+	return fmt.Errorf("%w%s", err, notes)
 }
 
 // whenApplied tells when a queued breakpoint takes effect. The note of a running
@@ -1804,15 +1825,20 @@ func (s *session) removeFromEngines(removals []engineRemoval) string {
 	failed := map[*engineConn]bool{}
 	for _, r := range removals {
 		_, _, err := s.cmdOn(r.c, "breakpoint_remove", "-d "+r.id)
-		if err == nil || !r.c.live() {
+		if err == nil {
 			continue
 		}
-		note := fmt.Sprintf("\nnote: session %d keeps the breakpoint: %v", r.c.id, err)
-		if isRefusal(err) {
+		var note string
+		switch {
+		case !r.c.live():
+			note = fmt.Sprintf("\nnote: session %d lost the connection during the removal; its breakpoints may stay in the engine", r.c.id)
+		case isRefusal(err):
 			r.c.mu.Lock()
 			r.c.removeIDs = append(r.c.removeIDs, r.id)
 			r.c.mu.Unlock()
 			note = fmt.Sprintf("\nnote: session %d can still stop at a removed breakpoint one time; xdbg removes it at the next stop of the session", r.c.id)
+		default:
+			note = fmt.Sprintf("\nnote: session %d keeps the breakpoint: %s", r.c.id, truncateBytes(escapeLine(err.Error()), 200))
 		}
 		if !failed[r.c] {
 			failed[r.c] = true
@@ -1898,17 +1924,30 @@ func (s *session) BreakpointClearAll() (string, error) {
 	// breakpoint that the engine does not remove stays in the engine, so the
 	// reply names it.
 	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
+	lost := false
 	for _, a := range applied {
 		if c == nil {
 			break
 		}
-		if _, _, err := c.send("breakpoint_remove", "-d "+a.id, 0); err != nil && c.live() {
-			out += fmt.Sprintf("\nnote: the engine did not remove breakpoint %s %s: %v", a.bp.qid, a.bp.describe(s.toHost), err)
+		_, _, err := c.send("breakpoint_remove", "-d "+a.id, 0)
+		if err == nil {
+			continue
 		}
+		if c.live() {
+			out += fmt.Sprintf("\nnote: the engine did not remove breakpoint %s %s: %s",
+				a.bp.qid, a.bp.describe(s.toHost), truncateBytes(escapeLine(err.Error()), 200))
+			continue
+		}
+		lost = true
+		break
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if now := s.liveLocked(); c != nil && now != nil && now != c {
+	replaced := c != nil && s.liveLocked() != nil && s.liveLocked() != c
+	if lost && !replaced {
+		out += fmt.Sprintf("\nnote: session %d lost the connection during the clear; its breakpoints may stay in the engine", c.id)
+	}
+	if replaced {
 		out += "\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)"
 	}
 	return out, nil
@@ -2129,7 +2168,7 @@ func (s *session) stepOf(ctx context.Context, id int, cmd string, withLocals boo
 		}
 		r, _, err := c.send(cmd, "", 0)
 		if err != nil {
-			return "", err
+			return "", withNotes(err, notes)
 		}
 		multi := s.multi()
 		c.mu.Lock()
@@ -2311,7 +2350,7 @@ func (s *session) runToLineBody(cancelled func() bool, c *engineConn, cpath stri
 	b := bp{file: cpath, line: line, temporary: true}
 	r, _, err := c.send("breakpoint_set", b.setArgs(), 0)
 	if err != nil {
-		return "", err
+		return "", withNotes(err, notes)
 	}
 	id := r.ID
 	// A cancelled call does not resume the script, but it removes the breakpoint.
@@ -2333,10 +2372,10 @@ func (s *session) runToLineBody(cancelled func() bool, c *engineConn, cpath stri
 		}
 	}
 	if err != nil && unknown {
-		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, escapeLine(id))
+		return "", withNotes(fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, escapeLine(id)), notes)
 	}
 	if err != nil {
-		return "", err
+		return "", withNotes(err, notes)
 	}
 	multi := s.multi()
 	c.mu.Lock()
@@ -2671,11 +2710,18 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 	// not come back as last_run. A failed command changes nothing here, because
 	// the connection is dropped in every case.
 	c.mu.Lock()
+	lastRun := c.lastRun
+	if c.finished {
+		lastRun = "" // the script is at its end, which this command ends too
+	}
 	c.ended, c.lastRun = true, ""
 	output := c.stdout
 	c.mu.Unlock()
 	// It does not take seqMu: control commands must not wait behind a hung
 	// multi-command sequence or a pending run.
+	if lastRun != "" {
+		done += "\nlast_run: " + lastRun // no later result shows it
+	}
 	wasLive := c.live() // without a connection, there is none to drop
 	r, _, err := c.send(name, "", controlTimeout)
 	if err != nil {
@@ -2684,12 +2730,14 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 		// refused the command. Without an answer, the note below says so.
 		if r != nil {
 			done += "\n" + truncateBytes(escapeLine(err.Error()), 200)
+			t.whole = true
 		}
 	}
 	// Without a response, nothing confirms what the script does now.
 	c.mu.Lock()
 	if wasLive && r == nil && !c.finished {
 		done += "\nthe engine did not answer, so xdbg dropped the connection; the script may still run"
+		t.whole = true
 	}
 	c.mu.Unlock()
 	s.mu.Lock()
@@ -2715,7 +2763,8 @@ func (s *session) end(id int, name, done string, t *taken) (string, error) {
 	block := output.take()
 	// The end hides a late report of the session, so then this result alone
 	// tells the end.
-	t.session, t.whole = c.id, block != "" || s.hasReport(c)
+	t.session = c.id
+	t.whole = t.whole || lastRun != "" || block != "" || s.hasReport(c)
 	return withStdout(done, nil, block)
 }
 
@@ -3234,28 +3283,43 @@ func (s *session) runCommand(callCtx context.Context, command string, timeout ti
 	// At a stop, show the script output one time. The command output has it
 	// too, with other output, for example stderr. But an outside request can
 	// own the session: then the block stays, and status shows the command
-	// output later.
-	if state == "break" && (block == "" || waitForOutput(callCtx, late.out, printed)) {
-		if shown := late.out.show(); shown != "" {
-			res += "\noutput so far: " + shown
+	// output later. A binary block has no text to find, so it stays too.
+	if state == "break" {
+		switch {
+		case block == "":
+			waitForOutput(callCtx, late.out, "")
+			if shown := late.out.show(); shown != "" {
+				res += "\noutput so far: " + shown
+			}
+		case strings.TrimSpace(printed) != "" && waitForOutput(callCtx, late.out, printed):
+			if shown := late.out.show(); shown != "" {
+				res += "\noutput so far: " + shown
+			}
+			block = ""
 		}
-		block = ""
 	}
 	keep()
 	return withStdout(res+script, nil, block)
 }
 
-// waitForOutput waits until out has text, and reports whether it does. The
-// copy from the engine can be faster than the output pipe of the command.
+// waitForOutput waits until out has text, or any output when text is empty,
+// and reports whether it has it. The copy from the engine can be faster than
+// the output pipe of the command.
 func waitForOutput(ctx context.Context, out *commandOutput, text string) bool {
+	match := func() bool {
+		if text == "" {
+			return out.hasOutput()
+		}
+		return out.has(text)
+	}
 	limit := time.After(commandOutputWait)
-	for !out.has(text) {
+	for !match() {
 		select {
 		case <-time.After(10 * time.Millisecond):
 		case <-limit:
-			return out.has(text)
+			return match()
 		case <-ctx.Done():
-			return out.has(text)
+			return match()
 		}
 	}
 	return true

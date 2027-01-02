@@ -114,6 +114,9 @@ type engineConn struct {
 	// packet).
 	contTx int
 	ended  bool // stop or detach ends it; guarded by mu
+	// endCause says why xdbg closed the connection itself, for unfinished and
+	// the late report; guarded by mu.
+	endCause string
 	// settled is closed when the goroutine of the last run or step is done with
 	// the connection; guarded by mu.
 	settled chan struct{}
@@ -212,6 +215,8 @@ func (c *engineConn) unfinished() string {
 		return ""
 	case c.ended:
 		return "stop or detach ended the session before the script reported its end; the script may still run"
+	case c.endCause != "":
+		return "xdbg closed the connection before the script reported its end: " + c.endCause + "; the script may still run"
 	default:
 		return "the Xdebug connection closed before the script reported its end; the script may still run"
 	}
@@ -372,6 +377,14 @@ func (c *engineConn) setNotes(notes string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.bpNotes = notes
+}
+
+// setEndCause records why xdbg closed the connection itself, so that the texts
+// of its end name the cause.
+func (c *engineConn) setEndCause(cause string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.endCause = cause
 }
 
 // dropLocked closes the engine connection and resets its state. Caller holds

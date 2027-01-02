@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - When `stop` or `detach` ends a session, a pending `run` or step call now says so. Before, it returned a raw network error, for example `use of closed network connection` (#207)
 - The `run_command` result now names the script that connected, in the line `script: <path>` after the command output. When an outside request connects before the command, the result describes that request, and before nothing showed it. **This can break a client that compares the whole result.** (#246)
 - At a stop, `run_command` now returns `output so far: …` with the command output until then, for example stderr. Before, only `status` showed it, after the end of the command. The script output is in this text, so the reply has the `stdout` block only when the command output does not have all of it. **This can break a client that compares the whole result.** (#258)
+- `breakpoint_clear` and `breakpoint_remove` now add a note when the connection ends during the operation. Their `note:` lines for an engine error now cut a long message at 200 bytes, as the notes of a queued breakpoint do (#229)
+- When the connection ends before xdbg sets a queued breakpoint, the `run` or step that follows now returns `no active session` with the note that names the cause (#229)
+- When xdbg closes the connection after a `run` error reply or an unexpected status, the result and the `status` report now name the cause. Before, they said that the Xdebug connection closed (#229)
+- `stop` and `detach` now show a `last_run` that no `status` showed, and `status` shows it with the end of a session that it lost (`last_run: session N: …`). Before, that result was lost (#247)
+- A cancelled `stop` or `detach` no longer loses the engine error or `the engine did not answer …`. The next `status` shows it (#247)
+- The error `no session N` now says when `status` without `session` has the report of that session (#247)
 
 ## [0.8.0] - 2026-12-30
 

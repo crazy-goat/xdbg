@@ -293,7 +293,8 @@ the call still works, but no process can join; only the log says so.
   which session is active. A string with a number, such as `"2"`, also works.
   Another value that is not a positive integer is an error. The other tools
   return an error when `session` is set. An unknown number returns `no session 5 (live: 1, 2)`, or
-  `no session 5 (no live sessions)`.
+  `no session 5 (no live sessions)`. When `status` still has the
+  [late result](#late-results) of that session, the error says so.
 - With more than one session, the results of `run`, `step_*`, `run_to_line`,
   `pause`, `stack` and `breakpoint_list` have a `session=N` line.
 - `xdbg_run`, `xdbg_step_*` and `xdbg_run_to_line` return early when another
@@ -313,7 +314,8 @@ the call still works, but no process can join; only the log says so.
   exception. Then the next command for it returns `session N ended: …`, and it
   needs no `stop`. When the first session has stopped in the meantime, `xdbg_status` shows
   the result once, as `last_run: …`. Its script output comes with its next
-  result.
+  result. `stop` and `detach` show an unread `last_run` in their reply, and the
+  next `run` or step of that session drops it.
 - `xdbg_request`, `xdbg_listen` and `xdbg_run_command` follow their first
   connection. They also return when a session stops at a breakpoint after that
   connection. Only one of these calls waits for its first connection at a time;
@@ -427,6 +429,10 @@ does not wait.
 | The connection closed first | `… fired; the Xdebug connection closed before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 | `stop` or `detach` ended the session | `… fired; stop or detach ended the session before the script reported its end; the script may still run` | `state=no session`, then the same sentence |
 
+When xdbg closes the connection itself because the `run` got an error reply or an
+unexpected status, the sentence is `xdbg closed the connection before the script
+reported its end: <cause>; the script may still run`, with the cause.
+
 When the connection closed first, or `stop` or `detach` ended the session, `run_command` also returns the command output.
 When the session still runs or stopped, `run_command` adds `output so far: …`
 with the command output until then, for example stderr. At a stop, this text
@@ -434,7 +440,8 @@ includes the script output, so the reply has no stdout block. If the command
 output does not have all of the script output, the reply has the stdout block
 instead, and `xdbg_status` shows the command output
 [after the end of the command](#late-results). An example is an outside request
-that connects first.
+that connects first. Binary script output keeps the `stdout` block, because the
+command output has no text to compare.
 
 xdbg does not close the connection of a script that still runs. The script, the
 HTTP request and the command continue. When the script ends, xdbg closes the
@@ -482,7 +489,8 @@ command_ended: bin/console app:import: exit status 1
 
 - `ended: session N: script completed` or `ended: session N: the connection
   closed before the script reported its end`. The `stdout` block has the
-  [script output](#script-output) that no result showed.
+  [script output](#script-output) that no result showed. When the connection
+  closed at a pause that no result showed, `last_run: session N: …` says where.
 - xdbg makes this report when a result said that the script runs or is paused,
   or when output is unread. A session that `stop` or `detach` ended has no
   report. A call that returns the end of the script leaves no report.
@@ -533,6 +541,9 @@ next session. A script that started without breakpoints
 takes effect there.
 If the engine refuses a removal at the next stop, the result has a
 `note: removed breakpoint <id> is still set in the engine: …` line.
+When the connection ends before xdbg sets a queued breakpoint, the `run` or step
+that follows returns `no active session` with a note that names the cause:
+`note: the connection ended before breakpoint <qid> <file>:<line> was set: …`.
 
 ### Stop and detach of a running script
 
@@ -623,9 +634,11 @@ xdbg keeps this data of a cancelled call:
 
 - `eval`, `stop` and `detach` with script output: the whole text of the response,
   or its error.
-- `stop` and `detach` of a session with an unread [late result](#late-results):
-  the whole text of the response. xdbg does not show that late result, because
-  the session ended with `stop` or `detach`.
+- `stop` and `detach` of a session with an unread [late result](#late-results)
+  or `last_run`: the whole text of the response. xdbg does not show that result
+  again, because the session ended with `stop` or `detach`.
+- `stop` and `detach` that the engine refused or did not answer: the whole text
+  of the response.
 - `status` and `session_select`: the `last_run:` line and the
   [late results](#late-results). The late results stay as they were. The other
   lines of the status are old, so xdbg does not keep them.
@@ -964,6 +977,10 @@ the new session stay.
 With one session, if the engine refuses to remove a breakpoint, the reply has a
 note line with its id and the error: `note: the engine did not remove breakpoint
 <id> …`. The script can still stop there.
+If the connection ends during the clear, the reply adds `note: session <id> lost
+the connection during the clear; its breakpoints may stay in the engine`. With
+more than one session, the same note, with `during the removal`, appears when a
+removal loses the connection.
 
 ### `xdbg_watch_add(string expression)`
 Adds a watch expression and returns `watch <id> added: <expr>`. xdbg evaluates

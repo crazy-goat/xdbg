@@ -80,10 +80,14 @@ func (s *session) pickLocked(id int) (*engineConn, error) {
 		}
 		ids = append(ids, strconv.Itoa(c.id))
 	}
-	if len(ids) == 0 {
-		return nil, fmt.Errorf("no session %d (no live sessions)", id)
+	live := "no live sessions"
+	if len(ids) > 0 {
+		live = "live: " + strings.Join(ids, ", ")
 	}
-	return nil, fmt.Errorf("no session %d (live: %s)", id, strings.Join(ids, ", "))
+	if s.hasReportOf(id) {
+		return nil, fmt.Errorf("no session %d (%s); it ended: call status without session for its report", id, live)
+	}
+	return nil, fmt.Errorf("no session %d (%s)", id, live)
 }
 
 func (s *session) pick(id int) (*engineConn, error) {
@@ -812,6 +816,15 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt) {
 		if err != nil {
 			log.Printf("session %d: %v", c.id, err)
 		}
+		// Only the reply of the engine names a cause; a lost connection keeps
+		// its own text.
+		if r != nil {
+			cause := fmt.Sprintf("the run reply had status %q", r.Status)
+			if err != nil {
+				cause = err.Error()
+			}
+			c.setEndCause(truncateBytes(escapeLine(cause), 200))
+		}
 		s.dropConn(c)
 	default:
 		c.setNotes(s.applyQueued(c))
@@ -945,8 +958,10 @@ func (s *session) continuation(ctx context.Context, c *engineConn, unlock func()
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		// After stop or detach there is nothing left to report, and neither is
-		// there after a cancel that came before the command was sent.
-		if !c.ended && !errors.Is(err, errCancelled) {
+		// there after a cancel that came before the command was sent. The error
+		// of a lost connection is in the report of the ended session, not in
+		// lastRun; an error that came while the connection lives is kept.
+		if !c.ended && !errors.Is(err, errCancelled) && (err == nil || c.live()) {
 			c.lastRun = c.summaryLocked(err)
 		}
 	}()
@@ -1207,6 +1222,13 @@ func (s *session) trimReportsLocked() {
 	}
 }
 
+// hasReportOf reports whether a report of the ended session id waits for status.
+func (s *session) hasReportOf(id int) bool {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	return slices.ContainsFunc(s.reports, func(r lateReport) bool { return r.conn != nil && r.conn.id == id })
+}
+
 // hasReport reports whether a report of c waits for status.
 func (s *session) hasReport(c *engineConn) bool {
 	s.repMu.Lock()
@@ -1290,7 +1312,8 @@ func (r lateReport) text() string {
 	}
 	c := r.conn
 	c.mu.Lock()
-	ended, finished, output := c.ended, c.finished, c.stdout
+	ended, finished, cause, output, lastRun := c.ended, c.finished, c.endCause, c.stdout, c.lastRun
+	c.lastRun = ""
 	c.mu.Unlock()
 	if ended {
 		return "" // stop or detach came after the drop
@@ -1303,10 +1326,18 @@ func (r lateReport) text() string {
 		return ""
 	}
 	how := "the connection closed before the script reported its end"
-	if finished {
+	switch {
+	case finished:
 		how = "script completed"
+	case cause != "":
+		how = "xdbg closed the connection before the script reported its end: " + cause
 	}
 	out := fmt.Sprintf("\nended: session %d: %s", c.id, how)
+	// Where the script paused. The end itself, or the error of the lost
+	// connection, is in the line above.
+	if lastRun != "" && !finished {
+		out += fmt.Sprintf("\nlast_run: session %d: %s", c.id, lastRun)
+	}
 	if block != "" {
 		out += "\n" + block
 	}
