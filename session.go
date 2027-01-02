@@ -1398,6 +1398,8 @@ func (s *session) applyQueued(c *engineConn) string {
 		r, _, err := c.send("breakpoint_set", p.setArgs(), 0)
 		if r == nil {
 			log.Printf("session %d: breakpoint %s stays queued: %v", c.id, p.qid, err)
+			fmt.Fprintf(&kept, "\nnote: the connection ended before breakpoint %s %s was set: %s",
+				p.qid, p.describe(s.toHost), truncateBytes(escapeLine(err.Error()), 200))
 			break
 		}
 		answer := engineBP{id: r.ID}
@@ -1428,6 +1430,15 @@ func (s *session) applyQueued(c *engineConn) string {
 		return kept.String() + rejected.String()
 	}
 	return kept.String() + "\nnote: queued breakpoints are active now: " + strings.Join(active, ", ") + rejected.String()
+}
+
+// withNotes adds the notes of applyQueued to err, so that the caller of a
+// command that could not be sent sees why the connection ended.
+func withNotes(err error, notes string) error {
+	if notes == "" {
+		return err
+	}
+	return fmt.Errorf("%w%s", err, notes)
 }
 
 // whenApplied tells when a queued breakpoint takes effect. The note of a running
@@ -1773,15 +1784,20 @@ func (s *session) removeFromEngines(removals []engineRemoval) string {
 	failed := map[*engineConn]bool{}
 	for _, r := range removals {
 		_, _, err := s.cmdOn(r.c, "breakpoint_remove", "-d "+r.id)
-		if err == nil || !r.c.live() {
+		if err == nil {
 			continue
 		}
-		note := fmt.Sprintf("\nnote: session %d keeps the breakpoint: %v", r.c.id, err)
-		if isRefusal(err) {
+		var note string
+		switch {
+		case !r.c.live():
+			note = fmt.Sprintf("\nnote: session %d lost the connection during the removal; its breakpoints may stay in the engine", r.c.id)
+		case isRefusal(err):
 			r.c.mu.Lock()
 			r.c.removeIDs = append(r.c.removeIDs, r.id)
 			r.c.mu.Unlock()
 			note = fmt.Sprintf("\nnote: session %d can still stop at a removed breakpoint one time; xdbg removes it at the next stop of the session", r.c.id)
+		default:
+			note = fmt.Sprintf("\nnote: session %d keeps the breakpoint: %s", r.c.id, truncateBytes(escapeLine(err.Error()), 200))
 		}
 		if !failed[r.c] {
 			failed[r.c] = true
@@ -1867,17 +1883,30 @@ func (s *session) BreakpointClearAll() (string, error) {
 	// breakpoint that the engine does not remove stays in the engine, so the
 	// reply names it.
 	out := fmt.Sprintf("cleared %d breakpoint(s)", len(pending))
+	lost := false
 	for _, a := range applied {
 		if c == nil {
 			break
 		}
-		if _, _, err := c.send("breakpoint_remove", "-d "+a.id, 0); err != nil && c.live() {
-			out += fmt.Sprintf("\nnote: the engine did not remove breakpoint %s %s: %v", a.bp.qid, a.bp.describe(s.toHost), err)
+		_, _, err := c.send("breakpoint_remove", "-d "+a.id, 0)
+		if err == nil {
+			continue
 		}
+		if c.live() {
+			out += fmt.Sprintf("\nnote: the engine did not remove breakpoint %s %s: %s",
+				a.bp.qid, a.bp.describe(s.toHost), truncateBytes(escapeLine(err.Error()), 200))
+			continue
+		}
+		lost = true
+		break
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if now := s.liveLocked(); c != nil && now != nil && now != c {
+	replaced := c != nil && s.liveLocked() != nil && s.liveLocked() != c
+	if lost && !replaced {
+		out += fmt.Sprintf("\nnote: session %d lost the connection during the clear; its breakpoints may stay in the engine", c.id)
+	}
+	if replaced {
 		out += "\nnote: the session was replaced during the clear; breakpoints of the new session stay (see breakpoint_list)"
 	}
 	return out, nil
@@ -2098,7 +2127,7 @@ func (s *session) stepOf(ctx context.Context, id int, cmd string, withLocals boo
 		}
 		r, _, err := c.send(cmd, "", 0)
 		if err != nil {
-			return "", err
+			return "", withNotes(err, notes)
 		}
 		multi := s.multi()
 		c.mu.Lock()
@@ -2280,7 +2309,7 @@ func (s *session) runToLineBody(cancelled func() bool, c *engineConn, cpath stri
 	b := bp{file: cpath, line: line, temporary: true}
 	r, _, err := c.send("breakpoint_set", b.setArgs(), 0)
 	if err != nil {
-		return "", err
+		return "", withNotes(err, notes)
 	}
 	id := r.ID
 	// A cancelled call does not resume the script, but it removes the breakpoint.
@@ -2302,10 +2331,10 @@ func (s *session) runToLineBody(cancelled func() bool, c *engineConn, cpath stri
 		}
 	}
 	if err != nil && unknown {
-		return "", fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, escapeLine(id))
+		return "", withNotes(fmt.Errorf("%w; the temporary breakpoint %s may still be set", err, escapeLine(id)), notes)
 	}
 	if err != nil {
-		return "", err
+		return "", withNotes(err, notes)
 	}
 	multi := s.multi()
 	c.mu.Lock()

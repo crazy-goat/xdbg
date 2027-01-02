@@ -816,6 +816,15 @@ func (s *session) autoRun(c *engineConn, attempt *acceptAttempt) {
 		if err != nil {
 			log.Printf("session %d: %v", c.id, err)
 		}
+		// Only the reply of the engine names a cause; a lost connection keeps
+		// its own text.
+		if r != nil {
+			cause := fmt.Sprintf("the run reply had status %q", r.Status)
+			if err != nil {
+				cause = err.Error()
+			}
+			c.setEndCause(truncateBytes(escapeLine(cause), 200))
+		}
 		s.dropConn(c)
 	default:
 		c.setNotes(s.applyQueued(c))
@@ -1296,7 +1305,7 @@ func (r lateReport) text() string {
 	}
 	c := r.conn
 	c.mu.Lock()
-	ended, finished, output, lastRun := c.ended, c.finished, c.stdout, c.lastRun
+	ended, finished, cause, output, lastRun := c.ended, c.finished, c.endCause, c.stdout, c.lastRun
 	c.lastRun = ""
 	c.mu.Unlock()
 	if ended {
@@ -1310,8 +1319,11 @@ func (r lateReport) text() string {
 		return ""
 	}
 	how := "the connection closed before the script reported its end"
-	if finished {
+	switch {
+	case finished:
 		how = "script completed"
+	case cause != "":
+		how = "xdbg closed the connection before the script reported its end: " + cause
 	}
 	out := fmt.Sprintf("\nended: session %d: %s", c.id, how)
 	// Where the script paused. The end itself, or the error of the lost

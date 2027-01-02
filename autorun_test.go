@@ -314,3 +314,35 @@ func TestAutoRunLostConnectionCommandStillRuns(t *testing.T) {
 		t.Fatalf("run_command = %q; want %q", got, want)
 	}
 }
+
+// An error reply or an unexpected status of the run of autoRun names its cause
+// in the result and in a later status report.
+func TestAutoRunRunFailureNamesCause(t *testing.T) {
+	for name, tt := range map[string]struct{ reply, cause string }{
+		"error reply":       {"<response command=\"run\"><error code=\"200\"><message>no script</message></error></response>", "run error 200: no script"},
+		"unexpected status": {"<response command=\"run\" status=\"running\"/>", "the run reply had status \"running\""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, e, run, result := startAutoRun(t, 1, "listen", 5*time.Second)
+			e.reply(run, tt.reply)
+			want := "state=no session\nlocation=-\nbreakpoints=0\nxdbg closed the connection before the script reported its end: " + tt.cause + "; the script may still run"
+			if got := await(t, result); got != want {
+				t.Fatalf("listen = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestAutoRunRunFailureInLateReport(t *testing.T) {
+	s, e, run, result := startAutoRun(t, 1, "request", time.Second)
+	if got := await(t, result); !strings.HasPrefix(got, "request fired; session still running") {
+		t.Fatalf("request = %q", got)
+	}
+	e.reply(run, "<response command=\"run\"><error code=\"200\"><message>no script</message></error></response>")
+	want := "\nended: session 1: xdbg closed the connection before the script reported its end: run error 200: no script"
+	waitFor(t, "the report", func() bool { return s.hasReport(s.current()) })
+	if got := s.Status(); !strings.HasSuffix(got, want) {
+		t.Fatalf("status = %q; want %q", got, want)
+	}
+}
