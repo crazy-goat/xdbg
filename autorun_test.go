@@ -51,7 +51,14 @@ func TestAutoRunLongerThanTheCall(t *testing.T) {
 		for name, sessions := range map[string]int{"one": 1, "several": 3} {
 			t.Run(call+"/"+name, func(t *testing.T) {
 				t.Parallel()
-				s, e, run, result := startAutoRun(t, sessions, call, time.Second)
+				limit := time.Minute
+				if call == "run_command" {
+					limit = time.Second // the command has to print before the call ends
+				}
+				s, e, run, result := startAutoRun(t, sessions, call, limit)
+				if call != "run_command" {
+					giveUp(s)
+				}
 				if got := await(t, result); got != want[call] {
 					t.Fatalf("%s = %q; want %q", call, got, want[call])
 				}
@@ -130,7 +137,8 @@ func TestAutoRunStopped(t *testing.T) {
 
 // The commands during the run and after the call that gave up say what to do.
 func TestAutoRunBusyTexts(t *testing.T) {
-	s, _, _, result := startAutoRun(t, 1, "listen", time.Second)
+	s, _, _, result := startAutoRun(t, 1, "listen", time.Minute)
+	giveUp(s)
 	await(t, result)
 	_, err := s.step("run", false)
 	if want := "run: the script is still running: check status, or use stop or detach"; err == nil || err.Error() != want {

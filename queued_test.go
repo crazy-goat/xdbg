@@ -149,6 +149,21 @@ func TestQueuedBreakpointAfterRunToLine(t *testing.T) {
 	}
 }
 
+// A run_to_line whose run fails still returns the notes of the queued breakpoints.
+func TestRunToLineFailureKeepsQueuedNote(t *testing.T) {
+	s, eng := newActiveSession(t, "break")
+	s.pending = []bp{{file: "/d/a.php", line: 9, qid: "q2"}}
+	run := callAsync(func() (string, error) { return s.RunToLine("/l/a.php", 5) })
+	eng.expect(`breakpoint_set -t line -f "file:///d/a.php" -n 5 -r 1`, `<response command="breakpoint_set" id="4"/>`)
+	eng.expect(setLine9, bpReply7)
+	eng.expect("run", `<response command="run"><error code="200"><message>no script</message></error></response>`)
+	eng.expect("breakpoint_remove -d 4", bpRemoved)
+	want := "error: run error 200: no script\n" + activeQ2
+	if got := await(t, run); got != want {
+		t.Errorf("run_to_line = %q; want %q", got, want)
+	}
+}
+
 // A late reply leaves a paused session that has not got the breakpoint.
 func TestQueuedBreakpointIsSetBeforeTheNextRun(t *testing.T) {
 	s, eng := newActiveSession(t, "break")
