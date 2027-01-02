@@ -40,7 +40,7 @@ var waitingTools = map[string]bool{
 // shows again. The code that takes the data fills it in.
 type taken struct {
 	session int          // the session of the result and of lastRun
-	whole   bool         // all of the result is kept: it has script output, or it hides a late report
+	whole   bool         // all of the result is kept: no later result shows it
 	lastRun string       // of status
 	reports []lateReport // of status, with their text in shown
 	dropped int          // of status: reports_dropped
